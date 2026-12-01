@@ -548,6 +548,29 @@ func (p *HTTP) consumeBody(c *component.Caller, kind string, args []component.Va
 	b.pairVal = component.Value{Elements: b.pairBuf[:2]}
 	return &b.pairVal, nil
 }
+func resolveBorrowedHTTPRead(completion *component.ReadCompletion, buffered *httpReadBuffer, ioOwner *IO, buffer []byte, n int, closed bool, limit uint32) {
+	lease := newHTTPTransferLease(ioOwner, buffer)
+	completion.ResolveWithCleanup(func(*component.Caller) (component.ReadResult, error) {
+		return buffered.deliverLease(lease, n, closed, limit), nil
+	}, lease.releaseFn)
+}
+
+func resolveReadyHTTPResult(completion *component.ReadCompletion, result component.ReadResult) {
+	if result.Lease == nil || result.Lease.Release == nil {
+		completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return result, nil })
+		return
+	}
+	pending := result.Lease.Release
+	completion.ResolveWithCleanup(func(*component.Caller) (component.ReadResult, error) {
+		pending = nil
+		return result, nil
+	}, func() {
+		if pending != nil {
+			pending()
+		}
+	})
+}
+
 func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (component.Value, error) {
 	b.mu.Lock()
 	original := b.original
@@ -607,7 +630,7 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 		source.Read = func(c *component.Caller, limit uint32) (*component.ReadCompletion, error) {
 			completion := component.NewReadCompletion()
 			if result, ready := buffered.take(limit); ready {
-				completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return result, nil })
+				resolveReadyHTTPResult(completion, result)
 				return completion, nil
 			}
 			ctx := c.Context()
@@ -636,11 +659,22 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 				defer stop()
 				b.readerMu.Lock()
 				defer b.readerMu.Unlock()
+				var buffer []byte
 				var data string
+				var n int
 				var err error
 				defer func() {
 					if recover() != nil {
 						err = httpErr("internal-error")
+						data = ""
+						n = 0
+					}
+					if n >= httpBorrowedMinBytes && buffer != nil {
+						resolveBorrowedHTTPRead(completion, buffered, b.owner.network.io, buffer, n, err != nil, limit)
+						return
+					}
+					if buffer != nil {
+						b.owner.network.io.releaseTransferBuffer(buffer)
 					}
 					if ctx.Err() != nil && len(data) == 0 {
 						completion.Cancelled()
@@ -659,19 +693,21 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 					err = joint.Err()
 					return
 				}
-				buffer := b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
-				defer b.owner.network.io.releaseTransferBuffer(buffer)
-				n, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
-				if n < 0 || n > len(buffer) {
+				buffer = b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
+				readN, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
+				if readN < 0 || readN > len(buffer) {
 					err = httpErr("internal-error")
 					return
 				}
-				// Snapshot before returning the mutable buffer to its owner;
-				// completion publication may run after another worker reuses it.
-				data = string(buffer[:n])
+				n = readN
 				err = failed
 				if n == 0 && err == nil {
 					err = io.ErrNoProgress
+				}
+				if n > 0 && n < httpBorrowedMinBytes {
+					// Small batches keep the existing immutable string path without
+					// allocating lease state.
+					data = string(buffer[:n])
 				}
 			})
 			if err != nil {

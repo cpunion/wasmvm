@@ -57,24 +57,39 @@ func (in *Instance) copySourceBytes(c *vm.Caller, r, w *asyncEnd, b *guestBuffer
 		guard.finish()
 	}()
 	result, ready, err := source.readBytes(b.remain())
+	lease := result.Lease
+	if lease != nil {
+		defer releaseByteLease(lease)
+	}
 	if err != nil {
 		return true, err
 	}
 	if !ready {
-		if result.Values != nil || result.Bytes != "" || result.Count != 0 || result.Closed {
+		if result.Values != nil || result.Bytes != "" || lease != nil || result.Count != 0 || result.Closed {
 			return true, vm.ErrType
 		}
 		complete = true
 		return false, nil
 	}
+	if result.Values != nil || (result.Bytes != "" && lease != nil) {
+		return true, vm.ErrType
+	}
 	count := uint64(len(result.Bytes))
-	if result.Values != nil || count > uint64(b.remain()) || result.Count != 0 && uint64(result.Count) != count || count == 0 && !result.Closed && b.remain() != 0 {
+	if lease != nil {
+		count = uint64(len(lease.Bytes))
+	}
+	if count > uint64(b.remain()) || result.Count != 0 && uint64(result.Count) != count || count == 0 && !result.Closed && b.remain() != 0 {
 		return true, vm.ErrType
 	}
 	codec = in.initBufferCodec(inputState, c, w.scope, nil, r.typ.Element)
 	codec.MaxValues = in.config.MaxValues - in.heldValues
 	codec.Transfer.MaxBytes = in.config.MaxBytes - in.heldBytes
-	value, err := codec.Clone(batch, Value{Text: result.Bytes})
+	var value Value
+	if lease != nil {
+		err = codec.ReserveByteBuffer(batch, count)
+	} else {
+		value, err = codec.Clone(batch, Value{Text: result.Bytes})
+	}
 	values, bytes = codec.Usage()
 	in.heldValues += values
 	in.heldBytes += bytes
@@ -82,7 +97,11 @@ func (in *Instance) copySourceBytes(c *vm.Caller, r, w *asyncEnd, b *guestBuffer
 		return true, err
 	}
 	if count != 0 {
-		output, err = b.storeCodec(c, value, outputState)
+		if lease != nil {
+			output, err = b.storeByteSliceCodec(c, lease.Bytes, outputState)
+		} else {
+			output, err = b.storeCodec(c, value, outputState)
+		}
 		if err != nil {
 			if !r.rejectCopy(err) {
 				return true, err

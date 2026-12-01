@@ -11,12 +11,30 @@ import (
 	"sync/atomic"
 )
 
+// ByteLease supplies a borrowed packed stream<u8> slice valid until Release is
+// called. Release must be nonblocking, must not enter the VM, and must be safe
+// to run concurrently with source Close. Consumers call Release once after
+// copying completes or fails.
+type ByteLease struct {
+	Bytes   []byte
+	Release func()
+}
+
+func releaseByteLease(lease *ByteLease) {
+	if lease != nil && lease.Release != nil {
+		lease.Release()
+	}
+}
+
 // ReadResult supplies one bounded batch. Bytes is the packed stream<u8> form;
-// Values carries other typed elements. Unit endpoints use Count without data.
-// Closed reports final data/EOF; a future must produce exactly one element.
+// Lease carries a borrowed packed stream<u8> slice; Values carries other typed
+// elements. Unit endpoints use Count without data. Closed reports final
+// data/EOF; a future must produce exactly one element. Public ReadAsync
+// callers always receive an owned immutable Bytes string rather than a Lease.
 type ReadResult struct {
 	Values []Value
 	Bytes  string
+	Lease  *ByteLease
 	Count  uint32
 	Closed bool
 }
@@ -53,7 +71,10 @@ type AsyncSource struct {
 // Resolve's function runs inside the Store with a fresh Caller.
 type ReadCompletion struct {
 	completion *HostCompletion
-	result     ReadResult
+	lease      *ByteLease
+	count      uint32
+	closed     bool
+	hasData    bool
 	unit       bool
 }
 
@@ -66,24 +87,65 @@ func NewReadCompletionWithCleanup(cleanup func()) *ReadCompletion {
 }
 
 func (r *ReadCompletion) Resolve(fn func(*Caller) (ReadResult, error)) error {
+	return r.ResolveWithCleanup(fn, nil)
+}
+
+// ResolveWithCleanup resolves the read and attaches a one-shot cleanup callback
+// to the completion. If the completion is already closed, cleanup runs
+// immediately before returning an error.
+func (r *ReadCompletion) ResolveWithCleanup(fn func(*Caller) (ReadResult, error), cleanup func()) error {
 	if r == nil || r.completion == nil || fn == nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return vm.ErrType
 	}
-	return r.completion.Resolve(func(c *Caller) (*Value, error) {
+	return r.completion.ResolveWithCleanup(func(c *Caller) (*Value, error) {
 		value, err := fn(c)
 		if err != nil {
+			releaseByteLease(value.Lease)
 			return nil, err
 		}
 		return r.encode(value)
-	})
+	}, cleanup)
 }
+
+func (r *ReadCompletion) takeLease() *ByteLease {
+	lease := r.lease
+	r.lease = nil
+	return lease
+}
+
+func (r *ReadCompletion) releaseLease() {
+	releaseByteLease(r.takeLease())
+}
+
 func (r *ReadCompletion) encode(value ReadResult) (*Value, error) {
-	r.result = value
+	r.count = value.Count
+	r.closed = value.Closed
+	r.lease = nil
+	r.hasData = len(value.Values) != 0 || value.Bytes != "" || value.Lease != nil
 	if r.unit {
+		releaseByteLease(value.Lease)
 		return &Value{Bits: uint64(value.Count)}, nil
 	}
-	if value.Values != nil && value.Bytes != "" {
+	kinds := 0
+	if value.Values != nil {
+		kinds++
+	}
+	if value.Bytes != "" {
+		kinds++
+	}
+	if value.Lease != nil {
+		kinds++
+	}
+	if kinds > 1 {
+		releaseByteLease(value.Lease)
 		return nil, vm.ErrType
+	}
+	if value.Lease != nil {
+		r.lease = value.Lease
+		return &Value{}, nil
 	}
 	return &Value{Elements: value.Values, Text: value.Bytes}, nil
 }
@@ -317,7 +379,8 @@ func (sr *sourceReadTask) cleanup() {
 	}
 	sr.aborted = true
 	if sr.completion != nil {
-		sr.completion.result = ReadResult{}
+		sr.completion.releaseLease()
+		sr.completion.count, sr.completion.closed, sr.completion.hasData = 0, false, false
 	}
 	sr.r.sourceJob = nil
 	sr.r.buffer = nil
@@ -327,6 +390,13 @@ func (sr *sourceReadTask) cleanup() {
 
 func (sr *sourceReadTask) resolve(current *vm.Caller, value *Value, cancelled bool) (err error) {
 	in, r, w, b := sr.task.in, sr.r, sr.w, sr.b
+	var lease *ByteLease
+	if sr.completion != nil {
+		lease = sr.completion.takeLease()
+		if lease != nil {
+			defer releaseByteLease(lease)
+		}
+	}
 	frame := in.acquireFrame()
 	defer in.releaseCanonicalFrame(frame)
 	var output *canonical.Codec
@@ -341,19 +411,30 @@ func (sr *sourceReadTask) resolve(current *vm.Caller, value *Value, cancelled bo
 	if cancelled {
 		r.notify(0)
 	} else {
-		meta := sr.completion.result
-		sr.completion.result = ReadResult{}
+		metaCount := sr.completion.count
+		metaClosed := sr.completion.closed
+		metaHasData := sr.completion.hasData
+		sr.completion.count, sr.completion.closed, sr.completion.hasData = 0, false, false
 		count := uint64(len(value.Elements))
 		if sr.unit {
 			count = value.Bits
+		} else if lease != nil {
+			if r.typ.Kind != model.Stream || r.typ.Element == nil || r.typ.Element.Kind != model.U8 {
+				return vm.ErrType
+			}
+			count = uint64(len(lease.Bytes))
 		} else if r.typ.Element.Kind == model.U8 && value.Elements == nil {
 			count = uint64(len(value.Text))
 		}
-		if count > uint64(b.remain()) || meta.Count != 0 && uint64(meta.Count) != count || sr.unit && (len(meta.Values) != 0 || meta.Bytes != "") || r.typ.Kind == model.Future && count != 1 || count == 0 && !meta.Closed && b.remain() != 0 {
+		if count > uint64(b.remain()) || metaCount != 0 && uint64(metaCount) != count || sr.unit && metaHasData || r.typ.Kind == model.Future && count != 1 || count == 0 && !metaClosed && b.remain() != 0 {
 			return vm.ErrType
 		}
 		if !sr.unit && count != 0 {
-			output, err = b.storeCodec(current, *value, frame.aux())
+			if lease != nil {
+				output, err = b.storeByteSliceCodec(current, lease.Bytes, frame.aux())
+			} else {
+				output, err = b.storeCodec(current, *value, frame.aux())
+			}
 			if err != nil {
 				if !r.rejectCopy(err) {
 					return err
@@ -366,7 +447,7 @@ func (sr *sourceReadTask) resolve(current *vm.Caller, value *Value, cancelled bo
 		}
 		b.progress += uint32(count)
 		r.notify(b.progress)
-		if meta.Closed || r.typ.Kind == model.Future {
+		if metaClosed || r.typ.Kind == model.Future {
 			w.closeSource()
 		}
 	}

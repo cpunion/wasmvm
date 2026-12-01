@@ -66,10 +66,12 @@ func (in *Instance) readReadySource(core *vm.Caller, r, w *asyncEnd, b *guestBuf
 		return nil, err
 	})
 	if err != nil {
+		releaseByteLease(meta.Lease)
 		return true, err
 	}
 	if !ready {
-		if meta.Values != nil || meta.Bytes != "" || meta.Count != 0 || meta.Closed {
+		if meta.Values != nil || meta.Bytes != "" || meta.Lease != nil || meta.Count != 0 || meta.Closed {
+			releaseByteLease(meta.Lease)
 			return true, vm.ErrType
 		}
 		// Roll back any speculative creations before starting the fallback.
@@ -78,6 +80,10 @@ func (in *Instance) readReadySource(core *vm.Caller, r, w *asyncEnd, b *guestBuf
 			err = nil
 		}
 		return false, err
+	}
+	if meta.Lease != nil {
+		releaseByteLease(meta.Lease)
+		return true, vm.ErrType
 	}
 	unit := r.typ.Element == nil
 	count := uint64(len(meta.Values))

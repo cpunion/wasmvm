@@ -86,6 +86,7 @@ func (c *Caller) AwaitSourceRead(ctx context.Context, ref *Resource, limit uint3
 	completion, err := c.AwaitRead(ctx, ref, limit, func(fresh *Caller, value ReadResult, failed error) (*Value, error) {
 		value, failed = transform(fresh, value, failed)
 		if failed != nil {
+			releaseByteLease(value.Lease)
 			return nil, failed
 		}
 		return result.encode(value)

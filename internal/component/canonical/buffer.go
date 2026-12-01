@@ -42,6 +42,31 @@ func (c *Codec) StoreBuffer(t *model.Type, ptr uint64, v Value) error {
 	return nil
 }
 
+// StoreByteSlice writes packed bytes directly into guest linear memory without
+// materializing an intermediate string.
+func (c *Codec) StoreByteSlice(t *model.Type, ptr uint64, data []byte) error {
+	if t == nil || t.Kind != model.U8 {
+		return invalid("byte buffer type")
+	}
+	if _, err := c.Layouts.Build(t); err != nil {
+		return err
+	}
+	n := uint64(len(data))
+	if err := c.byteValues(n, 0); err != nil {
+		return err
+	}
+	if err := c.Transfer.rangeCheck(ptr, n, 1); err != nil {
+		return err
+	}
+	if err := c.Transfer.charge(n); err != nil {
+		return err
+	}
+	if err := c.Transfer.Memory.Write(ptr, data); err != nil {
+		return err
+	}
+	return c.Transfer.check()
+}
+
 // ReadBufferInto copies packed bytes into caller-owned storage. Source bounds
 // and the same logical charges as LoadBuffer are checked before destination is
 // invoked, so an invalid read cannot cause destination allocation or effects.

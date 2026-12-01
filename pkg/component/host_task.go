@@ -2,6 +2,7 @@ package component
 
 import (
 	"context"
+	"github.com/cpunion/wasmvm/internal/component/model"
 	"github.com/cpunion/wasmvm/pkg/vm"
 )
 
@@ -105,11 +106,24 @@ func (t *componentTask) resumeHost(c *vm.Caller) error {
 	if err != nil {
 		return err
 	}
-	if err = h.acceptInto(value, &t.task.resultValue); err != nil {
-		return err
-	}
-	if value != nil {
+	if t.sourceRead != nil && t.sourceRead.completion != nil && t.sourceRead.completion.lease != nil {
+		if t.sourceRead.r.typ.Kind != model.Stream || t.sourceRead.r.typ.Element == nil || t.sourceRead.r.typ.Element.Kind != model.U8 {
+			t.sourceRead.completion.releaseLease()
+			return vm.ErrType
+		}
+		if err = h.acceptByteSlice(uint64(len(t.sourceRead.completion.lease.Bytes))); err != nil {
+			t.sourceRead.completion.releaseLease()
+			return err
+		}
+		t.task.resultValue = Value{}
 		value = &t.task.resultValue
+	} else {
+		if err = h.acceptInto(value, &t.task.resultValue); err != nil {
+			return err
+		}
+		if value != nil {
+			value = &t.task.resultValue
+		}
 	}
 	t.task.result, t.task.resolved = value, true
 	if err := t.resolve(c, value, false); err != nil {

@@ -196,6 +196,37 @@ func (b *guestBuffer) storeCodec(c *vm.Caller, values Value, scratch *resourceCo
 	return codec, err
 }
 
+func (b *guestBuffer) storeByteSliceCodec(c *vm.Caller, data []byte, scratch *resourceCodecState) (*canonical.Codec, error) {
+	if b.hooks != nil && b.hooks.into != nil {
+		if b.hooks.check != nil {
+			result := ReadResult{Bytes: string(data), Count: uint32(len(data))}
+			if err := b.hooks.check(result); err != nil {
+				b.rejected = err
+				return nil, &bufferRejection{err}
+			}
+		}
+		codec, target, err := b.prepareInto(c, uint64(len(data)), scratch)
+		if err == nil {
+			copy(target[b.progress:], data)
+		}
+		return codec, err
+	}
+	if b.n != nil {
+		if b.hooks != nil && b.hooks.check != nil {
+			result := ReadResult{Bytes: string(data), Count: uint32(len(data))}
+			if err := b.hooks.check(result); err != nil {
+				b.rejected = err
+				return nil, &bufferRejection{err}
+			}
+		}
+		codec := b.in.initBufferCodec(scratch, c, b.n, b.plan, b.typ)
+		return codec, codec.StoreByteSlice(b.typ, b.ptr, data)
+	}
+	// Host ReadAsync / AwaitReadChecked path: convert once to an owned string
+	// and let storeCodec run hooks.check and cloning once.
+	return b.storeCodec(c, Value{Text: string(data)}, scratch)
+}
+
 func (b *guestBuffer) prepareInto(c *vm.Caller, count uint64, scratch *resourceCodecState) (*canonical.Codec, []byte, error) {
 	total := uint64(b.progress) + count
 	if b.n != nil || b.typ == nil || b.typ.Kind != model.U8 || total > uint64(b.length) {
