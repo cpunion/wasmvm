@@ -143,6 +143,7 @@ func (p *HTTP) send(handler bool) component.AsyncHostFunction {
 		request.Body = pump
 		request = request.WithContext(ctx)
 		completion = component.NewHostCompletionWithCleanup(job.close)
+		body.acquire()
 		if failed = p.worker(func() {
 			var response *http.Response
 			var result *httpBody
@@ -172,6 +173,7 @@ func (p *HTTP) send(handler bool) component.AsyncHostFunction {
 				})
 			}()
 			defer p.releaseRequest()
+			defer body.release()
 			defer func() {
 				if recover() != nil {
 					failure = httpErr("internal-error")
@@ -279,6 +281,7 @@ func (p *HTTP) send(handler bool) component.AsyncHostFunction {
 				result.queueReaderClose()
 			}
 		}); failed != nil {
+			body.release()
 			pump.Close()
 			body.dispose(c, failed)
 			return nil, failed

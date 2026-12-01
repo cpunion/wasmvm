@@ -239,7 +239,9 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 // External HTTP messages can be forwarded without entering a component callback
 // from a network goroutine. Guest-backed messages use the scheduled pump above.
 type httpExternalPump struct {
+	mu       sync.Mutex
 	body     *httpBody
+	closeErr error
 	trailer  http.Header
 	expected *uint64
 	seen     uint64
@@ -247,42 +249,63 @@ type httpExternalPump struct {
 }
 
 func (p *httpExternalPump) Read(data []byte) (int, error) {
-	p.body.readerMu.Lock()
-	defer p.body.readerMu.Unlock()
-	n, err := p.body.readExternal(data)
+	p.mu.Lock()
+	body := p.body
+	if body == nil {
+		err := p.closeErr
+		p.mu.Unlock()
+		return 0, err
+	}
+	// Keep the body alive through readerMu.Unlock, including when Close runs
+	// concurrently or this read closes the pump at EOF.
+	body.acquire()
+	p.mu.Unlock()
+	defer body.release()
+	body.readerMu.Lock()
+	defer body.readerMu.Unlock()
+	n, err := body.readExternal(data)
 	if uint64(n) > ^uint64(0)-p.seen {
-		err = httpErr(p.body.sizeFailure)
+		err = httpErr(body.sizeFailure)
 	} else {
 		p.seen += uint64(n)
 	}
 	if p.expected != nil && (p.seen > *p.expected || err == io.EOF && p.seen != *p.expected) {
-		err = httpSizeError(p.body.sizeFailure, p.seen)
+		err = httpSizeError(body.sizeFailure, p.seen)
 	}
 	if err == io.EOF {
-		p.body.mu.Lock()
-		fields := p.body.trailersValue
-		p.body.mu.Unlock()
+		body.mu.Lock()
+		fields := body.trailersValue
+		body.mu.Unlock()
 		if fields != nil {
 			for _, field := range fields.Entries() {
 				p.trailer.Add(field.Name, field.Value)
 			}
 		}
-		p.body.transferred()
+		body.transferred()
 		p.Close()
 	} else if err != nil {
-		p.body.end(err)
+		body.end(err)
 	}
 	return n, err
 }
 func (p *httpExternalPump) Close() error {
 	p.once.Do(func() {
-		p.body.mu.Lock()
-		done := p.body.eof
-		p.body.mu.Unlock()
+		p.mu.Lock()
+		body := p.body
+		body.mu.Lock()
+		done := body.eof
+		body.mu.Unlock()
+		p.body = nil
 		if !done {
-			p.body.dispose(nil, httpErr("connection-terminated"))
+			p.closeErr = io.ErrClosedPipe
+		} else {
+			p.closeErr = io.EOF
 		}
-		p.body.release()
+		p.mu.Unlock()
+		if !done {
+			body.dispose(nil, httpErr("connection-terminated"))
+		}
+		body.release()
 	})
 	return nil
 }

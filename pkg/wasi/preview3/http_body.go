@@ -181,7 +181,9 @@ func (b *httpBody) release() {
 	b.mu.Unlock()
 	if reader != nil && !closed && !queued && requestBody == nil && isInlineCloseReader(reader) {
 		b.closeReader()
-		closed = true
+		b.mu.Lock()
+		closed, netStop, unpooled = b.readerClosed, b.networkStop, b.unpooled
+		b.mu.Unlock()
 	}
 	if reader == nil || closed && !queued {
 		b.tx.mu.Lock()
@@ -218,17 +220,19 @@ func (b *httpBody) queueReaderClose() {
 		return
 	}
 	b.closeQueued = true
+	b.unpooled = true
+	owner := b.owner
 	b.mu.Unlock()
-	b.owner.cleanup <- func() {
+	owner.cleanup <- func() {
 		b.closeReader()
 		b.mu.Lock()
 		b.closeQueued = false
 		last := b.refs == 0
 		b.mu.Unlock()
 		if last {
-			b.owner.mu.Lock()
-			delete(b.owner.bodies, b)
-			b.owner.mu.Unlock()
+			owner.mu.Lock()
+			delete(owner.bodies, b)
+			owner.mu.Unlock()
 		}
 	}
 }
@@ -244,9 +248,13 @@ func (b *httpBody) closeReader() {
 		}()
 		b.mu.Lock()
 		reader, requestBody, cancel, stop := b.reader, b.requestBody, b.networkCancel, b.networkStop
+		b.networkStop = nil
 		b.mu.Unlock()
-		if stop != nil {
-			stop()
+		if stop != nil && !stop() {
+			// The callback can still hold the body after the reader closes.
+			b.mu.Lock()
+			b.unpooled = true
+			b.mu.Unlock()
 		}
 		if cancel != nil {
 			cancel()
@@ -386,6 +394,7 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 	defer func() {
 		if !published {
 			if b != nil {
+				defer b.release()
 				b.dispose(c, httpErr("connection-terminated"))
 			}
 			_ = c.DropResource(args[0].Resource)
@@ -396,13 +405,16 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 			if kind == "request" && args[3].Case == 1 {
 				_ = c.DropResource(args[3].Elements[0].Resource)
 			}
+			return
+		}
+		if b != nil {
+			b.release()
 		}
 	}()
 	b, err = p.newBody()
 	if err != nil {
 		return nil, err
 	}
-	defer b.release()
 	headers, err := p.take(c, args[0], "fields", false)
 	if err != nil {
 		return nil, err
@@ -617,7 +629,9 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 			}
 			joint, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(b.ctx, cancel)
+			b.acquire()
 			err := b.owner.worker(func() {
+				defer b.release()
 				defer cancel()
 				defer stop()
 				b.readerMu.Lock()
@@ -663,6 +677,7 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 			if err != nil {
 				stop()
 				cancel()
+				b.release()
 				return nil, err
 			}
 			return completion, nil
