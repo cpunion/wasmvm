@@ -28,18 +28,19 @@ type guestBuffer struct {
 // Ordinary guest transfers keep their existing buffer footprint. Checked reads
 // and caller destinations add callback state only to their own host buffer.
 type readBufferHooks struct {
-	check func(ReadResult) error
-	into  ByteDestination
+	check           func(ReadResult) error
+	into            ByteDestination
+	rejectIntoError bool
 }
 type hostReadBuffer struct {
 	buffer guestBuffer
 	hooks  readBufferHooks
 }
 
-func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination) *guestBuffer {
+func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination, rejectIntoError bool) *guestBuffer {
 	var hooks *readBufferHooks
 	if check != nil || into != nil {
-		storage.hooks = readBufferHooks{check: check, into: into}
+		storage.hooks = readBufferHooks{check: check, into: into, rejectIntoError: rejectIntoError}
 		hooks = &storage.hooks
 	}
 	storage.buffer = guestBuffer{in: in, scope: e.scope, typ: e.typ.Element, batch: batch, length: limit, hooks: hooks}
@@ -48,7 +49,7 @@ func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, bat
 
 func (in *Instance) hostReadBuffer(e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination) *guestBuffer {
 	if check != nil || into != nil {
-		return in.initHostReadBuffer(&hostReadBuffer{}, e, batch, limit, check, into)
+		return in.initHostReadBuffer(&hostReadBuffer{}, e, batch, limit, check, into, false)
 	}
 	return &guestBuffer{in: in, scope: e.scope, typ: e.typ.Element, batch: batch, length: limit}
 }
@@ -240,8 +241,15 @@ func (b *guestBuffer) prepareInto(c *vm.Caller, count uint64, scratch *resourceC
 		return codec, nil, err
 	}
 	target, err := b.hooks.into(uint32(total))
-	if err == nil && uint64(len(target)) < total {
-		err = vm.ErrType
+	if err != nil {
+		if b.hooks.rejectIntoError {
+			b.rejected = err
+			return codec, nil, &bufferRejection{err}
+		}
+		return codec, nil, err
 	}
-	return codec, target, err
+	if uint64(len(target)) < total {
+		return codec, nil, vm.ErrType
+	}
+	return codec, target, nil
 }

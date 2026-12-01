@@ -12,7 +12,7 @@ import (
 // operation context completes. consume owns the returned payload. The caller
 // must keep the endpoint alive until completion, for example with AsyncWork.Owned.
 func (c *Caller) AwaitRead(ctx context.Context, ref *Resource, limit uint32, consume func(*Caller, ReadResult, error) (*Value, error)) (*HostCompletion, error) {
-	return c.awaitRead(ctx, ref, limit, nil, consume)
+	return c.awaitRead(ctx, ref, limit, nil, nil, false, consume)
 }
 
 // AwaitReadChecked validates each byte batch before acknowledging its writer.
@@ -22,9 +22,23 @@ func (c *Caller) AwaitReadChecked(ctx context.Context, ref *Resource, limit uint
 	if check == nil {
 		return nil, vm.ErrType
 	}
-	return c.awaitRead(ctx, ref, limit, check, consume)
+	return c.awaitRead(ctx, ref, limit, check, nil, false, consume)
 }
-func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, check func(ReadResult) error, consume func(*Caller, ReadResult, error) (*Value, error)) (*HostCompletion, error) {
+
+// AwaitReadInto starts a native stream<u8> read into caller-supplied storage
+// without retaining the callback stack. destination receives the cumulative
+// batch size after source bounds and copy budgets are checked, and must
+// preserve any prefix written by earlier chunks in the same read. Returning an
+// error from destination rejects the batch before acknowledging its writer,
+// closing the reader and passing that error to consume; returning a short slice
+// fails with vm.ErrType. destination must be prompt and must not enter the VM.
+func (c *Caller) AwaitReadInto(ctx context.Context, ref *Resource, limit uint32, destination ByteDestination, consume func(*Caller, ReadResult, error) (*Value, error)) (*HostCompletion, error) {
+	if destination == nil {
+		return nil, vm.ErrType
+	}
+	return c.awaitRead(ctx, ref, limit, nil, destination, true, consume)
+}
+func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, check func(ReadResult) error, into ByteDestination, rejectIntoError bool, consume func(*Caller, ReadResult, error) (*Value, error)) (*HostCompletion, error) {
 	if err := c.enter(); err != nil {
 		return nil, err
 	}
@@ -41,7 +55,7 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 	if err != nil {
 		return nil, err
 	}
-	if check != nil && (e.typ.Kind != KindStream || e.typ.Element == nil || e.typ.Element.Kind != KindU8) {
+	if (check != nil || into != nil) && (e.typ.Kind != KindStream || e.typ.Element == nil || e.typ.Element.Kind != KindU8) {
 		return nil, vm.ErrType
 	}
 	if e.state != endIdle || limit >= 1<<28 || e.typ.Kind == KindFuture && limit != 1 {
@@ -52,7 +66,7 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 		return nil, err
 	}
 	state := &pendingHostRead{in: in, end: e, ctx: ctx, parent: parent, consume: consume}
-	b := in.initHostReadBuffer(&state.storage, e, batch, limit, check, nil)
+	b := in.initHostReadBuffer(&state.storage, e, batch, limit, check, into, rejectIntoError)
 	state.buffer = b
 	e.waitable.syncWaiter = true
 	e.waitable.hostRead = state
