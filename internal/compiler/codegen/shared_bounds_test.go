@@ -480,3 +480,128 @@ func TestSharedAtomicProvenFastPathAndThreadsRMWFixture(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedOrdinaryColdSizeReloadAcrossGrowthAndFixture(t *testing.T) {
+	// Function: param $addr i32, param $wait i32 -> result i32
+	// Signals host via atomic store at 0, optionally spins until host sets word at 4
+	// (after growing shared memory), then runs an ordinary i32.store + i32.load at $addr.
+	m := functionFixture(module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}, 0, module.Expr{
+		{Op: 0x41, Bits: 0}, {Op: 0x41, Bits: 1}, {Op: 0xfe0017, A: 2}, // atomic.store(0, 1)
+		{Op: 0x20, A: 1}, {Op: 0x04, Block: -64}, // if $wait
+		{Op: 0x03, Block: -64},                                                  // loop
+		{Op: 0x41, Bits: 4}, {Op: 0xfe0010, A: 2}, {Op: 0x45}, {Op: 0x0d, A: 0}, // while atomic.load(4) == 0
+		{Op: 0x0b},
+		{Op: 0x0b},
+		{Op: 0x20, A: 0}, {Op: 0x41, Bits: 42}, {Op: 0x36, A: 2}, // i32.store($addr, 42)
+		{Op: 0x20, A: 0}, {Op: 0x28, A: 2}, // i32.load($addr)
+		{Op: 0x0b},
+	})
+	m.Memories = []module.Limits{{Min: 1, Max: 2, HasMax: true, Shared: true}}
+	f := functionModule(t, m, wasm.Threads).Functions[0]
+	cfg := Config{Unmetered: true, NativeThreads: true, SharedMemories: []bool{true}, MemoryCount: 1, MemoryMinimumPages: 1}
+	for _, arch := range []string{"amd64", "arm64"} {
+		if _, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), cfg); err != nil {
+			t.Fatal(arch, err)
+		}
+	}
+	// Verify threads-shared-memory.wasm uses ARM64 direct constant memory operands on shared memory.
+	if raw, err := os.ReadFile("../../../benchmarks/modern/threads-shared-memory.wasm"); err == nil {
+		d, err := decode.DecodeWithFeatures(raw, decode.DefaultLimits(), wasm.Threads)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf := functionModule(t, d, wasm.Threads).Functions[0]
+		sc, err := CompileFunctionWithConfig("arm64", sf, DefaultLimits(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sc.DirectMemoryOperands < 2 || sc.BoundsElided < 2 {
+			t.Fatal("expected ARM64 direct constant shared memory operands", sc.DirectMemoryOperands, sc.BoundsElided)
+		}
+	}
+	if !native.Available {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		addr     uint64
+		grow     bool
+		wantTrap wasm.TrapCode
+	}{
+		{"grown-valid", 65536, true, wasm.NoTrap},
+		{"grown-oob", 131072, true, wasm.TrapMemoryBounds},
+		{"ungrown-oob", 65536, false, wasm.TrapMemoryBounds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, lease, ctx := configuredContext(t, f, cfg)
+			memory, view := bindSharedTestMemory(t, ctx, 65536, 131072)
+			base, _, _, err := memory.SharedView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeSlot(t, ctx, 16, 0, value.Value{Lo: tc.addr})
+			waitFlag := uint64(0)
+			if tc.grow {
+				waitFlag = 1
+			}
+			writeSlot(t, ctx, 16, 1, value.Value{Lo: waitFlag})
+			state := native.State{Used: 16, Depth: 1}
+			state.Payload[2] = view
+			if err := ctx.SetState(state); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var exit native.Exit
+			var entryErr error
+			go func() { exit, entryErr = ctx.Enter(lease, 0); close(done) }()
+			defer func() {
+				ctx.Cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("ordinary shared growth entry did not stop")
+				}
+			}()
+			if tc.grow {
+				deadline := time.Now().Add(5 * time.Second)
+				for atomic.LoadUint32((*uint32)(base)) == 0 {
+					select {
+					case <-done:
+						t.Fatal("returned before growth", exit, entryErr)
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("did not observe atomic signal")
+					}
+					runtime.Gosched()
+				}
+				if err := memory.Grow(131072); err != nil {
+					t.Fatal(err)
+				}
+				atomic.StoreUint32((*uint32)(unsafe.Add(base, 4)), 1)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ordinary shared entry timed out")
+			}
+			if entryErr != nil {
+				t.Fatal(entryErr)
+			}
+			s, _ := ctx.State()
+			if tc.wantTrap != wasm.NoTrap {
+				if exit != native.Trap || wasm.TrapCode(s.Payload[0]) != tc.wantTrap {
+					t.Fatal("wrong trap", exit, wasm.TrapCode(s.Payload[0]), tc.wantTrap)
+				}
+				return
+			}
+			if exit != native.Return {
+				t.Fatal("expected return after growth", exit, s)
+			}
+			ret := f.Code[s.Payload[0]]
+			if got := readSlot(t, ctx, 16, slots.Slot(f.Args[ret.Extra])); got.Lo != 42 {
+				t.Fatal("ordinary load on grown page returned wrong value", got.Lo)
+			}
+		})
+	}
+}

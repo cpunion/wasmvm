@@ -84,8 +84,15 @@ func (e *functionEmitter) vectorScalarResult(dst slots.Slot) {
 
 func (e *functionEmitter) vectorSplat(in slots.Instruction) {
 	size := []uint32{0, 1, 2, 3, 2, 3}[in.Op-0xfd000f]
-	e.slotLoad(in.A, 0, false, size == 3)
 	d := e.vectorDestination(in.Dst)
+	if e.a.arch == "arm64" {
+		if r, ok := e.registers[in.A]; ok {
+			e.a.word(0x4e000c00 | (1<<size)<<16 | uint32(r)<<5 | uint32(d))
+			e.vectorStore(in.Dst, d)
+			return
+		}
+	}
+	e.slotLoad(in.A, 0, false, size == 3)
 	e.vectorSplatBits(d, size)
 	e.vectorStore(in.Dst, d)
 }
