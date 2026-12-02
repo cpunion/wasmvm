@@ -2,14 +2,18 @@ package native
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"testing"
 	"unsafe"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/compiler/lower"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
+	"github.com/cpunion/wasmvm/internal/core/validate"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
@@ -145,5 +149,90 @@ func TestIntegerEntryPreservesAmbientFloatingStateAndAdmission(t *testing.T) {
 	ctx.Cancel()
 	if !probeIntegerFP(entry, unsafe.Pointer(ctx.record), Poll) {
 		t.Fatal("cancelled entry admitted")
+	}
+}
+
+func TestIntegerSIMDFixturesPreserveFloatingState(t *testing.T) {
+	if !Available {
+		return
+	}
+	for _, fixture := range []string{
+		"../../../benchmarks/native/runtime-fixtures/simd-memory-widen.wasm",
+		"../../../benchmarks/native/runtime-fixtures/simd-memory-lanes.wasm",
+	} {
+		t.Run(fixture, func(t *testing.T) {
+			raw, err := os.ReadFile(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := decode.Decode(raw, decode.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := validate.Check(d, validate.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, err := lower.Compile(v, lower.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sm, err := slots.Compile(l, slots.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := sm.Functions[0]
+			cfg := codegen.Config{
+				Unmetered:          true,
+				MemoryMinimumPages: 1,
+				X86Features:        codegen.X86Features(CPUFeatures()),
+				ARM64Features:      codegen.ARM64Features(ARM64CPUFeatures()),
+			}
+			compiled, err := codegen.CompileFunctionWithConfig(runtime.GOARCH, f, codegen.DefaultLimits(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, err := PublishIntegerCode(compiled.Entry.Code, []uint32{0}, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer code.Close()
+			lease, err := code.Acquire()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Close()
+			frameSize := uint64(len(f.Slots) * 16)
+			ctx, err := NewContext(frameSize, frameSize, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctx.Close()
+			mem, err := NewMemory(65536, 65536)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mem.Close()
+			if err := ctx.BindMemory(mem); err != nil {
+				t.Fatal(err)
+			}
+			ctx.record.Depth = 1
+			words := unsafe.Slice((*uint64)(ctx.arena), len(f.Slots)*2)
+			words[0], words[2] = 17, 64
+			if status, err := ctx.Enter(lease, 0); err != nil || status != Return {
+				t.Fatalf("warmup enter failed: status=%v err=%v", status, err)
+			}
+			clear(words)
+			words[0], words[2] = 17, 64
+			ctx.record.Continuation = 0
+			entry, err := lease.begin(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.end()
+			if !probeIntegerFP(entry, unsafe.Pointer(ctx.record), Return) {
+				t.Fatal("integer SIMD fixture modified host FP state")
+			}
+		})
 	}
 }

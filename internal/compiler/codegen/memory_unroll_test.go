@@ -2,12 +2,14 @@ package codegen
 
 import (
 	"bytes"
+	"os"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/internal/engine/value"
 	"github.com/cpunion/wasmvm/internal/platform/native"
@@ -242,5 +244,55 @@ func TestMemoryUnrollCancellation(t *testing.T) {
 				t.Fatal("unrolled loop missed cancellation")
 			}
 		})
+	}
+}
+
+func TestMemoryUnrollVectorSubwordSplatFixture(t *testing.T) {
+	raw, err := os.ReadFile("../../../benchmarks/native/runtime-fixtures/simd-memory-widen.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := decode.Decode(raw, decode.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := functionModule(t, d).Functions[0]
+	for _, arch := range []string{"amd64", "arm64"} {
+		c, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1})
+		if err != nil || c.UnrolledLoops != 1 || c.UnrolledCopies < 4 {
+			t.Fatal("simd-memory-widen was not unrolled", arch, c.UnrolledLoops, c.UnrolledCopies, err)
+		}
+	}
+	if !native.Available {
+		return
+	}
+	_, lease, ctx := configuredContext(t, f, Config{Unmetered: true, MemoryMinimumPages: 1})
+	_, refLease, ref := configuredContext(t, f, Config{Unmetered: true})
+	mem, refMem := bindMemory(t, ctx, 65536, 65536), bindMemory(t, ref, 65536, 65536)
+	initial := make([]byte, 65536)
+	for i := range initial {
+		initial[i] = byte(i*13 + 7)
+	}
+	mem.Write(0, initial)
+	refMem.Write(0, initial)
+	for _, tc := range []struct{ seed, iters uint64 }{{1, 1}, {7, 7}, {13, 8}, {29, 33}, {99, 257}} {
+		for s := range f.Slots {
+			writeSlot(t, ctx, 16, slots.Slot(s), value.Value{})
+			writeSlot(t, ref, 16, slots.Slot(s), value.Value{})
+		}
+		writeSlot(t, ctx, 16, 0, value.Value{Lo: tc.seed})
+		writeSlot(t, ref, 16, 0, value.Value{Lo: tc.seed})
+		writeSlot(t, ctx, 16, 1, value.Value{Lo: tc.iters})
+		writeSlot(t, ref, 16, 1, value.Value{Lo: tc.iters})
+		state := native.State{Used: 16, Depth: 1}
+		gs, ge, err := ctx.Run(lease, 0, state)
+		ws, we, refErr := ref.Run(refLease, 0, state)
+		if err != nil || refErr != nil || ge != we || gs != ws {
+			t.Fatal(tc, ge, we, gs, ws, err, refErr)
+		}
+		ret := f.Code[gs.Payload[0]]
+		if a, b := readSlot(t, ctx, 16, slots.Slot(f.Args[ret.Extra])), readSlot(t, ref, 16, slots.Slot(f.Args[ret.Extra])); a != b {
+			t.Fatal("simd-memory-widen unrolled mismatch", tc, a, b)
+		}
 	}
 }
