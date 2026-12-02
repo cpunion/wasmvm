@@ -101,7 +101,7 @@ func (a *assembler) xscaledMemoryAddress(reg, index byte, offset uint32, scale b
 // retain their original checked bodies. Every unobserved temporary must already
 // be overwritten before the next effect, trap, poll or region exit.
 func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
-	if !e.unmetered || e.a.arch != "amd64" || e.f.Code[pc].Op != 0x41 || pc+2 >= e.codeLimit() {
+	if !e.unmetered || (e.a.arch != "amd64" && e.a.arch != "arm64") || e.f.Code[pc].Op != 0x41 || pc+2 >= e.codeLimit() {
 		return 0, false
 	}
 	scale := e.memoryScales[pc+1]
@@ -124,7 +124,11 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 		return 0, false
 	}
 	offset := e.f.Sources[load.Source].Wasm.MemoryOffset()
-	if offset > 0x7fffffff || p.original != load.Dst && !e.overwrittenBeforeExit(pc+3, p.original) {
+	maxOffset := uint64(0x7fffffff)
+	if e.a.arch == "arm64" {
+		maxOffset = 4095
+	}
+	if offset > maxOffset || p.original != load.Dst && !e.overwrittenBeforeExit(pc+3, p.original) {
 		return 0, false
 	}
 	// The range proof came from a normal i32 definition. Use a narrow scratch
@@ -132,10 +136,19 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 	// part of the 64-bit effective address.
 	index, resident := e.registers[e.frameRead(p.in.A)]
 	if !resident {
-		e.slotLoad(p.in.A, 0, false, false)
-		index = 0
+		if e.a.arch == "arm64" {
+			e.slotLoad(p.in.A, 2, false, false)
+			index = 11
+		} else {
+			e.slotLoad(p.in.A, 0, false, false)
+			index = 0
+		}
 	}
-	e.memoryAMD64Indexed(load, true, size, index, uint32(offset), scale)
+	if e.a.arch == "arm64" {
+		e.memoryARM64Indexed(load, true, size, index, uint32(offset), scale)
+	} else {
+		e.memoryAMD64Indexed(load, true, size, index, uint32(offset), scale)
+	}
 	e.boundsElided++
 	e.directMemoryOperands++
 	return pc + 2, true

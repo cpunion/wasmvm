@@ -96,9 +96,10 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 			in := e.f.Code[pc]
 			src := e.f.Sources[in.Source].Wasm
 			a := get(in.A)
-			if e.a.arch == "amd64" && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
+			if (e.a.arch == "amd64" || e.a.arch == "arm64") && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
 				isMemoryAccess(e.f.Code[pc+1].Op) && e.f.Code[pc+1].A == in.Dst {
-				load, _ := memoryAccess(e.f.Code[pc+1].Op)
+				nextOp := e.f.Code[pc+1].Op
+				load, size := memoryAccess(nextOp)
 				b := get(in.B)
 				if load && b.constant {
 					shift := b.max & 31
@@ -108,7 +109,12 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 							shift = uint64(bits.TrailingZeros64(b.max))
 						}
 					}
-					if shift >= 1 && shift <= 3 && a.max <= math.MaxUint32>>shift {
+					validScale := shift >= 1 && shift <= 3
+					if e.a.arch == "arm64" {
+						validScale = shift >= 1 && shift == uint64(bits.TrailingZeros32(size)) &&
+							(!nativeVectorMemoryOpcode(nextOp) || vectorDirectMemory(nextOp))
+					}
+					if validScale && a.max <= math.MaxUint32>>shift {
 						if scales == nil {
 							scales = map[int]byte{}
 						}
