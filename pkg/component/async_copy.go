@@ -28,18 +28,19 @@ type guestBuffer struct {
 // Ordinary guest transfers keep their existing buffer footprint. Checked reads
 // and caller destinations add callback state only to their own host buffer.
 type readBufferHooks struct {
-	check func(ReadResult) error
-	into  ByteDestination
+	check           func(ReadResult) error
+	into            ByteDestination
+	rejectIntoError bool
 }
 type hostReadBuffer struct {
 	buffer guestBuffer
 	hooks  readBufferHooks
 }
 
-func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination) *guestBuffer {
+func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination, rejectIntoError bool) *guestBuffer {
 	var hooks *readBufferHooks
 	if check != nil || into != nil {
-		storage.hooks = readBufferHooks{check: check, into: into}
+		storage.hooks = readBufferHooks{check: check, into: into, rejectIntoError: rejectIntoError}
 		hooks = &storage.hooks
 	}
 	storage.buffer = guestBuffer{in: in, scope: e.scope, typ: e.typ.Element, batch: batch, length: limit, hooks: hooks}
@@ -48,7 +49,7 @@ func (in *Instance) initHostReadBuffer(storage *hostReadBuffer, e *asyncEnd, bat
 
 func (in *Instance) hostReadBuffer(e *asyncEnd, batch *model.Type, limit uint32, check func(ReadResult) error, into ByteDestination) *guestBuffer {
 	if check != nil || into != nil {
-		return in.initHostReadBuffer(&hostReadBuffer{}, e, batch, limit, check, into)
+		return in.initHostReadBuffer(&hostReadBuffer{}, e, batch, limit, check, into, false)
 	}
 	return &guestBuffer{in: in, scope: e.scope, typ: e.typ.Element, batch: batch, length: limit}
 }
@@ -196,6 +197,37 @@ func (b *guestBuffer) storeCodec(c *vm.Caller, values Value, scratch *resourceCo
 	return codec, err
 }
 
+func (b *guestBuffer) storeByteSliceCodec(c *vm.Caller, data []byte, scratch *resourceCodecState) (*canonical.Codec, error) {
+	if b.hooks != nil && b.hooks.into != nil {
+		if b.hooks.check != nil {
+			result := ReadResult{Bytes: string(data), Count: uint32(len(data))}
+			if err := b.hooks.check(result); err != nil {
+				b.rejected = err
+				return nil, &bufferRejection{err}
+			}
+		}
+		codec, target, err := b.prepareInto(c, uint64(len(data)), scratch)
+		if err == nil {
+			copy(target[b.progress:], data)
+		}
+		return codec, err
+	}
+	if b.n != nil {
+		if b.hooks != nil && b.hooks.check != nil {
+			result := ReadResult{Bytes: string(data), Count: uint32(len(data))}
+			if err := b.hooks.check(result); err != nil {
+				b.rejected = err
+				return nil, &bufferRejection{err}
+			}
+		}
+		codec := b.in.initBufferCodec(scratch, c, b.n, b.plan, b.typ)
+		return codec, codec.StoreByteSlice(b.typ, b.ptr, data)
+	}
+	// Host ReadAsync / AwaitReadChecked path: convert once to an owned string
+	// and let storeCodec run hooks.check and cloning once.
+	return b.storeCodec(c, Value{Text: string(data)}, scratch)
+}
+
 func (b *guestBuffer) prepareInto(c *vm.Caller, count uint64, scratch *resourceCodecState) (*canonical.Codec, []byte, error) {
 	total := uint64(b.progress) + count
 	if b.n != nil || b.typ == nil || b.typ.Kind != model.U8 || total > uint64(b.length) {
@@ -209,8 +241,15 @@ func (b *guestBuffer) prepareInto(c *vm.Caller, count uint64, scratch *resourceC
 		return codec, nil, err
 	}
 	target, err := b.hooks.into(uint32(total))
-	if err == nil && uint64(len(target)) < total {
-		err = vm.ErrType
+	if err != nil {
+		if b.hooks.rejectIntoError {
+			b.rejected = err
+			return codec, nil, &bufferRejection{err}
+		}
+		return codec, nil, err
 	}
-	return codec, target, err
+	if uint64(len(target)) < total {
+		return codec, nil, vm.ErrType
+	}
+	return codec, target, nil
 }

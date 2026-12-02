@@ -34,17 +34,43 @@ func NewHostCompletionWithCleanup(cleanup func()) *HostCompletion {
 	return &HostCompletion{cleanup: cleanup}
 }
 func (p *HostCompletion) Resolve(fn func(*Caller) (*Value, error)) error {
+	return p.ResolveWithCleanup(fn, nil)
+}
+
+// ResolveWithCleanup publishes fn and attaches cleanup to run once when the
+// completion closes (or immediately if the completion is already closed).
+func (p *HostCompletion) ResolveWithCleanup(fn func(*Caller) (*Value, error), cleanup func()) error {
 	if p == nil || fn == nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return vm.ErrType
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.state != 0 {
+		p.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
 		return wasm.ErrClosed
 	}
 	p.resolve, p.state = fn, 1
+	if cleanup != nil {
+		prev := p.cleanup
+		if prev == nil {
+			p.cleanup = cleanup
+		} else {
+			p.cleanup = func() {
+				var guard cleanupGuard
+				guard.run(prev)
+				guard.run(cleanup)
+				guard.finish()
+			}
+		}
+	}
 	p.published.Store(true)
 	p.notify()
+	p.mu.Unlock()
 	return nil
 }
 

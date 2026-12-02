@@ -185,6 +185,16 @@ func (h *hostCall) acceptIntoScratch(result, accepted *Value, scratch *[]Value) 
 	h.account()
 	return err
 }
+func (h *hostCall) acceptByteSlice(count uint64) error {
+	h.limit()
+	if h.function.typ.Result == nil {
+		h.account()
+		return vm.ErrType
+	}
+	err := h.codec.ReserveByteBuffer(h.function.typ.Result, count)
+	h.account()
+	return err
+}
 func (h *hostCall) releaseAccounting() {
 	in := h.function.instance
 	in.heldValues -= h.values

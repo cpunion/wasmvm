@@ -181,7 +181,9 @@ func (b *httpBody) release() {
 	b.mu.Unlock()
 	if reader != nil && !closed && !queued && requestBody == nil && isInlineCloseReader(reader) {
 		b.closeReader()
-		closed = true
+		b.mu.Lock()
+		closed, netStop, unpooled = b.readerClosed, b.networkStop, b.unpooled
+		b.mu.Unlock()
 	}
 	if reader == nil || closed && !queued {
 		b.tx.mu.Lock()
@@ -218,17 +220,19 @@ func (b *httpBody) queueReaderClose() {
 		return
 	}
 	b.closeQueued = true
+	b.unpooled = true
+	owner := b.owner
 	b.mu.Unlock()
-	b.owner.cleanup <- func() {
+	owner.cleanup <- func() {
 		b.closeReader()
 		b.mu.Lock()
 		b.closeQueued = false
 		last := b.refs == 0
 		b.mu.Unlock()
 		if last {
-			b.owner.mu.Lock()
-			delete(b.owner.bodies, b)
-			b.owner.mu.Unlock()
+			owner.mu.Lock()
+			delete(owner.bodies, b)
+			owner.mu.Unlock()
 		}
 	}
 }
@@ -244,9 +248,13 @@ func (b *httpBody) closeReader() {
 		}()
 		b.mu.Lock()
 		reader, requestBody, cancel, stop := b.reader, b.requestBody, b.networkCancel, b.networkStop
+		b.networkStop = nil
 		b.mu.Unlock()
-		if stop != nil {
-			stop()
+		if stop != nil && !stop() {
+			// The callback can still hold the body after the reader closes.
+			b.mu.Lock()
+			b.unpooled = true
+			b.mu.Unlock()
 		}
 		if cancel != nil {
 			cancel()
@@ -386,6 +394,7 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 	defer func() {
 		if !published {
 			if b != nil {
+				defer b.release()
 				b.dispose(c, httpErr("connection-terminated"))
 			}
 			_ = c.DropResource(args[0].Resource)
@@ -396,13 +405,16 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 			if kind == "request" && args[3].Case == 1 {
 				_ = c.DropResource(args[3].Elements[0].Resource)
 			}
+			return
+		}
+		if b != nil {
+			b.release()
 		}
 	}()
 	b, err = p.newBody()
 	if err != nil {
 		return nil, err
 	}
-	defer b.release()
 	headers, err := p.take(c, args[0], "fields", false)
 	if err != nil {
 		return nil, err
@@ -536,6 +548,29 @@ func (p *HTTP) consumeBody(c *component.Caller, kind string, args []component.Va
 	b.pairVal = component.Value{Elements: b.pairBuf[:2]}
 	return &b.pairVal, nil
 }
+func resolveBorrowedHTTPRead(completion *component.ReadCompletion, buffered *httpReadBuffer, ioOwner *IO, buffer []byte, n int, closed bool, limit uint32) {
+	lease := newHTTPTransferLease(ioOwner, buffer)
+	completion.ResolveWithCleanup(func(*component.Caller) (component.ReadResult, error) {
+		return buffered.deliverLease(lease, n, closed, limit), nil
+	}, lease.releaseFn)
+}
+
+func resolveReadyHTTPResult(completion *component.ReadCompletion, result component.ReadResult) {
+	if result.Lease == nil || result.Lease.Release == nil {
+		completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return result, nil })
+		return
+	}
+	pending := result.Lease.Release
+	completion.ResolveWithCleanup(func(*component.Caller) (component.ReadResult, error) {
+		pending = nil
+		return result, nil
+	}, func() {
+		if pending != nil {
+			pending()
+		}
+	})
+}
+
 func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (component.Value, error) {
 	b.mu.Lock()
 	original := b.original
@@ -595,7 +630,7 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 		source.Read = func(c *component.Caller, limit uint32) (*component.ReadCompletion, error) {
 			completion := component.NewReadCompletion()
 			if result, ready := buffered.take(limit); ready {
-				completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return result, nil })
+				resolveReadyHTTPResult(completion, result)
 				return completion, nil
 			}
 			ctx := c.Context()
@@ -617,16 +652,29 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 			}
 			joint, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(b.ctx, cancel)
+			b.acquire()
 			err := b.owner.worker(func() {
+				defer b.release()
 				defer cancel()
 				defer stop()
 				b.readerMu.Lock()
 				defer b.readerMu.Unlock()
+				var buffer []byte
 				var data string
+				var n int
 				var err error
 				defer func() {
 					if recover() != nil {
 						err = httpErr("internal-error")
+						data = ""
+						n = 0
+					}
+					if n >= httpBorrowedMinBytes && buffer != nil {
+						resolveBorrowedHTTPRead(completion, buffered, b.owner.network.io, buffer, n, err != nil, limit)
+						return
+					}
+					if buffer != nil {
+						b.owner.network.io.releaseTransferBuffer(buffer)
 					}
 					if ctx.Err() != nil && len(data) == 0 {
 						completion.Cancelled()
@@ -645,24 +693,27 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 					err = joint.Err()
 					return
 				}
-				buffer := b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
-				defer b.owner.network.io.releaseTransferBuffer(buffer)
-				n, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
-				if n < 0 || n > len(buffer) {
+				buffer = b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
+				readN, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
+				if readN < 0 || readN > len(buffer) {
 					err = httpErr("internal-error")
 					return
 				}
-				// Snapshot before returning the mutable buffer to its owner;
-				// completion publication may run after another worker reuses it.
-				data = string(buffer[:n])
+				n = readN
 				err = failed
 				if n == 0 && err == nil {
 					err = io.ErrNoProgress
+				}
+				if n > 0 && n < httpBorrowedMinBytes {
+					// Small batches keep the existing immutable string path without
+					// allocating lease state.
+					data = string(buffer[:n])
 				}
 			})
 			if err != nil {
 				stop()
 				cancel()
+				b.release()
 				return nil, err
 			}
 			return completion, nil

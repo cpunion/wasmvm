@@ -112,73 +112,104 @@ func (p *httpPump) fail(err error) {
 	p.writer.CloseWithError(err)
 }
 func (p *httpPump) schedule(c *component.Caller, refs []*component.Resource, hasBody bool, cleanup func()) error {
-	var next []*component.Resource
-	var batch component.ReadResult
-	var failure error
-	transferred := false
+	var s struct {
+		next        []*component.Resource
+		buf         []byte
+		failure     error
+		count       uint32
+		reserved    uint32
+		closed      bool
+		transferred bool
+	}
+	ioOwner := p.body.owner.network.io
 	return c.Schedule(component.AsyncWork{Owned: refs, Start: func(c *component.Caller, owned []*component.Resource) (*component.HostCompletion, error) {
-		next = owned
+		s.next = owned
 		if !hasBody {
-			batch.Closed = true
+			s.closed = true
 			completion := component.NewHostCompletion()
 			completion.Resolve(func(*component.Caller) (*component.Value, error) { return nil, nil })
 			return completion, nil
 		}
-		limit := min(p.body.owner.network.io.config.MaxWriteBytes, p.body.owner.config.BodyBufferBytes)
-		return c.AwaitReadChecked(p.body.ctx, owned[0], limit, func(batch component.ReadResult) error {
-			if uint64(len(batch.Bytes)) > ^uint64(0)-p.written {
-				return httpErr(p.body.sizeFailure)
+		limit := min(ioOwner.config.MaxWriteBytes, p.body.owner.config.BodyBufferBytes)
+		return c.AwaitReadInto(p.body.ctx, owned[0], limit, func(total uint32) ([]byte, error) {
+			if uint64(total) > ^uint64(0)-p.written {
+				return nil, httpErr(p.body.sizeFailure)
 			}
-			size := p.written + uint64(len(batch.Bytes))
+			size := p.written + uint64(total)
 			if p.expected != nil && size > *p.expected {
-				return httpSizeError(p.body.sizeFailure, size)
+				return nil, httpSizeError(p.body.sizeFailure, size)
 			}
-			return nil
+			if cap(s.buf) < int(total) {
+				grown := ioOwner.acquireTransferBuffer(int(total))
+				if s.reserved != 0 {
+					copy(grown, s.buf[:s.reserved])
+				}
+				if s.buf != nil {
+					ioOwner.releaseTransferBuffer(s.buf)
+				}
+				s.buf = grown
+			}
+			s.reserved = total
+			return s.buf[:total], nil
 		}, func(_ *component.Caller, result component.ReadResult, err error) (*component.Value, error) {
-			batch, failure = result, err
+			s.count, s.closed, s.failure = result.Count, result.Closed, err
 			return nil, nil
 		})
 	}, Done: func(c *component.Caller, cancelled bool) error {
-		if cancelled || failure != nil {
-			p.fail(httpTransportError(failure, "connection-terminated"))
+		if cancelled || s.failure != nil {
+			p.fail(httpTransportError(s.failure, "connection-terminated"))
 			return nil
 		}
-		if uint64(len(batch.Bytes)) > ^uint64(0)-p.written {
+		if uint64(s.count) > ^uint64(0)-p.written {
 			p.fail(httpErr(p.body.sizeFailure))
 			return nil
 		}
-		p.written += uint64(len(batch.Bytes))
-		if p.expected != nil && (p.written > *p.expected || batch.Closed && p.written != *p.expected) {
+		p.written += uint64(s.count)
+		if p.expected != nil && (p.written > *p.expected || s.closed && p.written != *p.expected) {
 			p.fail(httpSizeError(p.body.sizeFailure, p.written))
 			return nil
 		}
-		if err := p.scheduleWrite(c, next, hasBody, batch, cleanup); err != nil {
+		if err := p.scheduleWrite(c, s.next, hasBody, s.buf, s.count, s.closed, cleanup); err != nil {
 			return err
 		}
-		transferred = true
+		s.buf = nil
+		s.transferred = true
 		return nil
 	}, Cleanup: func() {
-		if !transferred {
+		if s.buf != nil {
+			ioOwner.releaseTransferBuffer(s.buf)
+			s.buf = nil
+		}
+		if !s.transferred {
 			cleanup()
 		}
 	}})
 }
-func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource, hasBody bool, batch component.ReadResult, cleanup func()) error {
-	var next []*component.Resource
-	var failure error
-	transferred := false
+func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource, hasBody bool, buf []byte, count uint32, closed bool, cleanup func()) error {
+	s := struct {
+		next        []*component.Resource
+		pendingBuf  []byte
+		failure     error
+		transferred bool
+	}{pendingBuf: buf}
+	ioOwner := p.body.owner.network.io
 	return c.Schedule(component.AsyncWork{Owned: refs, Start: func(c *component.Caller, owned []*component.Resource) (*component.HostCompletion, error) {
-		next = owned
+		s.next = owned
 		completion := component.NewHostCompletion()
 		ctx := c.Context()
+		writeBuf := s.pendingBuf
+		s.pendingBuf = nil
 		if err := p.body.owner.worker(func() {
 			defer func() {
 				if recover() != nil {
-					failure = httpErr("internal-error")
+					s.failure = httpErr("internal-error")
 				}
-				if failure != nil {
-					p.writer.CloseWithError(failure)
-					p.body.dispose(nil, failure)
+				if writeBuf != nil {
+					ioOwner.releaseTransferBuffer(writeBuf)
+				}
+				if s.failure != nil {
+					p.writer.CloseWithError(s.failure)
+					p.body.dispose(nil, s.failure)
 				}
 				if ctx.Err() != nil {
 					completion.Cancelled()
@@ -186,51 +217,56 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 					completion.Resolve(func(*component.Caller) (*component.Value, error) { return nil, nil })
 				}
 			}()
-			if len(batch.Bytes) != 0 {
-				_, failure = p.body.owner.network.io.writeTransferString(p.writer, batch.Bytes)
+			if count != 0 {
+				_, s.failure = p.writer.Write(writeBuf[:count:count])
 			}
-			if failure == nil && batch.Closed {
+			if s.failure == nil && closed {
 				p.body.end(nil)
 				done := p.body.trailerDoneChan()
 				if done != nil {
 					select {
 					case <-done:
 					case <-p.body.ctx.Done():
-						failure = p.body.ctx.Err()
+						s.failure = p.body.ctx.Err()
 					case <-ctx.Done():
-						failure = ctx.Err()
+						s.failure = ctx.Err()
 					}
 				}
 				p.body.mu.Lock()
 				p.fields = p.body.trailersValue
-				if failure == nil {
-					failure = p.body.failure
+				if s.failure == nil {
+					s.failure = p.body.failure
 				}
 				p.body.mu.Unlock()
-				if failure == nil {
-					failure = p.writer.Close()
+				if s.failure == nil {
+					s.failure = p.writer.Close()
 				}
 			}
 		}); err != nil {
+			s.pendingBuf = writeBuf
 			return nil, err
 		}
 		return completion, nil
 	}, Done: func(c *component.Caller, cancelled bool) error {
-		if cancelled || failure != nil {
+		if cancelled || s.failure != nil {
 			p.fail(httpErr("connection-terminated"))
 			return nil
 		}
-		if batch.Closed {
+		if closed {
 			p.finished = true
 			return nil
 		}
-		if err := p.schedule(c, next, hasBody, cleanup); err != nil {
+		if err := p.schedule(c, s.next, hasBody, cleanup); err != nil {
 			return err
 		}
-		transferred = true
+		s.transferred = true
 		return nil
 	}, Cleanup: func() {
-		if !transferred {
+		if s.pendingBuf != nil {
+			ioOwner.releaseTransferBuffer(s.pendingBuf)
+			s.pendingBuf = nil
+		}
+		if !s.transferred {
 			cleanup()
 		}
 	}})
@@ -239,7 +275,9 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 // External HTTP messages can be forwarded without entering a component callback
 // from a network goroutine. Guest-backed messages use the scheduled pump above.
 type httpExternalPump struct {
+	mu       sync.Mutex
 	body     *httpBody
+	closeErr error
 	trailer  http.Header
 	expected *uint64
 	seen     uint64
@@ -247,42 +285,63 @@ type httpExternalPump struct {
 }
 
 func (p *httpExternalPump) Read(data []byte) (int, error) {
-	p.body.readerMu.Lock()
-	defer p.body.readerMu.Unlock()
-	n, err := p.body.readExternal(data)
+	p.mu.Lock()
+	body := p.body
+	if body == nil {
+		err := p.closeErr
+		p.mu.Unlock()
+		return 0, err
+	}
+	// Keep the body alive through readerMu.Unlock, including when Close runs
+	// concurrently or this read closes the pump at EOF.
+	body.acquire()
+	p.mu.Unlock()
+	defer body.release()
+	body.readerMu.Lock()
+	defer body.readerMu.Unlock()
+	n, err := body.readExternal(data)
 	if uint64(n) > ^uint64(0)-p.seen {
-		err = httpErr(p.body.sizeFailure)
+		err = httpErr(body.sizeFailure)
 	} else {
 		p.seen += uint64(n)
 	}
 	if p.expected != nil && (p.seen > *p.expected || err == io.EOF && p.seen != *p.expected) {
-		err = httpSizeError(p.body.sizeFailure, p.seen)
+		err = httpSizeError(body.sizeFailure, p.seen)
 	}
 	if err == io.EOF {
-		p.body.mu.Lock()
-		fields := p.body.trailersValue
-		p.body.mu.Unlock()
+		body.mu.Lock()
+		fields := body.trailersValue
+		body.mu.Unlock()
 		if fields != nil {
 			for _, field := range fields.Entries() {
 				p.trailer.Add(field.Name, field.Value)
 			}
 		}
-		p.body.transferred()
+		body.transferred()
 		p.Close()
 	} else if err != nil {
-		p.body.end(err)
+		body.end(err)
 	}
 	return n, err
 }
 func (p *httpExternalPump) Close() error {
 	p.once.Do(func() {
-		p.body.mu.Lock()
-		done := p.body.eof
-		p.body.mu.Unlock()
+		p.mu.Lock()
+		body := p.body
+		body.mu.Lock()
+		done := body.eof
+		body.mu.Unlock()
+		p.body = nil
 		if !done {
-			p.body.dispose(nil, httpErr("connection-terminated"))
+			p.closeErr = io.ErrClosedPipe
+		} else {
+			p.closeErr = io.EOF
 		}
-		p.body.release()
+		p.mu.Unlock()
+		if !done {
+			body.dispose(nil, httpErr("connection-terminated"))
+		}
+		body.release()
 	})
 	return nil
 }

@@ -119,7 +119,6 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	if collector == nil || !isSnapshot {
 		body.networkStop = context.AfterFunc(callCtx, func() { body.dispose(nil, callCtx.Err()) })
 	}
-	body.readTimeout = p.config.Timeout
 	body.sizeFailure = "HTTP-request-body-size"
 	if !isSnapshot || len(request.Trailer) != 0 {
 		body.trailerSnapshot = func() (*host.HTTPFields, error) {
@@ -170,9 +169,11 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	if collector != nil {
 		p.runIncoming(callCtx, cancel, stop, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, collector)
 	} else {
+		body.acquire()
 		if err = p.worker(func() {
 			p.runIncoming(callCtx, cancel, stop, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, nil)
 		}); err != nil {
+			body.release()
 			return nil, err
 		}
 	}
@@ -216,6 +217,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, stop func() bool, function *component.Function, options component.CallOptions, fields *host.HTTPFields, body *httpBody, method, path, scheme, authority string, reply *httpReply, callDone chan struct{}, collector *httpCollector) {
 	if callDone != nil {
 		defer close(callDone)
+		defer body.release()
 	}
 	defer func() {
 		if recover() != nil {
