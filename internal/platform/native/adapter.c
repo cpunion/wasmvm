@@ -204,10 +204,9 @@ static inline void wasmvm_fp_write(struct wasmvm_fp_environment env) {
 static uint32_t wasmvm_enter_impl(const void *entry, struct wasmvm_record *ctx, uint32_t integer_only) {
     if (ctx->version != 2 || ctx->used > ctx->capacity || ctx->depth > ctx->max_depth) return 0;
     if (__atomic_load_n(&ctx->control, __ATOMIC_ACQUIRE)) return 6; /* Poll */
+    /* jit_publish always restores pthread_jit_write_protect_np(1) before
+     * returning, so every thread enters native code already in execute mode. */
     if (integer_only) {
-#ifdef __APPLE__
-        pthread_jit_write_protect_np(1);
-#endif
         return ((uint32_t (*)(struct wasmvm_record *))entry)(ctx);
     }
 #ifdef __aarch64__
@@ -217,9 +216,6 @@ static uint32_t wasmvm_enter_impl(const void *entry, struct wasmvm_record *ctx, 
     wasmvm_fp_write((struct wasmvm_fp_environment){0, 0});
 #else
     struct wasmvm_fp_environment saved = wasmvm_fp_begin();
-#endif
-#ifdef __APPLE__
-    pthread_jit_write_protect_np(1);
 #endif
     uint32_t result = ((uint32_t (*)(struct wasmvm_record *))entry)(ctx);
     wasmvm_fp_write(saved);

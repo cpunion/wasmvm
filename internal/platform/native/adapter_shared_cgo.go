@@ -83,4 +83,11 @@ func sharedStore(p unsafe.Pointer, width uint32, value uint64) {
 func sharedFill(dst unsafe.Pointer, size uint64, byte byte) {
 	C.wasmvm_shared_fill(C.uintptr_t(uintptr(dst)), C.size_t(size), C.uint8_t(byte))
 }
-func sharedFence() { C.wasmvm_shared_fence() }
+func sharedFence()            { C.wasmvm_shared_fence() }
+func cancel(p unsafe.Pointer) { C.wasmvm_cancel((*C.struct_wasmvm_record)(p)) }
+func enter(p, ctx unsafe.Pointer, integerOnly bool) Exit {
+	if integerOnly {
+		return Exit(C.wasmvm_enter_integer(p, (*C.struct_wasmvm_record)(ctx)))
+	}
+	return Exit(C.wasmvm_enter(p, (*C.struct_wasmvm_record)(ctx)))
+}

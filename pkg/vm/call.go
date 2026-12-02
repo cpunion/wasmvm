@@ -174,6 +174,15 @@ func (s *Store) CallRef(ctx context.Context, fn Value, args []Value, options Cal
 	}
 	return op.callPublic(Extern{store: s, external: state.Extern{Owner: s.state, Kind: 0, Function: raw.Lo}}, args)
 }
+func typesHaveReference(types []wasm.ValueType) bool {
+	for _, t := range types {
+		if t.IsReference() {
+			return true
+		}
+	}
+	return false
+}
+
 func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	s := op.store
 	if fn.store != s {
@@ -187,9 +196,15 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 		return CallResult{}, ErrReference
 	}
 	var rawBuf [16]value.Value
-	s.mu.Lock()
-	raw, err := s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
-	s.mu.Unlock()
+	var raw []value.Value
+	var err error
+	if typesHaveReference(f.Signature.Params) {
+		s.mu.Lock()
+		raw, err = s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
+		s.mu.Unlock()
+	} else {
+		raw, err = s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
+	}
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -197,9 +212,14 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	if err != nil {
 		return CallResult{FuelRemaining: op.fuel}, err
 	}
-	s.mu.Lock()
-	out, err := s.encodeValuesLocked(result, f.Signature.Results)
-	s.mu.Unlock()
+	var out []Value
+	if typesHaveReference(f.Signature.Results) {
+		s.mu.Lock()
+		out, err = s.encodeValuesLocked(result, f.Signature.Results)
+		s.mu.Unlock()
+	} else {
+		out, err = s.encodeValuesLocked(result, f.Signature.Results)
+	}
 	return CallResult{Values: out, FuelRemaining: op.fuel}, err
 }
 func (s *Store) decodeValuesLocked(values []Value, types []wasm.ValueType) ([]value.Value, error) {
@@ -262,34 +282,48 @@ func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error)
 		return nil, resourceLimit("host reentry depth")
 	}
 	op.depth++
-	defer op.leaveCall()
-	limits, err := op.executionLimits(nil)
-	if err != nil {
-		return nil, err
+	limits := op.store.config.Execution
+	if len(op.frames) != 0 {
+		var err error
+		limits, err = op.executionLimits(nil)
+		if err != nil {
+			op.depth--
+			return nil, err
+		}
 	}
-	w, err := op.acquireWorkspace(op.store.config.Execution)
+	w, err := op.acquireWorkspace(limits)
 	if err != nil {
+		op.depth--
 		return nil, err
 	}
 	e := w.execution
-	if err := e.SetLimits(limits); err != nil {
-		op.releaseWorkspace(w)
-		return nil, err
-	}
-	defer op.releaseWorkspace(w)
 	if err := e.Start(ref, args); err != nil {
+		op.releaseWorkspace(w)
+		op.depth--
 		return nil, err
 	}
+	status := e.Run()
+	op.fuel = e.Fuel()
+	switch status {
+	case execute.Done:
+		res := e.Results()
+		op.releaseWorkspace(w)
+		op.depth--
+		return res, nil
+	case execute.Failed:
+		err := op.guestError(e.Err())
+		op.releaseWorkspace(w)
+		op.depth--
+		return nil, err
+	default:
+		return op.callHostLoop(w, e, status)
+	}
+}
+
+func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status execute.Status) ([]value.Value, error) {
+	defer op.leaveCall()
+	defer op.releaseWorkspace(w)
 	for {
-		limits, err := op.executionLimits(e)
-		if err != nil {
-			return nil, err
-		}
-		if err := e.SetLimits(limits); err != nil {
-			return nil, err
-		}
-		status := e.Run()
-		op.fuel = e.Fuel()
 		switch status {
 		case execute.Done:
 			return e.Results(), nil
@@ -309,6 +343,15 @@ func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error)
 				return nil, op.guestError(err)
 			}
 		}
+		limits, err := op.executionLimits(e)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.SetLimits(limits); err != nil {
+			return nil, err
+		}
+		status = e.Run()
+		op.fuel = e.Fuel()
 	}
 }
 func (op *operation) leaveCall() { op.depth-- }

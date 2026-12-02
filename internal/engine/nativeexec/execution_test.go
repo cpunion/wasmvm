@@ -202,6 +202,9 @@ func TestNativeRejectsStaleOrMismatchedArtifacts(t *testing.T) {
 			base, want := 0, error(wasm.ErrInvalid)
 			switch kind {
 			case "module":
+				if _, _, err := e.Run(fn, 0, 1, 0, 0); err != nil {
+					t.Fatal(err)
+				}
 				delete(e.modules, m)
 				want = wasm.ErrUnsupported
 			case "function":

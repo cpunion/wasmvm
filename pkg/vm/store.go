@@ -98,15 +98,17 @@ func (e *Engine) NewStore(config StoreConfig) (*Store, error) {
 func resourceLimit(detail string) error { return &wasm.Error{Kind: wasm.ErrLimit, Detail: detail} }
 func (s *Store) begin(ctx context.Context, options CallOptions) (*operation, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closing {
+		s.mu.Unlock()
 		return nil, wasm.ErrClosed
 	}
 	if s.active != nil {
+		s.mu.Unlock()
 		return nil, ErrBusy
 	}
 	ctx = contextOrBackground(ctx)
 	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 	watch := s.engine.config.Backend == "native" && ctx.Done() != nil
@@ -127,6 +129,7 @@ func (s *Store) begin(ctx context.Context, options CallOptions) (*operation, err
 		op.stopInterrupt = context.AfterFunc(op.ctx, op.interrupt)
 	}
 	s.active = op
+	s.mu.Unlock()
 	return op, nil
 }
 
@@ -183,7 +186,6 @@ func (op *operation) finish() {
 	op.continuations = nil
 	op.inlineConts = [4]*Continuation{}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.active = nil
 	if s.closing {
 		s.closeLocked()
@@ -199,6 +201,7 @@ func (op *operation) finish() {
 		op.options, op.fuel, op.collect = CallOptions{}, 0, false
 		s.idleOperation = op
 	}
+	s.mu.Unlock()
 }
 
 func (op *operation) finishContinuations() {
