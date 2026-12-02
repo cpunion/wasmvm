@@ -29,6 +29,7 @@ func TestIntegerModuleIncludesEveryBodyAndColdOperation(t *testing.T) {
 		{Op: 0xfd000c}, {Op: 0xfd000d}, {Op: 0xfd000e}, {Op: 0xfd0011},
 		{Op: 0xfd001b}, {Op: 0xfd0051}, {Op: 0xfd0056}, {Op: 0xfd005a},
 		{Op: 0xfd005c}, {Op: 0xfd008e}, {Op: 0xfd00ae}, {Op: 0xfd00ba},
+		{Op: 0xfb0000}, {Op: 0xfb0002}, {Op: 0xfb0005}, {Op: 0xfb001c},
 		{Op: slots.ControlBase + uint32(ir.Return)},
 	}}
 	if !proves(&slots.Module{Functions: []*slots.Function{pure}}) {
@@ -87,7 +88,7 @@ func TestIntegerModuleIncludesEveryBodyAndColdOperation(t *testing.T) {
 		0xfd0092, 0xfd0093, // i16x8.sub_sat_s/u (SQSUB/UQSUB)
 		0xfd00e0, 0xfd00e4, 0xfd00f0, 0xfd00f8, 0xfd00ff, // f32x4/f64x2/trunc_sat/convert
 		0xfd0100, 0xfd0105, 0xfd0111, // relaxed SIMD
-		0xfc0000, 0xfb0000, 0xe0, 0x19, 0xfe0004, 0xfe004f, ^uint32(0),
+		0xfc0000, 0xfb001f, 0xe0, 0x19, 0xfe0004, 0xfe004f, ^uint32(0),
 	} {
 		cold := &slots.Function{Code: []slots.Instruction{{Op: slots.ControlBase + uint32(ir.Return)}, {Op: op}}}
 		if proves(&slots.Module{Functions: []*slots.Function{pure, cold}}) {

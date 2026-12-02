@@ -153,7 +153,7 @@ func (c *Caller) WriteMemory(index uint32, offset uint64, src []byte) error {
 	return nil
 }
 func (s *Store) Call(ctx context.Context, fn Extern, args []Value, options CallOptions) (CallResult, error) {
-	op, err := s.begin(ctx, options)
+	op, err := s.beginCall(ctx, options)
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -161,7 +161,7 @@ func (s *Store) Call(ctx context.Context, fn Extern, args []Value, options CallO
 	return op.callPublic(fn, args)
 }
 func (s *Store) CallRef(ctx context.Context, fn Value, args []Value, options CallOptions) (CallResult, error) {
-	op, err := s.begin(ctx, options)
+	op, err := s.beginCall(ctx, options)
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -195,7 +195,7 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	if !ok {
 		return CallResult{}, ErrReference
 	}
-	var rawBuf [16]value.Value
+	var rawBuf [4]value.Value
 	var raw []value.Value
 	var err error
 	if typesHaveReference(f.Signature.Params) {
@@ -217,8 +217,21 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 		s.mu.Lock()
 		out, err = s.encodeValuesLocked(result, f.Signature.Results)
 		s.mu.Unlock()
-	} else {
-		out, err = s.encodeValuesLocked(result, f.Signature.Results)
+	} else if n := len(result); n != 0 {
+		if n <= 4 {
+			if s.resultBlock == nil || int(s.nextResult)+n > len(s.resultBlock) {
+				s.resultBlock = new([32]Value)
+				s.nextResult = 0
+			}
+			start := int(s.nextResult)
+			s.nextResult += uint8(n)
+			out = s.resultBlock[start : start+n : start+n]
+			for i, v := range result {
+				out[i] = Value{kind: f.Signature.Results[i], bits: v}
+			}
+		} else {
+			out, err = s.encodeValuesLocked(result, f.Signature.Results)
+		}
 	}
 	return CallResult{Values: out, FuelRemaining: op.fuel}, err
 }
@@ -275,30 +288,46 @@ func (s *Store) encodeValuesIntoLocked(values []value.Value, types []wasm.ValueT
 	return out, nil
 }
 func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error) {
-	if err := op.ctx.Err(); err != nil {
-		return nil, err
+	if op.cancelParent != nil || op.background.canceled.Load() {
+		if err := op.ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if op.depth > op.store.config.MaxReentry {
 		return nil, resourceLimit("host reentry depth")
 	}
 	op.depth++
-	limits := op.store.config.Execution
-	if len(op.frames) != 0 {
+	var w *callWorkspace
+	if op.depth == 1 && op.workspace != nil {
+		w = op.workspace
+	} else {
+		limits := op.store.config.Execution
+		if len(op.frames) != 0 {
+			var err error
+			limits, err = op.executionLimits(nil)
+			if err != nil {
+				op.depth--
+				return nil, err
+			}
+		}
 		var err error
-		limits, err = op.executionLimits(nil)
+		w, err = op.acquireWorkspace(limits)
 		if err != nil {
 			op.depth--
 			return nil, err
 		}
 	}
-	w, err := op.acquireWorkspace(limits)
-	if err != nil {
-		op.depth--
-		return nil, err
+	owned := op.depth == 1 && op.ownedWorkspace && w == op.workspace
+	if owned {
+		op.workspaceDone = false
 	}
 	e := w.execution
 	if err := e.Start(ref, args); err != nil {
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return nil, err
 	}
@@ -307,30 +336,48 @@ func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error)
 	switch status {
 	case execute.Done:
 		res := e.Results()
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return res, nil
 	case execute.Failed:
 		err := op.guestError(e.Err())
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return nil, err
 	default:
-		return op.callHostLoop(w, e, status)
+		return op.callHostLoop(w, e, status, owned)
 	}
 }
 
-func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status execute.Status) ([]value.Value, error) {
+func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status execute.Status, owned bool) ([]value.Value, error) {
 	defer op.leaveCall()
-	defer op.releaseWorkspace(w)
+	completed := false
+	defer func() {
+		if owned {
+			op.workspaceDone = completed
+		} else {
+			op.releaseWorkspace(w)
+		}
+	}()
 	for {
 		switch status {
 		case execute.Done:
+			completed = true
 			return e.Results(), nil
 		case execute.Failed:
+			completed = true
 			return nil, op.guestError(e.Err())
 		case execute.HostRequest:
 			if err := op.ctx.Err(); err != nil {
+				completed = true
 				return nil, err
 			}
 			request := e.Host()
@@ -340,14 +387,17 @@ func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status
 			}
 			e.SetFuel(op.fuel)
 			if err = e.ResumeHost(results, err); err != nil {
+				completed = true
 				return nil, op.guestError(err)
 			}
 		}
 		limits, err := op.executionLimits(e)
 		if err != nil {
+			completed = true
 			return nil, err
 		}
 		if err := e.SetLimits(limits); err != nil {
+			completed = true
 			return nil, err
 		}
 		status = e.Run()

@@ -22,6 +22,7 @@ type Execution struct {
 	metered         bool
 	owned           bool
 	stop            func() bool
+	cancelFlag      *atomic.Bool
 	interrupted     atomic.Bool
 	reusable        bool
 	values          []value.Value
@@ -90,14 +91,18 @@ func (e *Execution) begin(ctx context.Context, metered, owned bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.entryState = native.State{}
 	e.ctx, e.metered, e.owned = ctx, metered, owned
+	e.cancelFlag = nil
 	e.reusable = false
 	if !owned {
 		e.stop = context.AfterFunc(ctx, e.native.Cancel)
 	}
 	return nil
 }
+
+// SetCancellationFlag binds an owner-controlled signal for fast pre-entry
+// polling when the bound context is a private background operation.
+func (e *Execution) SetCancellationFlag(flag *atomic.Bool) { e.cancelFlag = flag }
 
 // Interrupt is concurrent with Run. The owner serializes it with Close and
 // rebinding. Native cancellation is sticky, so interrupted storage is retired.
@@ -120,7 +125,7 @@ func (e *Execution) Suspend() bool {
 	if e.stop != nil {
 		stopped = e.stop() && stopped
 	}
-	e.stop, e.ctx, e.runtimeInstance = nil, nil, nil
+	e.stop, e.ctx, e.cancelFlag, e.runtimeInstance = nil, nil, nil, nil
 	owned := e.owned
 	e.owned = false
 	e.entryState = native.State{}
@@ -331,8 +336,10 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 	}
 	instance := fn.Instance
 	for {
-		if err := e.ctx.Err(); err != nil {
-			return 0, s.Fuel, err
+		if e.cancelFlag == nil || e.cancelFlag.Load() {
+			if err := e.ctx.Err(); err != nil {
+				return 0, s.Fuel, err
+			}
 		}
 		previousFuel := s.Fuel
 		var exit native.Exit
