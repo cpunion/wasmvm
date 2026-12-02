@@ -184,7 +184,7 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 		return Value{}, err
 	}
 	source.Owned = nil
-	ends := new([2]asyncEnd)
+	ends := in.acquireEndPair()
 	var scope *namespace
 	if len(t.resources) == 0 {
 		if in.hostSourceScope == nil {
@@ -196,6 +196,7 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 	}
 	r, w, err := in.initEnds(ends, nil, scope, t.typ)
 	if err != nil {
+		in.releaseEndPair(ends)
 		return Value{}, err
 	}
 	state := &sourceState{source: source, in: in, values: n, bytes: bytes, writer: w, hasOwned: n != 0}
@@ -329,8 +330,10 @@ func (w *asyncEnd) closeSource() {
 		}
 	}
 	if p := source.close(); p != nil {
+		w.markRetired()
 		panic(p)
 	}
+	w.markRetired()
 }
 
 func (in *Instance) tryImmediateSourceRead(c *vm.Caller, r, w *asyncEnd, b *guestBuffer, batch *model.Type) (bool, error) {

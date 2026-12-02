@@ -100,18 +100,18 @@ type callbackCallerAllocation struct {
 }
 
 type callbackCallerAllocator struct {
-	block *[2]callbackCallerAllocation
+	block *[5]callbackCallerAllocation
 	next  uint8
 }
 
-func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function, prompt bool) *Caller {
+func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function, prompt bool, owner *hostCall) *Caller {
 	var allocation *callbackCallerAllocation
 	if a.block == nil && a.next == 0 {
-		a.next = 2
+		a.next = 5
 		allocation = &callbackCallerAllocation{}
 	} else {
 		if a.block == nil || a.next == uint8(len(a.block)) {
-			a.block = new([2]callbackCallerAllocation)
+			a.block = new([5]callbackCallerAllocation)
 			a.next = 0
 		}
 		allocation = &a.block[a.next]
@@ -122,6 +122,7 @@ func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function
 	allocation.state.instance = in
 	allocation.state.function = f
 	allocation.state.prompt = prompt
+	allocation.state.owner = owner
 	allocation.caller.callerState = &allocation.state
 	return &allocation.caller
 }
@@ -129,8 +130,12 @@ func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function
 func (a *callbackCallerAllocator) clear() { a.block, a.next = nil, 0 }
 
 func newCallbackCaller(core *vm.Caller, in *Instance, f *Function, prompt bool) *Caller {
+	return newCallbackCallerForHost(core, in, f, prompt, nil)
+}
+
+func newCallbackCallerForHost(core *vm.Caller, in *Instance, f *Function, prompt bool, owner *hostCall) *Caller {
 	if in != nil {
-		return in.callers.new(core, in, f, prompt)
+		return in.callers.new(core, in, f, prompt, owner)
 	}
 	allocation := &callbackCallerAllocation{}
 	allocation.state.active = true
@@ -138,36 +143,71 @@ func newCallbackCaller(core *vm.Caller, in *Instance, f *Function, prompt bool) 
 	allocation.state.instance = in
 	allocation.state.function = f
 	allocation.state.prompt = prompt
+	allocation.state.owner = owner
 	allocation.caller.callerState = &allocation.state
 	return &allocation.caller
 }
 
-type callerState struct {
-	mu            sync.Mutex
-	active        bool
-	prompt        bool
-	core          *vm.Caller
-	instance      *Instance
-	function      *Function
+type callerLists struct {
 	inlineCreated [3]*Resource
 	inlineReads   [1]*pendingHostRead
 	created       []*Resource
 	reads         []*pendingHostRead
-	ctx           context.Context
+}
+
+type callerState struct {
+	mu       sync.Mutex
+	active   bool
+	prompt   bool
+	core     *vm.Caller
+	instance *Instance
+	function *Function
+	owner    *hostCall
+	lists    *callerLists
+	ctx      context.Context
 }
 
 func (c *callerState) addCreated(ref *Resource) {
-	if c.created == nil {
-		c.created = c.inlineCreated[:0]
+	if h := c.owner; h != nil {
+		if h.created == nil {
+			h.created = h.inlineCreated[:0]
+		}
+		h.created = append(h.created, ref)
+		return
 	}
-	c.created = append(c.created, ref)
+	if c.lists == nil {
+		c.lists = &callerLists{}
+	}
+	if c.lists.created == nil {
+		c.lists.created = c.lists.inlineCreated[:0]
+	}
+	c.lists.created = append(c.lists.created, ref)
 }
 
 func (c *callerState) addRead(r *pendingHostRead) {
-	if c.reads == nil {
-		c.reads = c.inlineReads[:0]
+	if h := c.owner; h != nil {
+		if h.reads == nil {
+			h.reads = h.inlineReads[:0]
+		}
+		h.reads = append(h.reads, r)
+		return
 	}
-	c.reads = append(c.reads, r)
+	if c.lists == nil {
+		c.lists = &callerLists{}
+	}
+	if c.lists.reads == nil {
+		c.lists.reads = c.lists.inlineReads[:0]
+	}
+	c.lists.reads = append(c.lists.reads, r)
+}
+
+func (c *callerState) takeCreated() []*Resource {
+	if c.lists == nil {
+		return nil
+	}
+	created := c.lists.created
+	c.lists = nil
+	return created
 }
 
 // FunctionInfo returns this callback's immutable, instance-bound signature.

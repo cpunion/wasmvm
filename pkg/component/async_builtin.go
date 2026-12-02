@@ -54,7 +54,9 @@ func (in *Instance) asyncValueBuiltin(caller *vm.Caller, n *namespace, p *valida
 				return scalarStep{}, wasm.ErrTrap
 			}
 			e.detach()
-			return scalarStep{}, n.handles.RemoveOpaque(e.id)
+			err := n.handles.RemoveOpaque(e.id)
+			e.markRetired()
+			return scalarStep{}, err
 		}
 		if !p.Async && e.waitable.set != nil {
 			return scalarStep{}, wasm.ErrTrap
@@ -155,6 +157,9 @@ func forwardEnds(c *vm.Caller, src, dst *asyncEnd) error {
 		src.detach()
 		dst.detach()
 	}
-	src.n.handles.RemoveOpaque(src.id)
-	return dst.n.handles.RemoveOpaque(dst.id)
+	_ = src.n.handles.RemoveOpaque(src.id)
+	src.markRetired()
+	err := dst.n.handles.RemoveOpaque(dst.id)
+	dst.markRetired()
+	return err
 }

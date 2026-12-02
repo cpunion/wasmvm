@@ -18,8 +18,14 @@ const (
 // One state machine serves all readable/writable future/stream endpoints.
 // State transitions occur on event delivery, preserving buffer ownership until
 // the consumer actually observes completion, cancellation or peer closure.
+type asyncEndPair struct {
+	ends    [2]asyncEnd
+	retired uint8
+}
+
 type asyncEnd struct {
 	in             *Instance
+	pair           *asyncEndPair
 	typ            *model.Type
 	scope, n       *namespace
 	id             uint32
@@ -99,12 +105,34 @@ func (e *asyncEnd) detach() {
 	}
 	e.buffer = nil
 }
+func (e *asyncEnd) markRetired() {
+	pair := e.pair
+	if pair == nil {
+		return
+	}
+	in := e.in
+	e.id = 0
+	e.pair = nil
+	pair.retired++
+	if pair.retired == 2 &&
+		pair.ends[0].group == nil && pair.ends[1].group == nil &&
+		pair.ends[0].waitable.set == nil && pair.ends[1].waitable.set == nil &&
+		pair.ends[0].source == nil && pair.ends[1].source == nil &&
+		in != nil && len(in.freeEndPairs) < 16 {
+		*pair = asyncEndPair{}
+		in.freeEndPairs = append(in.freeEndPairs, pair)
+	}
+}
+
 func (e *asyncEnd) abort() {
 	if e.source != nil {
 		e.closeSource()
 		return
 	}
-	defer e.table().RemoveOpaque(e.id)
+	defer func() {
+		_ = e.table().RemoveOpaque(e.id)
+		e.markRetired()
+	}()
 	e.detach()
 }
 func (in *Instance) waitable(n *namespace, id uint32) (*waitable, error) {
@@ -147,22 +175,44 @@ func (in *Instance) end(n *namespace, id uint32, t *model.Type, read bool) (*asy
 func (in *Instance) newEnds(n *namespace, t *model.Type) (*asyncEnd, *asyncEnd, error) {
 	return in.allocateEnds(n, n, t)
 }
-func (in *Instance) allocateEnds(n, scope *namespace, t *model.Type) (*asyncEnd, *asyncEnd, error) {
-	// The paired endpoints start together but retain independent handles and
-	// state transitions. Their shared allocation never reuses a retired endpoint.
-	pair := &[2]asyncEnd{}
-	return in.initEnds(pair, n, scope, t)
+func (in *Instance) acquireEndPair() *asyncEndPair {
+	if n := len(in.freeEndPairs); n != 0 {
+		pair := in.freeEndPairs[n-1]
+		in.freeEndPairs[n-1] = nil
+		in.freeEndPairs = in.freeEndPairs[:n-1]
+		return pair
+	}
+	return &asyncEndPair{}
 }
 
-func (in *Instance) initEnds(pair *[2]asyncEnd, n, scope *namespace, t *model.Type) (*asyncEnd, *asyncEnd, error) {
+func (in *Instance) releaseEndPair(pair *asyncEndPair) {
+	if pair == nil || len(in.freeEndPairs) >= 16 {
+		return
+	}
+	*pair = asyncEndPair{}
+	in.freeEndPairs = append(in.freeEndPairs, pair)
+}
+
+func (in *Instance) allocateEnds(n, scope *namespace, t *model.Type) (*asyncEnd, *asyncEnd, error) {
+	pair := in.acquireEndPair()
+	r, w, err := in.initEnds(pair, n, scope, t)
+	if err != nil {
+		in.releaseEndPair(pair)
+		return nil, nil, err
+	}
+	return r, w, nil
+}
+
+func (in *Instance) initEnds(pair *asyncEndPair, n, scope *namespace, t *model.Type) (*asyncEnd, *asyncEnd, error) {
 	table := in.hostResources
 	if n != nil {
 		in.resourceTable(n)
 		table = n.handles
 	}
-	pair[0] = asyncEnd{in: in, typ: t, scope: scope, n: n, read: true, state: endIdle}
-	pair[1] = asyncEnd{in: in, typ: t, scope: scope, n: n, state: endIdle}
-	r, w := &pair[0], &pair[1]
+	pair.retired = 0
+	pair.ends[0] = asyncEnd{in: in, pair: pair, typ: t, scope: scope, n: n, read: true, state: endIdle}
+	pair.ends[1] = asyncEnd{in: in, pair: pair, typ: t, scope: scope, n: n, state: endIdle}
+	r, w := &pair.ends[0], &pair.ends[1]
 	r.other, w.other = w, r
 	r.waitable.producer = r
 	w.waitable.producer = w

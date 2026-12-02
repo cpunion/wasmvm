@@ -63,6 +63,7 @@ type Instance struct {
 	freeScheduledTasks    []*scheduledTask
 	freeSourceReads       []*sourceReadTask
 	freeWaitableSets      []*waitableSet
+	freeEndPairs          []*asyncEndPair
 	references            canonical.ReferenceAllocator
 	borrowScopes          canonical.BorrowScopeAllocator
 	callers               callbackCallerAllocator
@@ -139,6 +140,7 @@ func (in *Instance) finishShutdown() {
 	in.freeScheduledTasks = nil
 	in.freeSourceReads = nil
 	in.freeWaitableSets = nil
+	in.freeEndPairs = nil
 	in.references.Clear()
 	in.borrowScopes.Clear()
 	in.callers.clear()

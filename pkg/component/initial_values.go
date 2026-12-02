@@ -63,8 +63,9 @@ func (in *Instance) createInitialValue(core *vm.Caller, factory ValueFactory) (V
 		c.mu.Lock()
 		c.active = false
 		c.mu.Unlock()
-		in.initialCreated = append(in.initialCreated, c.created...)
-		c.created = nil
+		if created := c.takeCreated(); len(created) != 0 {
+			in.initialCreated = append(in.initialCreated, created...)
+		}
 	}()
 	return factory(c)
 }

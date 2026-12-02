@@ -97,37 +97,14 @@ func (f *Function) hostParameters(core *vm.Caller, args []Value, borrowed bool, 
 	return h, nil
 }
 func (h *hostCall) caller(core *vm.Caller) *Caller {
-	return newCallbackCaller(core, h.function.instance, h.function, h.prompt)
+	return newCallbackCallerForHost(core, h.function.instance, h.function, h.prompt, h)
 }
 func (h *hostCall) expire(c *Caller) {
 	c.mu.Lock()
 	c.active = false
 	c.function = nil
+	c.owner = nil
 	c.mu.Unlock()
-	if len(c.created) != 0 {
-		if len(h.created) == 0 && len(c.created) > len(h.inlineCreated) {
-			h.created = c.created
-		} else {
-			if h.created == nil {
-				h.created = h.inlineCreated[:0]
-			}
-			h.created = append(h.created, c.created...)
-		}
-		c.created = nil
-		c.inlineCreated = [3]*Resource{}
-	}
-	if len(c.reads) != 0 {
-		if len(h.reads) == 0 && len(c.reads) > len(h.inlineReads) {
-			h.reads = c.reads
-		} else {
-			if h.reads == nil {
-				h.reads = h.inlineReads[:0]
-			}
-			h.reads = append(h.reads, c.reads...)
-		}
-		c.reads = nil
-		c.inlineReads = [1]*pendingHostRead{}
-	}
 }
 func (h *hostCall) invoke(core *vm.Caller, fn func(*Caller) (*Value, error)) (*Value, error) {
 	c := h.caller(core)
