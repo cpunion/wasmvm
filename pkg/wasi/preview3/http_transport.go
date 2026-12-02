@@ -171,6 +171,9 @@ func httpTransportError(err error, fallback string) error {
 }
 func (p *HTTP) fieldsFromHeader(header http.Header) (*host.HTTPFields, error) {
 	if len(header) == 0 {
+		if p.emptyFields != nil {
+			return p.emptyFields, nil
+		}
 		return host.NewHTTPFields(p.fields, nil, true)
 	}
 	if uint64(len(header)) > uint64(p.config.MaxHeaderFields) {
@@ -193,7 +196,7 @@ func (p *HTTP) fieldsFromHeader(header http.Header) (*host.HTTPFields, error) {
 	return host.NewHTTPFields(p.fields, fields, true)
 }
 func httpHeader(fields *host.HTTPFields) http.Header {
-	if fields == nil {
+	if fields == nil || fields.Len() == 0 {
 		return http.Header{}
 	}
 	out := make(http.Header, fields.Len())

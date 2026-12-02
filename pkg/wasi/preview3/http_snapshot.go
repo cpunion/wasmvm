@@ -73,18 +73,25 @@ func (b *httpBody) readSnapshot(reader io.ReadCloser) (data string, err error, r
 	if !ok || r == nil || !b.readerMu.TryLock() {
 		return "", nil, false
 	}
-	defer b.readerMu.Unlock()
 	if !r.mu.TryLock() {
+		b.readerMu.Unlock()
 		return "", nil, false
 	}
-	data, err = r.takeLocked(int(b.owner.network.io.config.MaxReadBytes))
+	maxRead := int(b.owner.network.io.config.MaxReadBytes)
+	data, err = r.takeLocked(maxRead)
 	if err == nil && r.offset == len(r.data) {
 		// The immutable source establishes EOF with its final bytes. Ordinary
 		// Reader callers keep their separate-read EOF contract.
 		err = io.EOF
 	}
 	r.mu.Unlock()
+	if b.trailerSnapshot == nil {
+		n, ferr := b.finishExternalRead(len(data), maxRead, err)
+		b.readerMu.Unlock()
+		return data[:n], ferr, true
+	}
 	ready = true
+	defer b.readerMu.Unlock()
 	defer func() {
 		if recover() != nil {
 			data, err = "", httpErr("internal-error")
@@ -92,6 +99,6 @@ func (b *httpBody) readSnapshot(reader io.ReadCloser) (data string, err error, r
 			b.closeReader()
 		}
 	}()
-	n, err := b.finishExternalRead(len(data), int(b.owner.network.io.config.MaxReadBytes), err)
+	n, err := b.finishExternalRead(len(data), maxRead, err)
 	return data[:n], err, true
 }

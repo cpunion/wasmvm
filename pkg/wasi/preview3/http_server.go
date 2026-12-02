@@ -4,6 +4,7 @@ package preview3
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -99,8 +100,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		return nil, err
 	}
 	defer body.release()
-	callCtx, cancel := context.WithTimeout(ctx, p.config.Timeout)
-	stop := context.AfterFunc(p.ctx, cancel)
+	callCtx, cancel, stop := p.startCallContext(ctx)
 	accepted := false
 	defer func() {
 		if !accepted {
@@ -282,10 +282,15 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 				return failed
 			}
 			message.body.handled()
-			message.body.mu.Lock()
-			message.body.unpooled = true
-			message.body.mu.Unlock()
-			response.Body = &httpCallBody{ReadCloser: stream, done: callDone, interrupt: context.AfterFunc(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }), release: message.body.release, cancel: cancel, stop: stop}
+			response.Body = &httpCallBody{
+				ReadCloser: stream,
+				body:       message.body,
+				done:       callDone,
+				interrupt:  context.AfterFunc(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }),
+				release:    message.body.release,
+				cancel:     cancel,
+				stop:       stop,
+			}
 			owned = false
 			reply.set(response, nil)
 			return nil
@@ -302,6 +307,9 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 		reply.set(nil, nil)
 		return nil
 	})
+	if failed != nil && errors.Is(failed, context.Canceled) && callCtx.Err() == context.DeadlineExceeded {
+		failed = context.DeadlineExceeded
+	}
 	if collector != nil {
 		collector.fuel, collector.failure = fuel, failed
 	}
@@ -316,6 +324,7 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 
 type httpCallBody struct {
 	io.ReadCloser
+	body      *httpBody
 	once      sync.Once
 	release   func()
 	cancel    context.CancelFunc
@@ -327,8 +336,8 @@ type httpCallBody struct {
 
 func (b *httpCallBody) discard() (err error) {
 	b.once.Do(func() {
-		if b.interrupt != nil {
-			b.interrupt()
+		if b.interrupt != nil && !b.interrupt() && b.body != nil {
+			b.body.markUnpooled()
 		}
 		err = b.ReadCloser.Close()
 		b.release()

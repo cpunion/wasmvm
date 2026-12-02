@@ -12,12 +12,12 @@ import (
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
-func awaitIdle(t *testing.T, p *IO, count int) []chan func() {
+func awaitIdle(t *testing.T, p *IO, count int) []chan ioWorkerJob {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		p.mu.Lock()
-		idle, active := append([]chan func(){}, p.idleWorkers...), p.activeWorkers
+		idle, active := append([]chan ioWorkerJob{}, p.idleWorkers...), p.activeWorkers
 		p.mu.Unlock()
 		if len(idle) == count && active == 0 {
 			return idle

@@ -62,10 +62,12 @@ type Instance struct {
 	freeGuestTasks        []*guestComponentTask
 	freeScheduledTasks    []*scheduledTask
 	freeSourceReads       []*sourceReadTask
+	freeWaitableSets      []*waitableSet
 	references            canonical.ReferenceAllocator
 	borrowScopes          canonical.BorrowScopeAllocator
 	callers               callbackCallerAllocator
 	tasks                 *taskScheduler
+	taskSched             taskScheduler
 	heldValues, heldBytes uint64
 	bufferTypes           map[*model.Type]*model.Type
 	sourceReadPlans       map[*model.Type]*sourceReadPlan
@@ -75,6 +77,7 @@ type Instance struct {
 	resourceTables        []*canonical.Resources
 	resourceBudget        *canonical.ResourceBudget
 	hostResources         *canonical.Resources
+	hostSourceScope       *namespace
 	hostTypes             map[*hostResourceDefinition]*resourceType
 	importResourceIDs     map[uint64]*resourceType
 	functionChecks        []pendingFunctionCheck
@@ -135,6 +138,7 @@ func (in *Instance) finishShutdown() {
 	in.freeGuestTasks = nil
 	in.freeScheduledTasks = nil
 	in.freeSourceReads = nil
+	in.freeWaitableSets = nil
 	in.references.Clear()
 	in.borrowScopes.Clear()
 	in.callers.clear()

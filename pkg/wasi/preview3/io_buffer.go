@@ -11,10 +11,18 @@ func (p *IO) acquireTransferBuffer(size int) []byte {
 	}
 	var buffer []byte
 	p.mu.Lock()
-	if n := len(p.idleBuffers); n != 0 {
-		buffer = p.idleBuffers[n-1]
-		p.idleBuffers[n-1] = nil
-		p.idleBuffers = p.idleBuffers[:n-1]
+	best := -1
+	for i, candidate := range p.idleBuffers {
+		if cap(candidate) >= size && (best < 0 || cap(candidate) < cap(p.idleBuffers[best])) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		buffer = p.idleBuffers[best]
+		last := len(p.idleBuffers) - 1
+		p.idleBuffers[best] = p.idleBuffers[last]
+		p.idleBuffers[last] = nil
+		p.idleBuffers = p.idleBuffers[:last]
 	}
 	p.mu.Unlock()
 	if cap(buffer) < size {

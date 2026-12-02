@@ -58,7 +58,7 @@ type IO struct {
 	done                  chan struct{}
 	workers               sync.WaitGroup
 	activeWorkers         uint64
-	idleWorkers           []chan func()
+	idleWorkers           []chan ioWorkerJob
 	idleBuffers           [][]byte
 	operations            map[*ioOperation]struct{}
 	cleanupErr            error

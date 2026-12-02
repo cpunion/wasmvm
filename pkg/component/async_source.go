@@ -185,7 +185,15 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 	}
 	source.Owned = nil
 	ends := new([2]asyncEnd)
-	scope := &namespace{resources: t.resources, handles: in.hostResources}
+	var scope *namespace
+	if len(t.resources) == 0 {
+		if in.hostSourceScope == nil {
+			in.hostSourceScope = &namespace{handles: in.hostResources}
+		}
+		scope = in.hostSourceScope
+	} else {
+		scope = &namespace{resources: t.resources, handles: in.hostResources}
+	}
 	r, w, err := in.initEnds(ends, nil, scope, t.typ)
 	if err != nil {
 		return Value{}, err
