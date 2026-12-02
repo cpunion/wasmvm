@@ -56,8 +56,11 @@ func TestDirectMemoryOperandsEveryColdFrameAndEffect(t *testing.T) {
 						if err != nil {
 							t.Fatal(arch, pair, offset, constant, err)
 						}
-						if arch == "amd64" && c.DirectMemoryOperands == 0 || arch == "arm64" && c.DirectMemoryOperands != 0 {
-							t.Fatal(arch, pair, offset, constant, "wrong direct selection", c.DirectMemoryOperands)
+						_, size := memoryAccess(pair[0])
+						total := uint64(3) + uint64(offset)
+						wantDirect := arch == "amd64" || (arch == "arm64" && constant && total%uint64(size) == 0 && total/uint64(size) < 4096)
+						if (c.DirectMemoryOperands != 0) != wantDirect {
+							t.Fatal(arch, pair, offset, constant, "wrong direct selection", c.DirectMemoryOperands, wantDirect)
 						}
 					}
 					if !native.Available {

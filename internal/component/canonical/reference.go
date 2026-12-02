@@ -17,10 +17,10 @@ type Reference struct {
 type referenceState struct {
 	// The binding never changes. Moving or invalidating any alias only clears
 	// this shared affine bit; a successful move publishes a fresh binding.
+	id     uint32
 	valid  atomic.Bool
 	table  *Resources
 	typeID *ResourceType
-	id     uint32
 	owner  any
 	scope  *BorrowScope
 }

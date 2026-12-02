@@ -231,10 +231,17 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			local = slots.Slot(e.f.Sources[in.Source].Wasm.A)
 		}
 		// Selectors may extend copy reads or advance a following local write.
-		// Split at every shared-home write. Read-only sequences may still fuse:
-		// their inputs cannot change physical value before the next boundary.
+		// Split at every shared-home write. When an arithmetic/vector consumer
+		// writes a coalesced destination without being a copy/literal/set, keep
+		// pc reachable from preceding non-coalesced copies/literals (such as
+		// pooledVector) while still placing a boundary at pc+1.
 		if coalesced[in.Dst] || coalesced[local] {
-			boundaries = append(boundaries, pc, pc+1)
+			if coalesced[local] || in.Op == 0x20 || in.Op == 0x21 || in.Op == 0x22 ||
+				(in.Op >= 0x41 && in.Op <= 0x44) || in.Op == 0xfd000c {
+				boundaries = append(boundaries, pc, pc+1)
+			} else {
+				boundaries = append(boundaries, pc+1)
+			}
 			continue
 		}
 		if r.cache != nil && (pc == r.cache.load || pc == r.cache.store) {

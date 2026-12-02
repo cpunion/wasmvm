@@ -47,7 +47,7 @@ func TestHTTPIncomingBusyStoreDoesNotRetainRequest(t *testing.T) {
 		// Pause one accepted idle worker before its next job starts. This uses
 		// the real worker accounting and handoff protocol, with explicit gates
 		// instead of a timing race between request publication and Store entry.
-		jobs := make(chan func(), 1)
+		jobs := make(chan ioWorkerJob, 1)
 		admitted, resume := make(chan struct{}), make(chan struct{})
 		var releaseWorker sync.Once
 		defer releaseWorker.Do(func() { close(resume) })

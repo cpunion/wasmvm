@@ -53,7 +53,8 @@ type taskScheduler struct {
 
 func (in *Instance) scheduler() *taskScheduler {
 	if in.tasks == nil {
-		in.tasks = &taskScheduler{}
+		in.taskSched = taskScheduler{}
+		in.tasks = &in.taskSched
 	}
 	if in.tasks.wake == nil {
 		if in.taskWake == nil {
@@ -706,8 +707,18 @@ func (in *Instance) finishTasks(c *vm.Caller, failed *error, complete *bool) {
 			}
 			set.unlink()
 			set.n.handles.RemoveOpaque(set.id)
+			in.releaseWaitableSet(set)
 		}
 	}
+	// Handles can survive a successful call. Detach their list links before
+	// the next call starts using the same scheduler storage.
+	for in.tasks.sets != nil {
+		in.tasks.sets.unlink()
+	}
+	for in.tasks.subtasks != nil {
+		in.tasks.subtasks.unlink()
+	}
+	in.taskSched = taskScheduler{}
 	in.tasks = nil
 	guard.run(func() {
 		if err := in.flushSourceCleanup(c); *failed == nil {

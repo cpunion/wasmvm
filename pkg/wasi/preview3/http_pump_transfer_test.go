@@ -163,3 +163,31 @@ func TestHTTPPumpDirectTransferBufferLifecycle(t *testing.T) {
 		t.Fatal("pooled transfer buffer was not returned after concurrent Instance.Close")
 	})
 }
+
+func TestHTTPPumpAbortWakesAllReaders(t *testing.T) {
+	reader, writer := io.Pipe()
+	p := &httpPump{reader: reader, writer: writer}
+	started := make(chan struct{}, 2)
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			var buf [1]byte
+			started <- struct{}{}
+			_, err := p.Read(buf[:])
+			done <- err
+		}()
+	}
+	<-started
+	<-started
+	p.abort(io.ErrUnexpectedEOF)
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != io.ErrUnexpectedEOF {
+				t.Fatalf("Read returned %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("reader blocked after abort")
+		}
+	}
+}

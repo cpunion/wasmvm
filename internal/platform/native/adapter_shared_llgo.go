@@ -24,6 +24,23 @@ func sharedFillNative(address uintptr, size uint64, value uint8)
 //go:linkname sharedFence C.wasmvm_shared_fence
 func sharedFence()
 
+//go:linkname cancelNative C.wasmvm_cancel
+func cancelNative(ctx uintptr)
+
+//go:linkname enterNative C.wasmvm_enter
+func enterNative(entry, ctx uintptr) uint32
+
+//go:linkname enterIntegerNative C.wasmvm_enter_integer
+func enterIntegerNative(entry, ctx uintptr) uint32
+
+func cancel(p unsafe.Pointer) { cancelNative(uintptr(p)) }
+func enter(p, ctx unsafe.Pointer, integerOnly bool) Exit {
+	if integerOnly {
+		return Exit(enterIntegerNative(uintptr(p), uintptr(ctx)))
+	}
+	return Exit(enterNative(uintptr(p), uintptr(ctx)))
+}
+
 func atomicAccess(p unsafe.Pointer, width, operation uint32, a, b uint64) (uint64, bool) {
 	result := atomicAccessNative(uintptr(p), width, operation, a, b)
 	return result.value, result.retry != 0

@@ -21,3 +21,16 @@ func (c *Context) RunOwnedState(l *Lease, entry uint32, state *State) (Exit, err
 	}
 	return status, nil
 }
+
+// BindOwnedMemory follows the same exclusive-ownership contract as RunOwnedState.
+// When the requested memory is already bound to this open, idle context, it skips
+// the mutex and retain/drop round-trip.
+func (c *Context) BindOwnedMemory(m *Memory) error {
+	if err := c.idle(); err != nil {
+		return err
+	}
+	if c.memory == m {
+		return nil
+	}
+	return c.BindMemory(m)
+}

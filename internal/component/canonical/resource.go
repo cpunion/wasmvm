@@ -17,14 +17,14 @@ type ResourceType struct {
 
 type resourceEntry struct {
 	id           uint32
+	lends        uint32
 	generation   uint64
 	typeID       *ResourceType
 	rep          uint64
-	owned        bool
 	scope        *BorrowScope
-	lends        uint32
 	errorContext *errorContext
 	opaque       any
+	owned        bool
 }
 
 // ResourceBudget bounds live handles across all domains of a Store. Table IDs
@@ -71,7 +71,7 @@ type Resources struct {
 	count        uint32
 	next         uint32
 	generation   uint64
-	entryBlock   *[4]resourceEntry
+	entryBlock   *[5]resourceEntry
 	entryNext    uint8
 	free         []uint32
 	reuse        bool
@@ -185,11 +185,11 @@ func (r *Resources) EntryGeneration(id uint32) uint64 {
 // A table with only one publication avoids a partially used group.
 func (r *Resources) newEntryLocked() *resourceEntry {
 	if r.entryBlock == nil && r.entryNext == 0 {
-		r.entryNext = 4
+		r.entryNext = 5
 		return &resourceEntry{}
 	}
 	if r.entryBlock == nil || r.entryNext == uint8(len(r.entryBlock)) {
-		r.entryBlock = new([4]resourceEntry)
+		r.entryBlock = new([5]resourceEntry)
 		r.entryNext = 0
 	}
 	e := &r.entryBlock[r.entryNext]

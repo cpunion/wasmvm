@@ -121,12 +121,19 @@ func (e *Execution) Suspend() bool {
 		stopped = e.stop() && stopped
 	}
 	e.stop, e.ctx, e.runtimeInstance = nil, nil, nil
+	owned := e.owned
 	e.owned = false
 	e.entryState = native.State{}
 	e.resetCalls()
 	e.resetRuntimeGlobals()
 	e.resetScalarStorage()
-	e.reusable = e.native.BindMemory(nil) == nil && stopped
+	var unbindErr error
+	if owned {
+		unbindErr = e.native.BindOwnedMemory(nil)
+	} else {
+		unbindErr = e.native.BindMemory(nil)
+	}
+	e.reusable = unbindErr == nil && stopped
 	return e.reusable
 }
 
@@ -262,8 +269,14 @@ func (e *Execution) runFrames(fn *state.Function, base, depth int, pc uint32, fu
 			memory = nil
 		}
 	}
-	if err := e.native.BindMemory(memory); err != nil {
-		return 0, fuel, err
+	var bindErr error
+	if e.owned {
+		bindErr = e.native.BindOwnedMemory(memory)
+	} else {
+		bindErr = e.native.BindMemory(memory)
+	}
+	if bindErr != nil {
+		return 0, fuel, bindErr
 	}
 	e.allocationView = 0
 	if !e.metered && entries.allocationBatch != 0 {

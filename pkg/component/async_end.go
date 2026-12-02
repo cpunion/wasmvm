@@ -23,6 +23,7 @@ type asyncEnd struct {
 	typ            *model.Type
 	scope, n       *namespace
 	id             uint32
+	progress       uint32
 	read           bool
 	state          uint8
 	other          *asyncEnd
@@ -30,7 +31,6 @@ type asyncEnd struct {
 	source         *sourceState
 	sourceJob      *componentTask
 	waitable       waitable
-	progress       uint32
 	group          *taskScheduler
 	previous, next *asyncEnd
 }

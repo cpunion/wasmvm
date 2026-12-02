@@ -38,6 +38,7 @@ type HTTP struct {
 	config          HTTPConfig
 	network         *Sockets
 	fields          host.HTTPFieldLimits
+	emptyFields     *host.HTTPFields
 	ctx             context.Context
 	cancel          context.CancelFunc
 	stop            func() bool
@@ -133,6 +134,12 @@ func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
 		p.fields.Forbidden[httpLower(name)] = true
 	}
 	p.config.ForbiddenHeaders = nil
+	emptyFields, err := host.NewHTTPFields(p.fields, nil, true)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	p.emptyFields = emptyFields
 	if config.TLSConfig != nil {
 		p.config.TLSConfig = config.TLSConfig.Clone()
 		if config.TLSConfig.RootCAs != nil {

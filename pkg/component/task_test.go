@@ -100,3 +100,38 @@ func TestAsyncLiftTasks(t *testing.T) {
 		t.Fatal("nil metadata")
 	}
 }
+
+func TestRetainedWaitableLinksAcrossCalls(t *testing.T) {
+	in := asyncInstance(t, "interpreter", "async-lift", Imports{})
+	fn, err := in.Function("sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldSet *waitableSet
+	var oldSub *componentSubtask
+	call := func(check func(*taskScheduler)) {
+		t.Helper()
+		_, err := fn.CallWithResultPrepared(context.Background(), CallOptions{}, func(*Caller) ([]Value, error) {
+			check(in.scheduler())
+			return []Value{{Bits: 7}}, nil
+		}, func(*Caller, *Value) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(func(group *taskScheduler) {
+		oldSet = &waitableSet{group: group}
+		oldSub = &componentSubtask{group: group}
+		group.sets, group.subtasks = oldSet, oldSub
+	})
+	call(func(group *taskScheduler) {
+		set := &waitableSet{group: group}
+		sub := &componentSubtask{group: group}
+		group.sets, group.subtasks = set, sub
+		oldSet.unlink()
+		oldSub.unlink()
+		if group.sets != set || group.subtasks != sub {
+			t.Error("dropping old handles changed the current call's waitables")
+		}
+	})
+}

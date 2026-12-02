@@ -3,12 +3,10 @@
 package preview3
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"sync"
 
-	"github.com/cpunion/wasmvm/internal/wasi/host"
 	"github.com/cpunion/wasmvm/pkg/component"
 )
 
@@ -19,41 +17,50 @@ type httpPump struct {
 	reader    *io.PipeReader
 	writer    *io.PipeWriter
 	trailer   http.Header
-	fields    *host.HTTPFields
 	expected  *uint64
 	written   uint64
 	finished  bool
-	readOnce  sync.Once
 	closeOnce sync.Once
 }
 
 func (p *httpPump) Read(data []byte) (int, error) {
 	n, err := p.reader.Read(data)
 	if err == io.EOF {
-		p.readOnce.Do(func() {
-			if p.fields != nil {
-				for _, field := range p.fields.Entries() {
-					p.trailer.Add(field.Name, field.Value)
-				}
-			}
-			p.body.transferred()
-			p.Close()
-		})
+		p.finish(true)
 	}
 	return n, err
 }
+
 func (p *httpPump) Close() error {
-	p.closeOnce.Do(func() {
-		p.body.mu.Lock()
-		done := p.body.transmitted
-		p.body.mu.Unlock()
-		if !done {
-			p.body.dispose(nil, httpErr("connection-terminated"))
-		}
-		p.reader.Close()
-		p.body.release()
-	})
+	p.finish(false)
 	return nil
+}
+
+func (p *httpPump) finish(eof bool) {
+	p.closeOnce.Do(func() {
+		b := p.body
+		b.clearPumpHook(p)
+		if eof {
+			b.mu.Lock()
+			fields := b.trailersValue
+			b.mu.Unlock()
+			if fields != nil {
+				for _, field := range fields.Entries() {
+					p.trailer.Add(field.Name, field.Value)
+				}
+			}
+			b.transferred()
+		} else {
+			b.mu.Lock()
+			transmitted := b.transmitted
+			b.mu.Unlock()
+			if !transmitted {
+				b.dispose(nil, errConnectionTerminated)
+			}
+			_ = p.reader.Close()
+		}
+		b.release()
+	})
 }
 func (b *httpBody) pump(c *component.Caller, trailer http.Header, expected *uint64) (io.ReadCloser, error) {
 	b.mu.Lock()
@@ -68,7 +75,7 @@ func (b *httpBody) pump(c *component.Caller, trailer http.Header, expected *uint
 	}
 	reader, writer := io.Pipe()
 	pump := &httpPump{body: b, reader: reader, writer: writer, trailer: trailer, expected: expected}
-	context.AfterFunc(b.ctx, func() { _ = reader.CloseWithError(httpErr("connection-terminated")) })
+	b.setPumpHook(pump)
 	b.mu.Lock()
 	original, trailing, anchor := b.original, b.trailers, b.anchor
 	b.mu.Unlock()
@@ -91,6 +98,7 @@ func (b *httpBody) pump(c *component.Caller, trailer http.Header, expected *uint
 		})
 	}
 	if err := pump.schedule(c, refs, original != nil, cleanup); err != nil {
+		b.clearPumpHook(pump)
 		cleanup()
 		return nil, err
 	}
@@ -187,6 +195,7 @@ func (p *httpPump) schedule(c *component.Caller, refs []*component.Resource, has
 }
 func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource, hasBody bool, buf []byte, count uint32, closed bool, cleanup func()) error {
 	s := struct {
+		writer      sync.WaitGroup
 		next        []*component.Resource
 		pendingBuf  []byte
 		failure     error
@@ -199,6 +208,8 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 		ctx := c.Context()
 		writeBuf := s.pendingBuf
 		s.pendingBuf = nil
+		// Cancellation must wake the writer before the scheduled body reference is released.
+		s.writer.Add(1)
 		if err := p.body.owner.worker(func() {
 			defer func() {
 				if recover() != nil {
@@ -211,6 +222,7 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 					p.writer.CloseWithError(s.failure)
 					p.body.dispose(nil, s.failure)
 				}
+				s.writer.Done()
 				if ctx.Err() != nil {
 					completion.Cancelled()
 				} else {
@@ -233,7 +245,6 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 					}
 				}
 				p.body.mu.Lock()
-				p.fields = p.body.trailersValue
 				if s.failure == nil {
 					s.failure = p.body.failure
 				}
@@ -243,6 +254,7 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 				}
 			}
 		}); err != nil {
+			s.writer.Done()
 			s.pendingBuf = writeBuf
 			return nil, err
 		}
@@ -267,9 +279,20 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 			s.pendingBuf = nil
 		}
 		if !s.transferred {
+			if !p.finished {
+				p.fail(errConnectionTerminated)
+			}
+			s.writer.Wait()
 			cleanup()
 		}
 	}})
+}
+
+func (p *httpPump) abort(err error) {
+	if err == nil {
+		err = errConnectionTerminated
+	}
+	_ = p.writer.CloseWithError(err)
 }
 
 // External HTTP messages can be forwarded without entering a component callback
