@@ -76,10 +76,16 @@ func (e *functionEmitter) vectorComplexARM64(in slots.Instruction, d, l, r byte)
 		if op%2 == 0 {
 			ins = 0x2e212800 | size<<22
 		} // SQXTUN/SQXTUN2
-		// Narrow through scratch when the final result aliases the second input.
-		e.a.word(ins | uint32(l)<<5 | 2)
-		e.a.word(ins | 1<<30 | uint32(r)<<5 | 2)
-		e.vectorMove(d, 2)
+		// Narrow through scratch only when the destination aliases the second input.
+		dst := d
+		if d == r {
+			dst = 2
+		}
+		e.a.word(ins | uint32(l)<<5 | uint32(dst))
+		e.a.word(ins | 1<<30 | uint32(r)<<5 | uint32(dst))
+		if dst != d {
+			e.vectorMove(d, dst)
+		}
 		return
 	case 123, 155:
 		ins, binaryOp = 0x6e201400|((op-123)/32)<<22, true // URHADD

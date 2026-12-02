@@ -99,13 +99,18 @@ func (e *functionEmitter) vectorInstruction(in slots.Instruction) {
 	} else {
 		size, kind := (op-96)/32, (op-96)%32
 		if kind >= 22 && kind <= 25 {
-			// Select the right operand only when it is strictly better.
-			left, right := l, r
-			if kind >= 24 {
-				left, right = r, l
+			if e.a.arch == "arm64" {
+				ins := [...]uint32{0x4e206c00, 0x6e206c00, 0x4e206400, 0x6e206400}[kind-22]
+				e.a.word(ins | size<<22 | uint32(r)<<16 | uint32(l)<<5 | uint32(d))
+			} else {
+				// Select the right operand only when it is strictly better.
+				left, right := l, r
+				if kind >= 24 {
+					left, right = r, l
+				}
+				e.vectorCompare(2, left, right, size, 4+kind%2)
+				e.vectorSelectTo(d, r, l, 2)
 			}
-			e.vectorCompare(2, left, right, size, 4+kind%2)
-			e.vectorSelectTo(d, r, l, 2)
 		} else if size == 3 && kind == 21 {
 			e.vectorMultiply64(l, r)
 			d = 2

@@ -79,6 +79,7 @@ type functionEmitter struct {
 	callExits                                                    []nativeCallExit
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
+	loopDeadOnBackedge                                           map[slots.Slot]bool
 	heapAccesses                                                 map[uint32]heapAccess
 	heapPair                                                     uint32
 	heapCaches                                                   map[uint64]heapCache

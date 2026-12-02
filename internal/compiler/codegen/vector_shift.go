@@ -4,9 +4,13 @@ import "github.com/cpunion/wasmvm/internal/compiler/slots"
 
 // Variable counts are masked once, before broadcasting to every packed lane.
 func (e *functionEmitter) vectorShift(in slots.Instruction, l byte, size, kind uint32) {
-	e.slotLoad(in.B, 0, false, false)
 	if e.a.arch == "arm64" {
-		e.a.word(0x12000129 | (size+2)<<10) // AND w9, w9, laneBits-1.
+		if r, ok := e.registers[in.B]; ok {
+			e.a.word(0x12000009 | (size+2)<<10 | uint32(r)<<5) // AND w9, r, laneBits-1.
+		} else {
+			e.slotLoad(in.B, 0, false, false)
+			e.a.word(0x12000129 | (size+2)<<10) // AND w9, w9, laneBits-1.
+		}
 		if kind != 11 {
 			e.a.word(0x4b0903e9) // NEG w9; SSHL/USHL use signed low-byte counts.
 		}
@@ -15,45 +19,48 @@ func (e *functionEmitter) vectorShift(in slots.Instruction, l byte, size, kind u
 		if kind == 12 {
 			ins = 0x4e214400 // SSHL
 		}
-		e.a.word(ins | size<<22 | uint32(l)<<5 | 2)
+		d := e.vectorDestination(in.Dst)
+		e.a.word(ins | size<<22 | uint32(l)<<5 | uint32(d))
+		e.vectorStore(in.Dst, d)
+		return
+	}
+	e.slotLoad(in.B, 0, false, false)
+	e.a.bytes(0x83, 0xe0, byte((8<<size)-1))
+	if e.x86Features&X86AVX512VL != 0 && size == 3 && kind == 12 {
+		e.vectorSplatBits(1, size)
+		d := e.vectorDestination(in.Dst)
+		e.a.xevex(2, 1, 0x46, d, l, 1, true) // VPSRAVQ.
+		e.vectorStore(in.Dst, d)
+		return
+	}
+	if e.x86Features&X86AVX2 != 0 && size >= 2 {
+		e.vectorSplatBits(1, size)
+		e.vectorShiftAVX2(l, size, kind)
+		e.vectorStore(in.Dst, 2)
+		return
+	}
+	e.floatFromInteger(1, 0, true)
+	if size == 0 {
+		e.vectorByteShiftAMD64(l, kind)
+	} else if size == 3 && kind == 12 {
+		// Arithmetic qword shift: ((x XOR sign) >> n) XOR sign. SSE2's
+		// dword arithmetic shift duplicates each qword's high sign bit.
+		e.a.xvector(0x70, 11, l)
+		e.a.bytes(0xf5)
+		e.vectorShiftImmediateAMD64(11, 1, 4, 31)
+		e.vectorMove(2, l)
+		e.a.xvector(0xef, 2, 11)
+		e.a.xvector(0xd3, 2, 1)
+		e.a.xvector(0xef, 2, 11)
 	} else {
-		e.a.bytes(0x83, 0xe0, byte((8<<size)-1))
-		if e.x86Features&X86AVX512VL != 0 && size == 3 && kind == 12 {
-			e.vectorSplatBits(1, size)
-			d := e.vectorDestination(in.Dst)
-			e.a.xevex(2, 1, 0x46, d, l, 1, true) // VPSRAVQ.
-			e.vectorStore(in.Dst, d)
-			return
+		op := byte(0xd0 + size) // PSRLW/D/Q
+		if kind == 11 {
+			op = 0xf0 + byte(size)
+		} else if kind == 12 {
+			op = 0xe0 + byte(size)
 		}
-		if e.x86Features&X86AVX2 != 0 && size >= 2 {
-			e.vectorSplatBits(1, size)
-			e.vectorShiftAVX2(l, size, kind)
-			e.vectorStore(in.Dst, 2)
-			return
-		}
-		e.floatFromInteger(1, 0, true)
-		if size == 0 {
-			e.vectorByteShiftAMD64(l, kind)
-		} else if size == 3 && kind == 12 {
-			// Arithmetic qword shift: ((x XOR sign) >> n) XOR sign. SSE2's
-			// dword arithmetic shift duplicates each qword's high sign bit.
-			e.a.xvector(0x70, 11, l)
-			e.a.bytes(0xf5)
-			e.vectorShiftImmediateAMD64(11, 1, 4, 31)
-			e.vectorMove(2, l)
-			e.a.xvector(0xef, 2, 11)
-			e.a.xvector(0xd3, 2, 1)
-			e.a.xvector(0xef, 2, 11)
-		} else {
-			op := byte(0xd0 + size) // PSRLW/D/Q
-			if kind == 11 {
-				op = 0xf0 + byte(size)
-			} else if kind == 12 {
-				op = 0xe0 + byte(size)
-			}
-			e.vectorMove(2, l)
-			e.a.xvector(op, 2, 1)
-		}
+		e.vectorMove(2, l)
+		e.a.xvector(op, 2, 1)
 	}
 	e.vectorStore(in.Dst, 2)
 }
@@ -112,6 +119,11 @@ func (e *functionEmitter) vectorReduce(in slots.Instruction, l byte, size, kind 
 	if e.a.arch == "arm64" {
 		if kind == 4 {
 			e.vectorBitmaskARM64(l, size)
+		} else if kind == 0 {
+			e.a.word(0x6ea0a402 | uint32(l)<<16 | uint32(l)<<5) // UMAXP v2.4s, vL.4s, vL.4s
+			e.a.word(0x9e660049)                                // FMOV x9, d2
+			e.test(true)
+			e.a.word(0x1a9f07e9) // CSET w9,NE
 		} else {
 			condition := uint32(0x1a9f07e9) // CSET w9,NE.
 			extractSize := uint32(0)
@@ -185,23 +197,17 @@ func (e *functionEmitter) vectorBitmaskARM64(l byte, size uint32) {
 		e.vectorConstant(1, bits[0], bits[1])
 		weight = 1
 	}
-	e.a.word(0x6f000400 | ((8<<size)+1)<<16 | uint32(l)<<5 | 2) // USHR,#laneBits-1.
-	e.a.word(0x4e209c42 | size<<22 | uint32(weight)<<16)        // MUL by bit positions.
+	e.a.word(0x4f000402 | ((8<<size)+1)<<16 | uint32(l)<<5) // SSHR,#laneBits-1 (sign mask).
+	e.a.word(0x4e201c42 | uint32(weight)<<16)               // AND with bit position weights.
 	if size == 0 {
-		e.a.word(0x0e31b843) // ADDV b3,low eight bytes.
-		e.a.word(0x6e024042) // EXT high eight bytes into low half.
+		e.a.word(0x4e22bc42) // ADDP v2.16b, v2.16b, v2.16b
+		e.a.word(0x0e22bc42) // ADDP v2.8b, v2.8b, v2.8b
+		e.a.word(0x0e22bc42) // ADDP v2.8b, v2.8b, v2.8b
+		e.a.word(0x0e023c49) // UMOV w9, v2.h[0]
+		return
 	}
-	ins := uint32(0x0e31b842) // ADDV low eight bytes.
-	if size > 0 {
-		ins |= 1<<30 | size<<22 // ADDV all eight halfwords/four words.
-	}
-	e.a.word(ins)
+	e.a.word(0x4e31b842 | size<<22)      // ADDV all eight halfwords/four words.
 	e.a.word(0x0e003c49 | (1<<size)<<16) // UMOV w9,scalar lane.
-	if size == 0 {
-		e.a.word(0x2a0903ea) // MOV w10,w9 (high byte).
-		e.a.word(0x0e013c69) // UMOV w9,v3.b[0] (low byte).
-		e.a.word(0x2a0a2129) // ORR w9,w9,w10,LSL #8.
-	}
 }
 
 func vectorBitWeights(size uint32) [2]uint64 {

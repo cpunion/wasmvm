@@ -472,6 +472,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				e.branchCondition(in.A, edge.header, edge.yes)
 			}
 			e.frameAliases = nil
+			if edge.exitLabel != 0 {
+				a.mark(edge.exitLabel)
+			}
 			e.materializeFrameSnapshot(edge.snapshot, true, !edge.yes)
 			restoreMemory := edge.restoreMemory || e.loopBorrowedMemoryLength()
 			savedCallRegs := edge.snapshot != nil && edge.snapshot.savedCallRegs

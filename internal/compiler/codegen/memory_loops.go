@@ -25,6 +25,7 @@ type memoryLoop struct {
 }
 type loopBackedge struct {
 	header        int
+	exitLabel     int
 	yes           bool
 	always        bool
 	flags         bool
@@ -325,7 +326,76 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		e.guardLoopScaledMemory(scaled, start)
 		out.LoopGuards++
 	}
+	var snapshot *frameSnapshot
+	var finalAliases map[slots.Slot]slots.Slot
+	if predicate != nil || warm.copies != nil || savedCallRegs {
+		snapshot = &frameSnapshot{predicate: predicate, savedCallRegs: savedCallRegs}
+	}
+	if warm.copies != nil {
+		snapshot.copies = warm.copies.final
+		finalAliases = warm.copies.aliases[len(warm.copies.aliases)-1]
+	}
 	header := e.a.label()
+	exitLabel := 0
+	if scaled == nil && plans == nil && warm.cache == nil && coalesced == nil {
+		if u := e.planNativeLoopUnroll(start, candidate, predicate); u != nil {
+			exitLabel = e.a.label()
+			var deadOnBackedge map[slots.Slot]bool
+			if values != nil {
+				shared := e.coalescedRegisterSlots()
+				for s, versions := range values.bySlot {
+					if len(versions) < 2 || shared[s] || values.versions[versions[0]].last >= values.versions[versions[0]].first {
+						continue
+					}
+					if warm.copies != nil && warm.copies.deferred[s] {
+						continue
+					}
+					for _, idx := range versions[1:] {
+						if !warm.elided[values.versions[idx].first/2] {
+							if deadOnBackedge == nil {
+								deadOnBackedge = map[slots.Slot]bool{}
+							}
+							deadOnBackedge[s] = true
+							break
+						}
+					}
+				}
+			}
+			e.emitNativeLoopUnrollCheck(u, header, false)
+			unrollHeader := e.a.label()
+			e.a.mark(unrollHeader)
+			for i := 0; i < u.copies; i++ {
+				if i+1 < u.copies {
+					e.loopDeadOnBackedge = deadOnBackedge
+				} else {
+					e.loopDeadOnBackedge = nil
+				}
+				e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
+			}
+			e.loopDeadOnBackedge = nil
+			e.frameAliases = finalAliases
+			e.pollSnapshot = snapshot
+			poll := e.a.label()
+			e.a.mark(poll)
+			e.privatePollLabels = append(e.privatePollLabels, poll)
+			e.interrupt(uint32(r.end + 1))
+			e.pollSnapshot = nil
+			e.emitNativeLoopUnrollCheck(u, unrollHeader, true)
+			e.predicateFlags(predicate)
+			cc := x86IntegerCondition(predicate.in.Op)
+			if e.a.arch == "arm64" {
+				cc = armIntegerCondition(predicate.in.Op)
+			}
+			if !loop.yes {
+				cc ^= 1
+			}
+			e.a.branch(header, true, cc)
+			e.a.branch(exitLabel, false, 0)
+			e.frameAliases = nil
+			out.UnrolledLoops++
+			out.UnrolledCopies += uint32(u.copies)
+		}
+	}
 	e.a.mark(header)
 	if start%256 == 0 {
 		e.interrupt(uint32(start))
@@ -348,14 +418,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 	if e.loopBackedges == nil {
 		e.loopBackedges = map[int]loopBackedge{}
 	}
-	edge := loopBackedge{header: header, yes: loop.yes, always: loop.always, flags: loop.flags, exit: loop.exit, restoreMemory: restoreMemory}
-	if predicate != nil || warm.copies != nil || savedCallRegs {
-		edge.snapshot = &frameSnapshot{predicate: predicate, savedCallRegs: savedCallRegs}
-	}
-	if warm.copies != nil {
-		edge.snapshot.copies = warm.copies.final
-		edge.aliases = warm.copies.aliases[len(warm.copies.aliases)-1]
-	}
+	edge := loopBackedge{header: header, exitLabel: exitLabel, yes: loop.yes, always: loop.always, flags: loop.flags, exit: loop.exit, restoreMemory: restoreMemory, snapshot: snapshot, aliases: finalAliases}
 	if plans != nil {
 		edge.branch = plans.at(r.end + 1)
 		if !equalRegisterPlans(edge.branch, plans.at(start)) {

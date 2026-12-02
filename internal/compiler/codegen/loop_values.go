@@ -146,7 +146,7 @@ func (e *functionEmitter) coalescedRegisterSlots() map[slots.Slot]bool {
 // reads. Only proven nontrapping loop bodies have no intervening observation.
 // One version graph serves coalescing and invariant literal materialization.
 func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValues {
-	if !e.unmetered || r.loop == nil || start%256 == 0 {
+	if !e.unmetered || (r.loop == nil && r.unroll == nil) || start%256 == 0 {
 		return nil
 	}
 	v := loopValues{first: start, current: map[slots.Slot]int{}, bySlot: map[slots.Slot][]int{}, literals: map[loopLiteral]uint32{}}

@@ -303,6 +303,10 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			e.memoryAt(in, true, address.offset, r.operands[pc])
 			continue
 		}
+		if end, ok := e.reassociateVectorAdd(pc, start, end, r, out); ok {
+			pc = end
+			continue
+		}
 		if end, ok := e.combinePlain(pc, start, out); ok {
 			pc = end
 			continue
