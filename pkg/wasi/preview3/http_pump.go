@@ -195,6 +195,7 @@ func (p *httpPump) schedule(c *component.Caller, refs []*component.Resource, has
 }
 func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource, hasBody bool, buf []byte, count uint32, closed bool, cleanup func()) error {
 	s := struct {
+		writer      sync.WaitGroup
 		next        []*component.Resource
 		pendingBuf  []byte
 		failure     error
@@ -207,8 +208,8 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 		ctx := c.Context()
 		writeBuf := s.pendingBuf
 		s.pendingBuf = nil
-		// The scheduler can cancel the task before its blocking write returns.
-		p.body.acquire()
+		// Cancellation must wake the writer before the scheduled body reference is released.
+		s.writer.Add(1)
 		if err := p.body.owner.worker(func() {
 			defer func() {
 				if recover() != nil {
@@ -221,7 +222,7 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 					p.writer.CloseWithError(s.failure)
 					p.body.dispose(nil, s.failure)
 				}
-				p.body.release()
+				s.writer.Done()
 				if ctx.Err() != nil {
 					completion.Cancelled()
 				} else {
@@ -253,7 +254,7 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 				}
 			}
 		}); err != nil {
-			p.body.release()
+			s.writer.Done()
 			s.pendingBuf = writeBuf
 			return nil, err
 		}
@@ -278,6 +279,10 @@ func (p *httpPump) scheduleWrite(c *component.Caller, refs []*component.Resource
 			s.pendingBuf = nil
 		}
 		if !s.transferred {
+			if !p.finished {
+				p.fail(errConnectionTerminated)
+			}
+			s.writer.Wait()
 			cleanup()
 		}
 	}})
