@@ -251,7 +251,7 @@ func TestSharedAtomicColdSizeReloadAcrossGrowthAndTraps(t *testing.T) {
 	m := functionFixture(module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}, 0, module.Expr{
 		{Op: 0x41, Bits: 0}, {Op: 0x41, Bits: 1}, {Op: 0xfe0017, A: 2}, // atomic.store(0, 1)
 		{Op: 0x20, A: 1}, {Op: 0x04, Block: -64}, // if $wait
-		{Op: 0x03, Block: -64}, // loop
+		{Op: 0x03, Block: -64},                                                  // loop
 		{Op: 0x41, Bits: 4}, {Op: 0xfe0010, A: 2}, {Op: 0x45}, {Op: 0x0d, A: 0}, // while atomic.load(4) == 0
 		{Op: 0x0b},
 		{Op: 0x0b},
