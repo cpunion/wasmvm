@@ -334,7 +334,12 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 	} else {
 		_, size := memoryAccess(scaled.load.Op)
-		e.memoryAMD64Indexed(scaled.load, true, size, e.registers[scaled.input], uint32(e.f.Sources[scaled.load.Source].Wasm.MemoryOffset()), scaled.scale)
+		offset := uint32(e.f.Sources[scaled.load.Source].Wasm.MemoryOffset())
+		if e.a.arch == "arm64" {
+			e.memoryARM64Indexed(scaled.load, true, size, e.registers[scaled.input], offset, scaled.scale)
+		} else {
+			e.memoryAMD64Indexed(scaled.load, true, size, e.registers[scaled.input], offset, scaled.scale)
+		}
 		e.boundsElided++
 		e.directMemoryOperands++
 		out.FusedIntegers++

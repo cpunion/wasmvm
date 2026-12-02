@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"runtime"
 	"testing"
@@ -46,11 +47,11 @@ func guardedScaledLoopFixture(t *testing.T) *slots.Function {
 }
 
 func TestLoopScaledMemoryRequiresGuardedInductionAndRecoverableWords(t *testing.T) {
-	for _, mode := range []string{"valid", "non-low-mask", "unbounded-backedge", "live-product", "local-mask", "same-temporaries", "missing-index", "shared-home", "views", "copies", "versions", "arm64", "metered", "unproven", "remapped"} {
+	for _, mode := range []string{"valid", "non-low-mask", "unbounded-backedge", "live-product", "local-mask", "same-temporaries", "missing-index", "shared-home", "views", "copies", "versions", "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-reg-overflow", "metered", "unproven", "remapped"} {
 		f := guardedScaledLoopFixture(t)
 		e := functionEmitter{a: &assembler{arch: "amd64"}, f: f, unmetered: true, usesMemory: true, memoryMinimum: 65536,
 			registers: map[slots.Slot]byte{4: 9}}
-		want := mode == "valid"
+		want := mode == "valid" || mode == "arm64" || mode == "arm64-offset-4095"
 		switch mode {
 		case "non-low-mask":
 			f.Sources[f.Code[1].Source].Wasm.Bits = 4094
@@ -68,6 +69,19 @@ func TestLoopScaledMemoryRequiresGuardedInductionAndRecoverableWords(t *testing.
 			e.registers[6] = 9
 		case "views":
 			e.memoryViews = true
+		case "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-reg-overflow":
+			e.a.arch = "arm64"
+			e.registers = map[slots.Slot]byte{4: 23}
+			switch mode {
+			case "arm64-scale-mismatch":
+				f.Sources[f.Code[3].Source].Wasm.Bits = 8
+			case "arm64-offset-4095":
+				f.Sources[f.Code[5].Source].Wasm.B = 4095
+			case "arm64-offset-4096":
+				f.Sources[f.Code[5].Source].Wasm.B = 4096
+			case "arm64-reg-overflow":
+				e.registers[4] = 32
+			}
 		}
 		r := e.addNativeLoops(e.memoryRegions())[0]
 		switch mode {
@@ -75,8 +89,6 @@ func TestLoopScaledMemoryRequiresGuardedInductionAndRecoverableWords(t *testing.
 			r.copies = &loopFrameCopies{}
 		case "versions":
 			r.values = &loopValuePlans{}
-		case "arm64":
-			e.a.arch = "arm64"
 		case "metered":
 			e.unmetered = false
 		case "unproven":
@@ -90,17 +102,44 @@ func TestLoopScaledMemoryRequiresGuardedInductionAndRecoverableWords(t *testing.
 	}
 }
 
+func containsARM64Word(code []byte, mask, match uint32) bool {
+	for i := 0; i+4 <= len(code); i += 4 {
+		w := binary.LittleEndian.Uint32(code[i:])
+		if w&mask == match {
+			return true
+		}
+	}
+	return false
+}
+
 func TestLoopScaledMemoryEveryEntryFullFramesAndCancellation(t *testing.T) {
-	for _, factor := range []uint64{2, 4, 8} {
+	for _, tc := range []struct {
+		factor uint64
+		offset uint32
+	}{{2, 0}, {4, 0}, {4, 64}, {8, 0}} {
+		factor, offset := tc.factor, tc.offset
 		f := guardedScaledLoopFixture(t)
 		f.Sources[f.Code[3].Source].Wasm.Bits = factor
+		f.Sources[f.Code[5].Source].Wasm.B = offset
 		for _, arch := range []string{"amd64", "arm64"} {
 			compiled, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1})
 			if err != nil {
 				t.Fatal(arch, err)
 			}
-			if arch == "amd64" && compiled.LoopGuards != 1 || arch == "arm64" && compiled.LoopGuards != 0 {
-				t.Fatal("guarded scaled loop not selected as declared", arch, compiled.LoopGuards)
+			wantGuards := uint32(1)
+			if arch == "arm64" && factor != 4 {
+				wantGuards = 0
+			}
+			if compiled.LoopGuards != wantGuards {
+				t.Fatal("guarded scaled loop not selected as declared", arch, factor, offset, compiled.LoopGuards, wantGuards)
+			}
+			if arch == "arm64" && factor == 4 {
+				if !containsARM64Word(compiled.Entry.Code, 0xffe0fc00, 0xb8605800) {
+					t.Fatal("missing ARM64 scaled uxtw #2 ldr", offset)
+				}
+				if offset != 0 && !containsARM64Word(compiled.Entry.Code, 0xffffffff, 0x91000209|offset<<10) {
+					t.Fatal("missing ARM64 base+offset add", offset)
+				}
 			}
 		}
 		if !native.Available {
@@ -189,5 +228,69 @@ func TestLoopScaledMemoryEveryEntryFullFramesAndCancellation(t *testing.T) {
 		if !bytes.Equal(data, initial) {
 			t.Fatal("range loop changed memory")
 		}
+	}
+}
+
+func TestLoopScaledMemoryDependentAddressEndToEndAndTrap(t *testing.T) {
+	raw, err := os.ReadFile("../../../benchmarks/native/memory-fixtures/dependent-address.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := decode.Decode(raw, decode.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := functionModule(t, d).Functions[0]
+	for _, arch := range []string{"amd64", "arm64"} {
+		compiled, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1})
+		if err != nil {
+			t.Fatal(arch, err)
+		}
+		if compiled.LoopGuards != 1 {
+			t.Fatal("expected guarded scaled loop on", arch, compiled.LoopGuards)
+		}
+		if arch == "arm64" && !containsARM64Word(compiled.Entry.Code, 0xffe0fc00, 0xb8605800) {
+			t.Fatal("expected ARM64 scaled uxtw #2 ldr in dependent-address")
+		}
+	}
+	if !native.Available {
+		return
+	}
+	_, lease, ctx := configuredContext(t, f, Config{Unmetered: true, MemoryMinimumPages: 1})
+	_, refLease, ref := configuredContext(t, f, Config{Unmetered: true})
+	bindMemory(t, ctx, 65536, 65536)
+	bindMemory(t, ref, 65536, 65536)
+	for _, seed := range []uint64{1, 17, 4095, 4096, 0xdeadbeef00000007} {
+		for s := range f.Slots {
+			writeSlot(t, ctx, 16, slots.Slot(s), value.Value{})
+			writeSlot(t, ref, 16, slots.Slot(s), value.Value{})
+		}
+		writeSlot(t, ctx, 16, 0, value.Value{Lo: seed})
+		writeSlot(t, ref, 16, 0, value.Value{Lo: seed})
+		writeSlot(t, ctx, 16, 1, value.Value{Lo: 256})
+		writeSlot(t, ref, 16, 1, value.Value{Lo: 256})
+		state := native.State{Used: 16, Depth: 1, Budget: 1000000}
+		wantState := state
+		got, err := ctx.RunState(lease, 0, &state)
+		want, refErr := ref.RunState(refLease, 0, &wantState)
+		if err != nil || refErr != nil || got != want || state != wantState {
+			t.Fatal(seed, got, want, state, wantState, err, refErr)
+		}
+		if a, b := readSlot(t, ctx, 16, 0), readSlot(t, ref, 16, 0); a != b {
+			t.Fatal("dependent-address result mismatch", seed, a, b)
+		}
+	}
+	// Verify out-of-bounds access still traps when offset exceeds memory bounds.
+	oob := guardedScaledLoopFixture(t)
+	oob.Sources[oob.Code[5].Source].Wasm.B = 60000
+	_, oobLease, oobCtx := configuredContext(t, oob, Config{Unmetered: true, MemoryMinimumPages: 1})
+	bindMemory(t, oobCtx, 65536, 65536)
+	writeSlot(t, oobCtx, 16, 1, value.Value{Lo: 5})
+	writeSlot(t, oobCtx, 16, 2, value.Value{Lo: 0})
+	writeSlot(t, oobCtx, 16, 4, value.Value{Lo: 2000})
+	state := native.State{Used: 16, Depth: 1, Budget: 10000}
+	got, err := oobCtx.RunState(oobLease, 0, &state)
+	if err != nil || got != native.Trap {
+		t.Fatal("expected out-of-bounds trap", got, err)
 	}
 }

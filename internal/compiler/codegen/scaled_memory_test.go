@@ -52,7 +52,7 @@ func scaledMemoryFixture(op, arithmetic uint32, factor uint64, offset uint32) *s
 }
 
 func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
-	for _, mode := range []string{"multiply", "shift", "modulo-shift", "vector-load", "vector-store", "overflow", "zero", "one", "non-power", "large", "live-product", "live-literal", "remapped", "unproven", "region-end", "arm64", "metered", "stack-index"} {
+	for _, mode := range []string{"multiply", "shift", "modulo-shift", "vector-load", "vector-store", "overflow", "zero", "one", "non-power", "large", "live-product", "live-literal", "remapped", "unproven", "region-end", "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index", "metered", "stack-index"} {
 		f := scaledMemoryFixture(0x28, 0x6c, 4, 0)
 		want := true
 		e := functionEmitter{f: f, a: &assembler{arch: "amd64"}, unmetered: true, usesMemory: true, memoryMinimum: 65536,
@@ -82,8 +82,27 @@ func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
 				pc = 6
 			}
 			f.Code[pc].Op, f.Code[pc].Dst, want = 1, slots.NoSlot, false
-		case "arm64":
-			e.a.arch, want = "arm64", false
+		case "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index":
+			e.a.arch = "arm64"
+			e.registers = map[slots.Slot]byte{0: 19, 1: 20, 2: 21, 3: 22, 4: 23}
+			switch mode {
+			case "arm64-scale-mismatch":
+				f.Sources[2].Wasm.Bits, want = 8, false
+			case "arm64-offset-4095":
+				f.Sources[4].Wasm.B = 4095
+			case "arm64-offset-4096":
+				f.Sources[4].Wasm.B, want = 4096, false
+			case "arm64-vector-load-16":
+				f.Slots[4] = wasm.V128
+				f.Code[4].Op, f.Sources[4].Wasm.Op = 0xfd0000, 0xfd0000
+				f.Sources[2].Wasm.Bits = 16
+			case "arm64-vector-splat":
+				f.Slots[4] = wasm.V128
+				f.Code[4].Op, f.Sources[4].Wasm.Op, want = 0xfd0009, 0xfd0009, false
+			case "arm64-stack-index":
+				f.Sources[4].Wasm.B = 64
+				delete(e.registers, 1)
+			}
 		case "metered":
 			e.unmetered, want = false, false
 		case "stack-index":
@@ -121,7 +140,11 @@ func TestScaledMemoryEveryColdFrameAndLoadWidth(t *testing.T) {
 	}
 	for _, op := range ops {
 		for _, arithmetic := range []uint32{0x6c, 0x74} {
-			for shift := uint64(1); shift <= 3; shift++ {
+			maxShift := uint64(3)
+			if op == 0xfd0000 {
+				maxShift = 4
+			}
+			for shift := uint64(1); shift <= maxShift; shift++ {
 				factor := uint64(1) << shift
 				if arithmetic == 0x74 {
 					factor = shift + 32

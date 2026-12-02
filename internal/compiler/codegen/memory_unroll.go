@@ -69,9 +69,11 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 			return nil
 		}
 		if isMemoryAccess(in.Op) {
-			// Keep subword regions compact; their expansion cost is not
+			// Keep scalar subword regions compact; their expansion cost is not
 			// covered by this conservative word-access profitability rule.
-			if _, width := memoryAccess(in.Op); width < 4 {
+			// Vector memory accesses (e.g. v128.load16_splat) operate on full
+			// 128-bit values and benefit from unrolling.
+			if _, width := memoryAccess(in.Op); width < 4 && !nativeVectorMemoryOpcode(in.Op) {
 				return nil
 			}
 		}

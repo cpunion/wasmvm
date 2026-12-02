@@ -28,6 +28,7 @@ type memoryRegion struct {
 	operands  map[int]memoryOperand
 	cache     *loopMemoryValue
 	scales    map[int]byte
+	atomics   map[int]provenAtomic
 }
 
 func (e *functionEmitter) codeLimit() int {
@@ -55,7 +56,7 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		return nil
 	}
 	for _, in := range e.f.Code {
-		if isMemoryAccess(in.Op) && (e.f.Slots[in.A] == wasm.I64 || e.f.Sources[in.Source].Wasm.MemoryOffsetHigh != 0) {
+		if (isMemoryAccess(in.Op) || e.nativeThreads && isAtomicMemoryAccess(in.Op)) && (e.f.Slots[in.A] == wasm.I64 || e.f.Sources[in.Source].Wasm.MemoryOffsetHigh != 0) {
 			return nil // Existing affine proofs are specifically modulo i32.
 		}
 	}
@@ -75,7 +76,7 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 	regions := map[int]memoryRegion{}
 	for start := 0; start < len(e.f.Code); {
 		end := start
-		for end < len(e.f.Code) && plainOpcode(e.f.Code[end].Op) && (end == start || !starts[end]) {
+		for end < len(e.f.Code) && (plainOpcode(e.f.Code[end].Op) || e.isRegionAtomic(e.f.Code[end])) && (end == start || !starts[end]) {
 			end++
 		}
 		if end == start {
@@ -91,14 +92,16 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		}
 		proven := map[int]bool{}
 		var scales map[int]byte
+		var atomics map[int]provenAtomic
 		candidates := 0
 		for pc := start; pc < end; pc++ {
 			in := e.f.Code[pc]
 			src := e.f.Sources[in.Source].Wasm
 			a := get(in.A)
-			if e.a.arch == "amd64" && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
+			if (e.a.arch == "amd64" || e.a.arch == "arm64") && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
 				isMemoryAccess(e.f.Code[pc+1].Op) && e.f.Code[pc+1].A == in.Dst {
-				load, _ := memoryAccess(e.f.Code[pc+1].Op)
+				nextOp := e.f.Code[pc+1].Op
+				load, size := memoryAccess(nextOp)
 				b := get(in.B)
 				if load && b.constant {
 					shift := b.max & 31
@@ -108,7 +111,12 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 							shift = uint64(bits.TrailingZeros64(b.max))
 						}
 					}
-					if shift >= 1 && shift <= 3 && a.max <= math.MaxUint32>>shift {
+					validScale := shift >= 1 && shift <= 3
+					if e.a.arch == "arm64" {
+						validScale = shift >= 1 && shift == uint64(bits.TrailingZeros32(size)) &&
+							(!nativeVectorMemoryOpcode(nextOp) || vectorDirectMemory(nextOp))
+					}
+					if validScale && a.max <= math.MaxUint32>>shift {
 						if scales == nil {
 							scales = map[int]byte{}
 						}
@@ -123,6 +131,16 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 				} else {
 					candidates++
 				}
+			} else if width, _, ok := e.canNativeAtomicMemory(in); ok {
+				offset := uint64(src.B)
+				if a.max+offset+uint64(width) <= e.memoryMinimum &&
+					(width == 1 || a.constant && (a.max+offset)&(uint64(width)-1) == 0) {
+					proven[pc] = true
+					if atomics == nil {
+						atomics = map[int]provenAtomic{}
+					}
+					atomics[pc] = provenAtomic{constant: a.constant, address: a.max + offset}
+				}
 			}
 			updateI32Bounds(e.f, &e.f.Code[pc], values)
 		}
@@ -132,7 +150,7 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		if candidates >= 3 {
 			guards, addresses, guarded = e.memoryGuards(start, end, proven)
 		}
-		r := memoryRegion{end: end - 1, proven: proven, guards: guards, guarded: guarded, addresses: addresses, scales: scales}
+		r := memoryRegion{end: end - 1, proven: proven, guards: guards, guarded: guarded, addresses: addresses, scales: scales, atomics: atomics}
 		if proof := e.memoryLoop(start, r); proof != nil {
 			r.loop = &nativeLoop{yes: proof.yes, exit: proof.exit, flags: true, memory: proof}
 			r.proven, r.guards, r.addresses = proof.proven, nil, proof.addresses
@@ -226,8 +244,11 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 		_, address := r.addresses[pc]
 		// Every remapped access must reach memoryAt; earlier copy/vector
 		// selection cannot consume it using the original address operand.
-		if guard || address || r.elided[pc] {
+		if guard || address || r.elided[pc] || e.isRegionAtomic(in) {
 			boundaries = append(boundaries, pc)
+			if e.isRegionAtomic(in) {
+				boundaries = append(boundaries, pc+1)
+			}
 		}
 	}
 	next := 0
@@ -283,12 +304,22 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			e.memoryAt(in, r.proven[pc], e.f.Sources[in.Source].Wasm.MemoryOffset(), r.operands[pc])
 			continue
 		}
+		if e.isRegionAtomic(in) {
+			e.atomicInstructionAt(in, uint32(pc), r.proven[pc], r.atomics[pc])
+			out.NativeAtomics++
+			continue
+		}
 		if r.heap != nil && e.heapInstruction(in) {
 			out.NativeHeap++
 			continue
 		}
 		e.plain(in, r.proven[pc])
 	}
+}
+
+func (e *functionEmitter) isRegionAtomic(in slots.Instruction) bool {
+	_, _, ok := e.canNativeAtomicMemory(in)
+	return ok
 }
 
 // A constant needs no physical slot when the consuming instruction encodes it

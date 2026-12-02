@@ -16,7 +16,7 @@ type loopScaledMemory struct {
 // transfer through the body must preserve it at the backedge. This is a guarded
 // inductive invariant, never an assumption inherited by an arbitrary cold PC.
 func (e *functionEmitter) planLoopScaledMemory(start int, r memoryRegion) *loopScaledMemory {
-	if !e.unmetered || e.a.arch != "amd64" || r.values != nil || r.copies != nil || r.cache != nil || e.memoryViews || len(r.addresses) != 0 || start+5 > r.end {
+	if !e.unmetered || (e.a.arch != "amd64" && e.a.arch != "arm64") || r.values != nil || r.copies != nil || r.cache != nil || e.memoryViews || len(r.addresses) != 0 || start+5 > r.end {
 		return nil
 	}
 	get, literal, mask := e.f.Code[start], e.f.Code[start+1], e.f.Code[start+2]
@@ -31,12 +31,20 @@ func (e *functionEmitter) planLoopScaledMemory(start int, r memoryRegion) *loopS
 	}
 	n := uint32(e.f.Sources[literal.Source].Wasm.Bits)
 	scale := r.scales[start+4]
-	if n == 0 || n == 0xffffffff || n&(n+1) != 0 || scale == 0 || e.f.Sources[load.Source].Wasm.MemoryOffset() > 0x7fffffff {
+	maxOffset := uint64(0x7fffffff)
+	if e.a.arch == "arm64" {
+		maxOffset = 4095
+	}
+	if n == 0 || n == 0xffffffff || n&(n+1) != 0 || scale == 0 || e.f.Sources[load.Source].Wasm.MemoryOffset() > maxOffset {
 		return nil
 	}
-	var used [16]bool
+	maxReg := byte(16)
+	if e.a.arch == "arm64" {
+		maxReg = 32
+	}
+	var used [32]bool
 	for _, reg := range e.registers {
-		if reg >= 16 || used[reg] {
+		if reg >= maxReg || used[reg] {
 			return nil
 		}
 		used[reg] = true
@@ -77,5 +85,9 @@ func (e *functionEmitter) guardLoopScaledMemory(plan *loopScaledMemory, start in
 	e.slotLoad(plan.input, 0, false, true)
 	e.constant(1, uint64(plan.mask))
 	e.compare(true)
-	e.a.branch(cold, true, 7) // Unsigned whole-word index > mask.
+	hi := byte(7)
+	if e.a.arch == "arm64" {
+		hi = 8
+	}
+	e.a.branch(cold, true, hi) // Unsigned whole-word index > mask.
 }
