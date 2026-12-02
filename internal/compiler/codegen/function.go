@@ -679,7 +679,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.interrupt(uint32(pc))
 			e.edge(f.Code[pc].Extra, pcs, -1)
 		} else {
-			if !e.heapInstruction(f.Code[pc]) {
+			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) {
 				e.plain(f.Code[pc], false)
 			}
 			a.branch(e.targetPC(pcs, pc+1), false, 0)
@@ -688,7 +688,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	for _, fallback := range e.memoryFallbacks {
 		e.useRegisterPlan(fallback.registers)
 		a.mark(fallback.label)
-		if !e.heapInstruction(f.Code[fallback.pc]) {
+		if !e.heapInstruction(f.Code[fallback.pc]) && !e.atomicInstruction(f.Code[fallback.pc], uint32(fallback.pc)) {
 			e.plain(f.Code[fallback.pc], false)
 		}
 		a.branch(e.targetPC(pcs, fallback.pc+1), false, 0)
@@ -698,6 +698,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitPollExits()
 	e.emitCallExits(config)
 	e.emitCallResumes(pcs)
+	e.emitSharedSizeReloads()
 	e.emitTrapExits()
 	e.emitLinkedDispatch(config)
 	linkedEntry := e.emitCallStart(pcs, initialPlan)

@@ -75,6 +75,7 @@ type functionEmitter struct {
 	pollSnapshot                                                 *frameSnapshot
 	pollExits                                                    []pollExit
 	trapExits                                                    []nativeTrapExit
+	sharedSizeReloads                                            []sharedSizeReload
 	callExits                                                    []nativeCallExit
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
@@ -99,6 +100,10 @@ type functionEmitter struct {
 type memoryFallback struct {
 	label, pc int
 	registers *registerPlan
+}
+
+type sharedSizeReload struct {
+	label, resume, bound int
 }
 
 type nativeCallExit struct {
