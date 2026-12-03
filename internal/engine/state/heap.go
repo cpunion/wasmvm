@@ -278,7 +278,16 @@ func (s *Store) releaseHeapObject(index uint32, slot *heapSlot) {
 		*extra = heapObjectExtra{}
 	}
 	s.usage.HeapBytes -= bytes
-	*obj = heapObject{}
+	if s.nativeHeap != nil {
+		at := uint64(index) * 4
+		views := s.nativeHeap.views
+		views[at] = 0
+		views[at+1] = 0
+		views[at+2] = 0
+		views[at+3] = 0
+	} else {
+		*obj = heapObject{}
+	}
 	gen := slot.Generation & heapGenMask
 	slot.Generation = gen
 	slot.Next = 0

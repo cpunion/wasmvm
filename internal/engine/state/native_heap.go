@@ -133,7 +133,7 @@ func (s *Store) compactNativeHeap(sweep bool) {
 				runFrom, runTo = a.offset, used
 			}
 			runBytes += size
-			o.Data = &h.data[used]
+			h.views[uint64(uint32(a.handle))*4+1] = uint64(uintptr(unsafe.Pointer(&h.data[used])))
 		}
 		a.offset = used
 		used += size

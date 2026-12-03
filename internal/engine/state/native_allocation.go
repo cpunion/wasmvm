@@ -109,10 +109,8 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 	h := s.nativeHeap
 	words := h.allocationWords
 	count, end := words[nativeabi.HeapAllocationCursor/8], words[nativeabi.HeapAllocationUsed/8]
-	// Success releases reservations explicitly and disarms this fixed rollback
-	// through pendingCount, avoiding a captured mutable completion counter.
-	defer s.releaseNativeReservations(0)
 	if count > h.pendingCount || end < h.used || end > uint64(len(h.data)) {
+		s.releaseNativeReservations(0)
 		return wasm.ErrInvalid
 	}
 	refs := words[nativeabi.HeapAllocationHeaderBytes/8:]
@@ -130,11 +128,13 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 		index := uint32(ref)
 		at := uint64(index) * 4
 		if index == 0 || uint64(index) >= uint64(len(heap)) || at+4 > uint64(len(views)) || heap[index].Generation != uint32(ref>>32)&heapGenMask {
+			s.releaseNativeReservations(0)
 			return wasm.ErrInvalid
 		}
 		maxIndex = max(maxIndex, index)
 		local := views[at+2] >> 32
 		if views[at] != ref || local >= uint64(len(types)) || views[at+3] != 0 {
+			s.releaseNativeReservations(0)
 			return wasm.ErrInvalid
 		}
 		if local != previous {
@@ -142,15 +142,18 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 			var err error
 			layout, err = s.layout(typ)
 			if err != nil {
+				s.releaseNativeReservations(0)
 				return err
 			}
 			definition := s.registry.Types[typ].Definition
 			if definition.Kind != module.StructKind || definition.Descriptor != 0 || definition.Describes != 0 || len(definition.Fields) > nativeabi.MaxNativeStructFields {
+				s.releaseNativeReservations(0)
 				return wasm.ErrInvalid
 			}
 			previous = local
 		}
 		if uint32(views[at+2]) != uint32(len(layout.widths)) || layout.size > end-offset {
+			s.releaseNativeReservations(0)
 			return wasm.ErrInvalid
 		}
 		address := uint64(0)
@@ -159,6 +162,7 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 			nonEmpty++
 		}
 		if views[at+1] != address {
+			s.releaseNativeReservations(0)
 			return wasm.ErrInvalid
 		}
 		offset += layout.size
@@ -166,11 +170,21 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 		sizes[i], identities[i] = layout.size, typ
 	}
 	if offset != end || count > uint64(s.limits.MaxHeapObjects)-s.usage.HeapObjects || bytes > s.limits.MaxHeapBytes-s.usage.HeapBytes || count > math.MaxUint64-s.heapSerial {
+		s.releaseNativeReservations(0)
 		return wasm.ErrInvalid
 	}
 	if count != 0 {
 		if err := s.materializeObjectSlabs(uint64(maxIndex) / heapObjectsPerPage); err != nil {
+			s.releaseNativeReservations(0)
 			return err
+		}
+	}
+	heapPages := s.heapObjects
+	for _, ref := range refs[:count] {
+		index := uint64(uint32(ref))
+		if index%heapObjectsPerPage >= uint64(len(heapPages[index/heapObjectsPerPage].objects)) {
+			s.releaseNativeReservations(0)
+			panic("state: metadata page truncated")
 		}
 	}
 	offset = h.used
@@ -184,7 +198,6 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 		objects = grown
 	}
 	serial := s.heapSerial
-	heapPages := s.heapObjects
 	for i, ref := range refs[:count] {
 		sz := sizes[i]
 		serial++
