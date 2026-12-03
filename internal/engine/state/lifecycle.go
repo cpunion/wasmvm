@@ -81,7 +81,7 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 		if v.Lo&heapTag != 0 {
 			if slot := s.heapSlot(v.Lo); slot != nil && slot.Next&heapMarked == 0 {
 				slot.Next |= heapMarked
-				o := slot.Object
+				o := s.heapObjectAt(uint32(v.Lo))
 				if pending == len(objects) {
 					objects = appendValue(objects, o)
 				} else {
@@ -193,8 +193,7 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 	} else {
 		for i := 1; i < len(s.heap); i++ {
 			slot := &s.heap[i]
-			o := slot.Object
-			if o == nil {
+			if !slot.live() {
 				continue
 			}
 			if slot.Next&heapMarked == 0 {

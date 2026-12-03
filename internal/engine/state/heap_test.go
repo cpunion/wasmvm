@@ -45,7 +45,7 @@ func TestHeapGenerationsRetirementAndQuotas(t *testing.T) {
 		t.Fatal("live object missing")
 	}
 	slot := &s.heap[uint32(next)]
-	slot.Generation = 0x7fffffff
+	slot.Generation = heapLive | heapGenMask
 	s.releaseObject(uint32(next))
 	if _, err := s.allocateObject(ids[0], 0); !errors.Is(err, wasm.ErrLimit) {
 		t.Fatal("retired generation wrapped", err)

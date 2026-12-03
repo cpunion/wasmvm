@@ -48,7 +48,7 @@ func (s *Store) objectExtras(ref uint64) *heapObjectExtra {
 		}
 		slot.Next |= heapHasExtra
 	}
-	return s.existingObjectExtras(slot.Object)
+	return s.existingObjectExtras(s.heapObjectAt(index))
 }
 
 func (s *Store) materializeExtraSlab(page uint64) {
@@ -83,17 +83,32 @@ func (s *Store) objectDescriptor(o *heapObject) uint64 {
 }
 
 type heapSlot struct {
-	Object     *heapObject
+	// Bit 31 (heapLive) marks a live handle; bits 0..30 store the 1-based
+	// generation (<= heapGenMask). Keeping heapSlot pointer-free avoids write
+	// barriers and GC scanning on the handle table while doubling cache density.
 	Generation uint32
-	// Free slots link through the existing alignment space; zero terminates
-	// the chain. Live slots use mark/optional flags; retired slots use zero.
+	// Free slots link through Next; zero terminates the chain.
+	// Live slots use mark/optional flags; retired slots use zero.
 	Next uint32
 }
+
+const (
+	heapLive    uint32 = 1 << 31
+	heapGenMask uint32 = 0x7fffffff
+)
 
 const (
 	heapMarked uint32 = 1 << iota
 	heapHasExtra
 )
+
+func (slot heapSlot) live() bool {
+	return slot.Generation&heapLive != 0
+}
+
+func (s *Store) heapObjectAt(index uint32) *heapObject {
+	return &s.heapObjects[uint64(index)/heapObjectsPerPage].objects[uint64(index)%heapObjectsPerPage]
+}
 
 // Handle-indexed pages keep object addresses stable without allocating a host
 // object for every guest allocation. Pages are lazy and bounded by the handle
@@ -149,7 +164,7 @@ func (s *Store) heapSlot(ref uint64) *heapSlot {
 		return nil
 	}
 	slot := &s.heap[index]
-	if slot.Object == nil || slot.Generation != uint32(ref>>32)&0x7fffffff {
+	if slot.Generation != uint32(ref>>32) {
 		return nil
 	}
 	return slot
@@ -160,7 +175,7 @@ func (s *Store) heapObject(ref uint64) (*heapObject, bool) {
 	if slot == nil {
 		return nil, false
 	}
-	return slot.Object, true
+	return s.heapObjectAt(uint32(ref)), true
 }
 func (s *Store) allocateObject(typ uint32, length uint32, extra ...uint64) (uint64, error) {
 	layout, err := s.layout(typ)
@@ -224,7 +239,7 @@ func (s *Store) allocateObject(typ uint32, length uint32, extra ...uint64) (uint
 	s.heapSerial++
 	ref := heapTag | uint64(s.heap[index].Generation)<<32 | uint64(index)
 	*o = heapObject{Ref: ref, Type: typ, Data: unsafe.SliceData(data), Length: length, Serial: s.heapSerial}
-	s.heap[index].Object = o
+	s.heap[index].Generation |= heapLive
 	if len(extra) != 0 {
 		s.objectExtras(ref).Bytes = extra[0]
 	}
@@ -244,8 +259,7 @@ func (s *Store) allocateObject(typ uint32, length uint32, extra ...uint64) (uint
 }
 func (s *Store) releaseObject(index uint32) {
 	slot := &s.heap[index]
-	obj := slot.Object
-	if obj == nil {
+	if !slot.live() {
 		return
 	}
 	s.releaseHeapObject(index, slot)
@@ -254,7 +268,7 @@ func (s *Store) releaseObject(index uint32) {
 // The collector already has a live cell. Clearing its identity also removes it
 // from the empty-object inventory, including individual release and rollback.
 func (s *Store) releaseHeapObject(index uint32, slot *heapSlot) {
-	obj := slot.Object
+	obj := s.heapObjectAt(index)
 	s.usage.HeapObjects--
 	layout := s.heapLayouts[obj.Type]
 	bytes := layout.payloadSize(obj.Length) + layout.overhead
@@ -265,17 +279,18 @@ func (s *Store) releaseHeapObject(index uint32, slot *heapSlot) {
 	}
 	s.usage.HeapBytes -= bytes
 	*obj = heapObject{}
-	slot.Object = nil
+	gen := slot.Generation & heapGenMask
+	slot.Generation = gen
 	slot.Next = 0
-	if slot.Generation < 0x7fffffff {
-		slot.Generation++
+	if gen < heapGenMask {
+		slot.Generation = gen + 1
 		slot.Next = s.heapFree
 		s.heapFree = index
 	}
 }
 func (s *Store) rollbackHeap(serial uint64) {
 	for i := 1; i < len(s.heap); i++ {
-		if o := s.heap[i].Object; o != nil && o.Serial > serial {
+		if s.heap[i].live() && s.heapObjectAt(uint32(i)).Serial > serial {
 			s.releaseObject(uint32(i))
 		}
 	}

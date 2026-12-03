@@ -112,7 +112,7 @@ func (s *Store) compactNativeHeap(sweep bool) {
 		if slot == nil {
 			continue
 		}
-		o := slot.Object
+		o := s.heapObjectAt(uint32(a.handle))
 		if sweep {
 			if slot.Next&heapMarked == 0 {
 				s.releaseHeapObject(uint32(a.handle), slot)
@@ -167,7 +167,7 @@ func (s *Store) sweepNativeEmpty() {
 				continue
 			}
 			slot := &s.heap[index]
-			if slot.Object != o || o.Data != nil {
+			if !slot.live() || o.Data != nil {
 				continue
 			}
 			if slot.Next&heapMarked != 0 {

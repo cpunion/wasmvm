@@ -53,24 +53,30 @@ func (s *Store) PrepareNativeAllocations(batchLimit uint32) (uint64, error) {
 	clear(words)
 	refs := words[nativeabi.HeapAllocationHeaderBytes/8:]
 	count := min(uint64(batchLimit), uint64(s.limits.MaxHeapObjects)-s.usage.HeapObjects, math.MaxUint64-s.heapSerial)
-	if len(s.heap) == 0 {
-		s.heap = appendValue(s.heap, heapSlot{})
+	heap := s.heap
+	heapFree := s.heapFree
+	if len(heap) == 0 {
+		heap = appendValue(heap, heapSlot{})
 	}
-	for h.pendingCount < count {
-		index := uint32(len(s.heap))
-		if s.heapFree != 0 {
-			index = s.heapFree
-			s.heapFree = s.heap[index].Next
-			s.heap[index].Next = 0
+	pending := h.pendingCount
+	for pending < count {
+		index := uint32(len(heap))
+		if heapFree != 0 {
+			index = heapFree
+			heapFree = heap[index].Next
+			heap[index].Next = 0
 		} else {
-			if uint64(len(s.heap)) > uint64(s.limits.MaxHeapObjects) {
+			if uint64(len(heap)) > uint64(s.limits.MaxHeapObjects) {
 				break
 			}
-			s.heap = appendValue(s.heap, heapSlot{Generation: 1})
+			heap = appendValue(heap, heapSlot{Generation: 1})
 		}
-		refs[h.pendingCount] = heapTag | uint64(s.heap[index].Generation)<<32 | uint64(index)
-		h.pendingCount++
+		refs[pending] = heapTag | uint64(heap[index].Generation)<<32 | uint64(index)
+		pending++
 	}
+	s.heap = heap
+	s.heapFree = heapFree
+	h.pendingCount = pending
 	if err := s.prepareHeapViews(uint64(len(s.heap))); err != nil {
 		s.releaseNativeReservations(0)
 		return 0, err
@@ -110,22 +116,25 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 		return wasm.ErrInvalid
 	}
 	refs := words[nativeabi.HeapAllocationHeaderBytes/8:]
-	var layouts [nativeabi.HeapAllocationBatch]*heapLayout
+	var sizes [nativeabi.HeapAllocationBatch]uint64
 	var identities [nativeabi.HeapAllocationBatch]uint32
 	offset, bytes := h.used, uint64(0)
 	previous := ^uint64(0)
 	var typ uint32
 	var layout *heapLayout
 	var maxIndex uint32
+	var nonEmpty uint64
+	heap := s.heap
+	views := h.views
 	for i, ref := range refs[:count] {
 		index := uint32(ref)
 		at := uint64(index) * 4
-		if index == 0 || uint64(index) >= uint64(len(s.heap)) || at+4 > uint64(len(h.views)) || uint32(ref>>32) != s.heap[index].Generation|1<<31 || s.heap[index].Object != nil {
+		if index == 0 || uint64(index) >= uint64(len(heap)) || at+4 > uint64(len(views)) || heap[index].Generation != uint32(ref>>32)&heapGenMask {
 			return wasm.ErrInvalid
 		}
 		maxIndex = max(maxIndex, index)
-		local := h.views[at+2] >> 32
-		if h.views[at] != ref || local >= uint64(len(types)) || h.views[at+3] != 0 {
+		local := views[at+2] >> 32
+		if views[at] != ref || local >= uint64(len(types)) || views[at+3] != 0 {
 			return wasm.ErrInvalid
 		}
 		if local != previous {
@@ -141,19 +150,20 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 			}
 			previous = local
 		}
-		if uint32(h.views[at+2]) != uint32(len(layout.widths)) || layout.size > end-offset {
+		if uint32(views[at+2]) != uint32(len(layout.widths)) || layout.size > end-offset {
 			return wasm.ErrInvalid
 		}
 		address := uint64(0)
 		if layout.size != 0 {
 			address = uint64(uintptr(unsafe.Pointer(&h.data[offset])))
+			nonEmpty++
 		}
-		if h.views[at+1] != address {
+		if views[at+1] != address {
 			return wasm.ErrInvalid
 		}
 		offset += layout.size
 		bytes += layout.size + 64
-		layouts[i], identities[i] = layout, typ
+		sizes[i], identities[i] = layout.size, typ
 	}
 	if offset != end || count > uint64(s.limits.MaxHeapObjects)-s.usage.HeapObjects || bytes > s.limits.MaxHeapBytes-s.usage.HeapBytes || count > math.MaxUint64-s.heapSerial {
 		return wasm.ErrInvalid
@@ -165,26 +175,38 @@ func (s *Store) finishNativeAllocations(types []uint32) error {
 	}
 	offset = h.used
 	previousEmptyPage := ^uint64(0)
+	objects := h.objects
+	if nonEmpty != 0 && uint64(cap(objects)-len(objects)) < nonEmpty {
+		need := uint64(len(objects)) + nonEmpty
+		capacity := max(need, uint64(cap(objects))*2)
+		grown := make([]nativeHeapAllocation, len(objects), int(capacity))
+		copy(grown, objects)
+		objects = grown
+	}
+	serial := s.heapSerial
+	heapPages := s.heapObjects
 	for i, ref := range refs[:count] {
-		layout := layouts[i]
-		s.heapSerial++
+		sz := sizes[i]
+		serial++
 		index := uint64(uint32(ref))
-		o := &s.heapObjects[index/heapObjectsPerPage].objects[index%heapObjectsPerPage]
+		o := &heapPages[index/heapObjectsPerPage].objects[index%heapObjectsPerPage]
 		// The initialized header is already the native view. Publish only its
 		// canonical type and full epoch after validating the entire batch.
-		o.Type, o.Serial = identities[i], s.heapSerial
-		if layout.size != 0 {
-			h.objects = appendValue(h.objects, nativeHeapAllocation{offset, ref})
+		o.Type, o.Serial = identities[i], serial
+		if sz != 0 {
+			objects = append(objects, nativeHeapAllocation{offset, ref})
 		} else {
-			page := uint64(uint32(ref)) / heapObjectsPerPage
+			page := index / heapObjectsPerPage
 			if page != previousEmptyPage {
-				s.heapObjects[page].hasEmpty = true
+				heapPages[page].hasEmpty = true
 				previousEmptyPage = page
 			}
 		}
-		s.heap[uint32(ref)].Object = o
-		offset += layout.size
+		heap[uint32(ref)].Generation |= heapLive
+		offset += sz
 	}
+	s.heapSerial = serial
+	h.objects = objects
 	h.used = end
 	s.usage.HeapObjects += count
 	s.usage.HeapBytes += bytes
