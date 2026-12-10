@@ -28,14 +28,75 @@ type Function struct {
 }
 
 type functionValues struct {
-	parameters []canonical.ValuePlan
-	result     canonical.ValuePlan
+	parameters   []canonical.ValuePlan
+	result       canonical.ValuePlan
+	paramsAffine bool
+	resultAffine bool
+}
+
+func modelTypeContainsAffine(t *model.Type, seen map[*model.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case model.Own, model.Borrow, model.Future, model.Stream:
+		return true
+	case model.List, model.FixedList, model.Option:
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		return modelTypeContainsAffine(t.Element, seen)
+	case model.Map:
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		return modelTypeContainsAffine(t.Key, seen) || modelTypeContainsAffine(t.Element, seen)
+	case model.Record, model.Tuple:
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		for _, f := range t.Fields {
+			if modelTypeContainsAffine(f.Type, seen) {
+				return true
+			}
+		}
+	case model.Variant, model.Result:
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		for _, c := range t.Cases {
+			if modelTypeContainsAffine(c.Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newFunctionValues(typ *validate.Type) *functionValues {
-	values := &functionValues{parameters: make([]canonical.ValuePlan, len(typ.Parameters)), result: canonical.NewValuePlan(typ.Result)}
+	values := &functionValues{
+		parameters: make([]canonical.ValuePlan, len(typ.Parameters)),
+		result:     canonical.NewValuePlan(typ.Result),
+	}
+	var seen map[*model.Type]bool
+	if typ.Result != nil {
+		seen = map[*model.Type]bool{}
+		values.resultAffine = modelTypeContainsAffine(typ.Result, seen)
+	}
 	for i, parameter := range typ.Parameters {
 		values.parameters[i] = canonical.NewValuePlan(parameter.Type)
+		if !values.paramsAffine {
+			if seen == nil {
+				seen = map[*model.Type]bool{}
+			}
+			if modelTypeContainsAffine(parameter.Type, seen) {
+				values.paramsAffine = true
+			}
+		}
 	}
 	return values
 }
@@ -377,6 +438,16 @@ type resourceCodecState struct {
 	codec     canonical.Codec
 	resources resourceCodec
 	memory    memory
+}
+
+func (s *resourceCodecState) reset() {
+	s.codec.Reset()
+	if s.resources.in != nil {
+		s.resources.reset()
+	}
+	if s.memory.caller != nil {
+		s.memory = memory{}
+	}
 }
 
 func (in *Instance) initResourceCodecState(state *resourceCodecState, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool) *canonical.Codec {

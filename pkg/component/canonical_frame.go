@@ -92,7 +92,7 @@ func (frame *canonicalFrame) reallocate(old, size, alignment, next uint64) (uint
 // invocations. Reentrant calls acquire a different frame until this one returns.
 func (in *Instance) releaseCanonicalFrame(frame *canonicalFrame) {
 	if frame.hostUsed {
-		*frame.host = resourceHostCall{}
+		frame.host.reset()
 		frame.hostUsed = false
 	}
 	if len(frame.args) != 0 {
@@ -103,25 +103,34 @@ func (in *Instance) releaseCanonicalFrame(frame *canonicalFrame) {
 		frame.args = nil
 	}
 	if frame.stateUsed {
-		frame.state = resourceCodecState{}
+		frame.state.reset()
 		frame.stateUsed = false
 	}
 	if frame.auxUsed {
-		frame.auxState = resourceCodecState{}
+		frame.auxState.reset()
 		frame.auxUsed = false
 	}
 	if frame.hostReadUsed {
-		frame.hostRead = hostReadBuffer{}
+		if frame.hostRead.buffer.hooks != nil {
+			frame.hostRead.hooks = readBufferHooks{}
+		}
+		frame.hostRead.buffer = guestBuffer{}
 		frame.hostReadUsed = false
 	}
 	if frame.readFn.instance != nil {
 		frame.readFn = Function{}
 	}
 	if frame.cloneBuf != nil {
-		frame.cloneValues = [8]Value{}
+		if len(frame.cloneBuf) != 0 {
+			clear(frame.cloneValues[:len(frame.cloneBuf)])
+		}
 		frame.cloneBuf = nil
 	}
-	frame.hostValue = Value{}
+	if frame.hostValue.Text != "" || frame.hostValue.Elements != nil || frame.hostValue.Resource != nil {
+		frame.hostValue = Value{}
+	} else {
+		frame.hostValue.Bits, frame.hostValue.Case = 0, 0
+	}
 	if frame.memory.caller != nil {
 		frame.memory = memory{}
 	}

@@ -43,7 +43,7 @@ func (in *Instance) newHostCall(core *vm.Caller, f *Function, n *namespace, stor
 			storage = &resourceHostCall{}
 			h = &storage.hostCall
 		}
-		storage.resources = resourceCodec{in: in, n: n, core: core}
+		storage.resources.in, storage.resources.n, storage.resources.core = in, n, core
 		h.codec.Resources = &storage.resources
 	} else if h == nil {
 		h = &hostCall{}
@@ -90,7 +90,7 @@ func (f *Function) hostParameters(core *vm.Caller, args []Value, borrowed bool, 
 			return h, err
 		}
 	}
-	if h.codec.Resources != nil {
+	if h.codec.Resources != nil && plans.paramsAffine {
 		if err = h.codec.AcceptParameters(f.typ.Parameters, h.args); err != nil {
 			return h, err
 		}
@@ -187,13 +187,14 @@ func (h *hostCall) acceptIntoScratch(result, accepted *Value, scratch *[]Value) 
 		h.account()
 		return nil
 	}
-	v, err := h.function.valuePlans().result.CloneScratch(&h.codec, *result, scratch)
+	plans := h.function.valuePlans()
+	v, err := plans.result.CloneScratch(&h.codec, *result, scratch)
 	if err != nil {
 		h.account()
 		return err
 	}
 	*accepted = v
-	if h.codec.Resources != nil {
+	if h.codec.Resources != nil && plans.resultAffine {
 		err = h.codec.AcceptResult(h.function.typ.Result, accepted)
 	}
 	h.account()
@@ -214,9 +215,40 @@ func (h *hostCall) releaseAccounting() {
 	in.heldValues -= h.values
 	in.heldBytes -= h.bytes
 	h.values, h.bytes = 0, 0
-	h.inlineCreated = [3]*Resource{}
-	h.inlineReads = [1]*pendingHostRead{}
 }
+
+func (s *resourceHostCall) reset() {
+	h := &s.hostCall
+	h.function = nil
+	h.codec.Reset()
+	h.args = nil
+	if h.created != nil {
+		if len(h.created) <= len(h.inlineCreated) {
+			clear(h.created)
+		} else {
+			clear(h.inlineCreated[:])
+		}
+		h.created = nil
+	}
+	if h.reads != nil {
+		if len(h.reads) <= len(h.inlineReads) {
+			clear(h.reads)
+		} else {
+			clear(h.inlineReads[:])
+		}
+		h.reads = nil
+	}
+	h.baseCtx, h.ctx, h.cancel = nil, nil, nil
+	h.canceled = false
+	h.completion = nil
+	h.closed = false
+	h.prompt = false
+	h.values, h.bytes = 0, 0
+	if s.resources.in != nil {
+		s.resources.reset()
+	}
+}
+
 func (h *hostCall) finish(core *vm.Caller, complete bool, err error) error {
 	if h.closed {
 		return err
@@ -230,6 +262,13 @@ func (h *hostCall) finish(core *vm.Caller, complete bool, err error) error {
 			h.args = nil
 			for _, ref := range created {
 				h.function.instance.publishReference(ref)
+			}
+			if created != nil {
+				if len(created) <= len(h.inlineCreated) {
+					clear(created)
+				} else {
+					clear(h.inlineCreated[:])
+				}
 			}
 			if r != nil {
 				bindResourceCaller(&h.codec, core)
@@ -259,11 +298,19 @@ func (h *hostCall) finishSlow(core *vm.Caller, complete bool, err error) error {
 	created := h.created
 	h.created = nil
 	h.args = nil
+	reads := h.reads
+	h.reads = nil
 	guard := cleanupGuard{}
-	for _, read := range h.reads {
+	for _, read := range reads {
 		guard.run(func() { read.abort(core) })
 	}
-	h.reads = nil
+	if reads != nil {
+		if len(reads) <= len(h.inlineReads) {
+			clear(reads)
+		} else {
+			clear(h.inlineReads[:])
+		}
+	}
 	if h.completion != nil {
 		guard.run(h.completion.close)
 	}
@@ -281,6 +328,13 @@ func (h *hostCall) finishSlow(core *vm.Caller, complete bool, err error) error {
 	} else {
 		for _, ref := range created {
 			h.function.instance.publishReference(ref)
+		}
+	}
+	if created != nil {
+		if len(created) <= len(h.inlineCreated) {
+			clear(created)
+		} else {
+			clear(h.inlineCreated[:])
 		}
 	}
 	bindResourceCaller(&h.codec, core)

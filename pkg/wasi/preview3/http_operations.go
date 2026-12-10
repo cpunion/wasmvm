@@ -15,13 +15,31 @@ import (
 )
 
 func (p *HTTP) method(name string) component.HostFunction {
+	if strings.HasPrefix(name, "[method]") {
+		if kind, op, ok := strings.Cut(name[len("[method]"):], "."); ok {
+			rt := p.resourceType(kind)
+			return func(c *component.Caller, args []component.Value) (*component.Value, error) {
+				ctx := c.Context()
+				if err := p.begin(ctx); err != nil {
+					return nil, err
+				}
+				v, err := p.executeMethod(c, kind, rt, op, args)
+				if err == nil {
+					err = p.check(ctx)
+				}
+				p.active.Done()
+				return v, err
+			}
+		}
+	}
 	return func(c *component.Caller, args []component.Value) (*component.Value, error) {
-		if err := p.begin(c.Context()); err != nil {
+		ctx := c.Context()
+		if err := p.begin(ctx); err != nil {
 			return nil, err
 		}
 		v, err := p.execute(c, name, args)
 		if err == nil {
-			err = p.check(c.Context())
+			err = p.check(ctx)
 		}
 		p.active.Done()
 		return v, err
@@ -42,18 +60,28 @@ func httpHeaderFailure(err error) component.Value {
 	return component.Value{Case: 1, Elements: []component.Value{v}}
 }
 func httpFieldsValue(fields []host.HTTPField) component.Value {
-	v := component.Value{}
-	for _, f := range fields {
-		v.Elements = append(v.Elements, component.Value{Elements: []component.Value{{Text: f.Name}, {Text: f.Value}}})
+	if len(fields) == 0 {
+		return component.Value{}
 	}
-	return v
+	elements := make([]component.Value, len(fields))
+	pairs := make([]component.Value, len(fields)*2)
+	for i, f := range fields {
+		p := pairs[i*2 : i*2+2 : i*2+2]
+		p[0].Text = f.Name
+		p[1].Text = f.Value
+		elements[i].Elements = p
+	}
+	return component.Value{Elements: elements}
 }
 func httpStringsValue(values []string) component.Value {
-	v := component.Value{}
-	for _, s := range values {
-		v.Elements = append(v.Elements, component.Value{Text: s})
+	if len(values) == 0 {
+		return component.Value{}
 	}
-	return v
+	elements := make([]component.Value, len(values))
+	for i, s := range values {
+		elements[i].Text = s
+	}
+	return component.Value{Elements: elements}
 }
 func httpCopyOptions(options [3]*uint64) [3]*uint64 {
 	var out [3]*uint64
@@ -116,7 +144,11 @@ func (p *HTTP) execute(c *component.Caller, key string, args []component.Value) 
 	if !ok {
 		return nil, vm.ErrType
 	}
-	e, err := p.entry(c, args[0], kind)
+	return p.executeMethod(c, kind, p.resourceType(kind), name, args)
+}
+
+func (p *HTTP) executeMethod(c *component.Caller, kind string, rt *component.HostResourceType, name string, args []component.Value) (*component.Value, error) {
+	e, err := p.entryWithType(c, args[0], kind, rt)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +301,7 @@ func (p *HTTP) fieldMethod(c *component.Caller, e *httpEntry, name string, args 
 				single[0] = text
 				values = single[:]
 			} else if name == "set" {
+				values = make([]string, 0, len(args[1].Elements))
 				for _, value := range args[1].Elements {
 					text, failed := value.ByteString()
 					if failed != nil {

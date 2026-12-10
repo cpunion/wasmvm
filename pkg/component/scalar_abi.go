@@ -66,7 +66,7 @@ func (bound *canonicalCallPlan) lowerScalarResult(codec *canonical.Codec, words 
 		}
 		return nil
 	}
-	if codec.Resources != nil {
+	if codec.Resources != nil && (bound.values == nil || bound.values.resultAffine) {
 		if err := codec.AcceptResult(plan.Type.Result, v); err != nil {
 			return err
 		}

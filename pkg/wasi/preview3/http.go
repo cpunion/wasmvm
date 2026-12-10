@@ -45,9 +45,13 @@ type HTTP struct {
 	closed          bool
 	done            chan struct{}
 	active, workers sync.WaitGroup
-	next            uint64
-	types           map[string]*component.HostResourceType
-	entries         map[uint32]*httpEntry
+	next               uint64
+	types              map[string]*component.HostResourceType
+	fieldsType         *component.HostResourceType
+	requestType        *component.HostResourceType
+	requestOptionsType *component.HostResourceType
+	responseType       *component.HostResourceType
+	entries            map[uint32]*httpEntry
 	bodies          map[*httpBody]struct{}
 	freeBodies      []*httpBody
 	checkedHandler  atomic.Pointer[component.Function]
@@ -152,7 +156,11 @@ func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
 	for _, name := range []string{"fields", "request", "request-options", "response"} {
 		p.types[name] = component.NewHostResourceType(func(c *component.Caller, id uint32) error { return p.drop(c, id) })
 	}
-	p.types["headers"], p.types["trailers"] = p.types["fields"], p.types["fields"]
+	p.fieldsType = p.types["fields"]
+	p.requestType = p.types["request"]
+	p.requestOptionsType = p.types["request-options"]
+	p.responseType = p.types["response"]
+	p.types["headers"], p.types["trailers"] = p.fieldsType, p.fieldsType
 	go p.reap()
 	p.mu.Lock()
 	p.stop = context.AfterFunc(network.ctx, p.Close)
@@ -181,7 +189,22 @@ func (p *HTTP) begin(ctx context.Context) error {
 	p.mu.Unlock()
 	return nil
 }
+func (p *HTTP) resourceType(kind string) *component.HostResourceType {
+	switch kind {
+	case "fields":
+		return p.fieldsType
+	case "request":
+		return p.requestType
+	case "request-options":
+		return p.requestOptionsType
+	case "response":
+		return p.responseType
+	default:
+		return p.types[kind]
+	}
+}
 func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, error) {
+	rt := p.resourceType(e.kind)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -193,7 +216,7 @@ func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, erro
 	}
 	id := uint32(p.next)
 	p.next++
-	v, err := c.NewResource(p.types[e.kind], id)
+	v, err := c.NewResource(rt, id)
 	if err != nil {
 		p.mu.Unlock()
 		return component.Value{}, err
@@ -209,8 +232,8 @@ func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, erro
 	p.mu.Unlock()
 	return v, nil
 }
-func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*httpEntry, error) {
-	id, err := c.ResourceRep(p.types[kind], v.Resource)
+func (p *HTTP) entryWithType(c *component.Caller, v component.Value, kind string, rt *component.HostResourceType) (*httpEntry, error) {
+	id, err := c.ResourceRep(rt, v.Resource)
 	if err != nil {
 		return nil, err
 	}
@@ -227,12 +250,24 @@ func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*http
 	p.mu.Unlock()
 	return e, nil
 }
+func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*httpEntry, error) {
+	return p.entryWithType(c, v, kind, p.resourceType(kind))
+}
 func (p *HTTP) take(c *component.Caller, v component.Value, kind string, detachChildren bool) (*httpEntry, error) {
-	e, err := p.entry(c, v, kind)
+	id, err := c.ResourceRep(p.resourceType(kind), v.Resource)
 	if err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, wasm.ErrClosed
+	}
+	e := p.entries[id]
+	if e == nil || e.dropped || e.kind != kind {
+		p.mu.Unlock()
+		return nil, vm.ErrReference
+	}
 	if e.children != 0 && !detachChildren {
 		p.mu.Unlock()
 		return nil, wasm.ErrTrap
