@@ -280,6 +280,17 @@ func TestPureOpcodeBoundary(t *testing.T) {
 	if count != 234 {
 		t.Fatal(count)
 	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("EvalPure accepted invalid opcode")
+			}
+		}()
+		EvalPure(0xfd0000|84, Value{}, Value{}, Value{})
+	}()
+	if got := EvalPure(0xfd0000|110, Value{Lo: 1}, Value{Lo: 2}, Value{}); got.Lo != 3 {
+		t.Fatalf("EvalPure i8x16.add = %#v", got)
+	}
 	defer func() {
 		if recover() == nil {
 			t.Fatal("wrong prefix")

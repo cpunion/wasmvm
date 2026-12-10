@@ -87,19 +87,23 @@ func packedShrS(a Value, width, shift uint) Value {
 		hi1 := uint64(uint32(int32(a.Hi>>32) >> shift))
 		return Value{Lo: lo0 | lo1<<32, Hi: hi0 | hi1<<32}
 	case 16:
-		var lo, hi uint64
-		for i := uint(0); i < 64; i += 16 {
-			lo |= uint64(uint16(int16(a.Lo>>i)>>shift)) << i
-			hi |= uint64(uint16(int16(a.Hi>>i)>>shift)) << i
+		mask := uint64(uint16(0xffff>>shift)) * 0x0001000100010001
+		fill := uint64(uint16(0xffff << (16 - shift)))
+		loSign := (a.Lo >> 15) & 0x0001000100010001
+		hiSign := (a.Hi >> 15) & 0x0001000100010001
+		return Value{
+			Lo: ((a.Lo >> shift) & mask) | (loSign * fill),
+			Hi: ((a.Hi >> shift) & mask) | (hiSign * fill),
 		}
-		return Value{Lo: lo, Hi: hi}
 	default:
-		var lo, hi uint64
-		for i := uint(0); i < 64; i += 8 {
-			lo |= uint64(uint8(int8(a.Lo>>i)>>shift)) << i
-			hi |= uint64(uint8(int8(a.Hi>>i)>>shift)) << i
+		mask := uint64(byte(0xff>>shift)) * 0x0101010101010101
+		fill := uint64(byte(0xff << (8 - shift)))
+		loSign := (a.Lo >> 7) & 0x0101010101010101
+		hiSign := (a.Hi >> 7) & 0x0101010101010101
+		return Value{
+			Lo: ((a.Lo >> shift) & mask) | (loSign * fill),
+			Hi: ((a.Hi >> shift) & mask) | (hiSign * fill),
 		}
-		return Value{Lo: lo, Hi: hi}
 	}
 }
 
@@ -181,4 +185,105 @@ func f64Max(ab, bb uint64) uint64 {
 		return bb
 	}
 	return ab & bb
+}
+
+func truncSatF32S(bits uint32) uint32 {
+	f := math.Float32frombits(bits)
+	if f >= 2147483648.0 {
+		return 0x7fffffff
+	}
+	if f <= -2147483648.0 {
+		return 0x80000000
+	}
+	if f != f {
+		return 0
+	}
+	return uint32(int32(f))
+}
+
+func truncSatF32U(bits uint32) uint32 {
+	f := math.Float32frombits(bits)
+	if f >= 4294967296.0 {
+		return 0xffffffff
+	}
+	if !(f > 0) {
+		return 0
+	}
+	return uint32(f)
+}
+
+func truncSatF64S(bits uint64) uint32 {
+	f := math.Float64frombits(bits)
+	if f >= 2147483648.0 {
+		return 0x7fffffff
+	}
+	if f <= -2147483648.0 {
+		return 0x80000000
+	}
+	if f != f {
+		return 0
+	}
+	return uint32(int32(f))
+}
+
+func truncSatF64U(bits uint64) uint32 {
+	f := math.Float64frombits(bits)
+	if f >= 4294967296.0 {
+		return 0xffffffff
+	}
+	if !(f > 0) {
+		return 0
+	}
+	return uint32(f)
+}
+
+// Unpack 4 bytes from the low 32 bits of x into 4 zero-extended 16-bit lanes.
+func extendU8ToU16Word(x uint32) uint64 {
+	u := uint64(x)
+	u = (u | u<<16) & 0x0000ffff0000ffff
+	return (u | u<<8) & 0x00ff00ff00ff00ff
+}
+
+// Unpack 4 signed bytes from the low 32 bits of x into 4 sign-extended 16-bit lanes.
+func extendI8ToI16Word(x uint32) uint64 {
+	u := extendU8ToU16Word(x)
+	return u | (((u & 0x0080008000800080) >> 7) * 0xff00)
+}
+
+// Per-lane equality mask (all-ones per equal lane, 0 otherwise) without cross-lane carries.
+func packedEqMask8(a, b uint64) uint64 {
+	d := a ^ b
+	nz := (((d & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f) | d) & 0x8080808080808080
+	return ^((nz >> 7) * 0xff)
+}
+
+func packedEqMask16(a, b uint64) uint64 {
+	d := a ^ b
+	nz := (((d & 0x7fff7fff7fff7fff) + 0x7fff7fff7fff7fff) | d) & 0x8000800080008000
+	return ^((nz >> 15) * 0xffff)
+}
+
+// Per-lane unsigned less-than high bit: bit (W-1) of each lane is 1 iff lane(a) < lane(b).
+func packedLtBit(a, b, high uint64) uint64 {
+	lowGe := (a | high) - (b &^ high)
+	return ((^a & b) | (^(a ^ b) & ^lowGe)) & high
+}
+
+func packedLtMask8(a, b uint64) uint64 {
+	return (packedLtBit(a, b, 0x8080808080808080) >> 7) * 0xff
+}
+
+func packedLtMask16(a, b uint64) uint64 {
+	return (packedLtBit(a, b, 0x8000800080008000) >> 15) * 0xffff
+}
+
+// Sum adjacent signed byte pairs into 16-bit lanes without cross-lane borrows.
+func extAddPairwiseI8SWord(x uint64) uint64 {
+	b := x ^ 0x8080808080808080
+	sum := (b & 0x00ff00ff00ff00ff) + ((b >> 8) & 0x00ff00ff00ff00ff)
+	return ((sum | 0x8000800080008000) - 0x0100010001000100) ^ 0x8000800080008000
+}
+
+func extAddPairwiseI8UWord(x uint64) uint64 {
+	return (x & 0x00ff00ff00ff00ff) + ((x >> 8) & 0x00ff00ff00ff00ff)
 }

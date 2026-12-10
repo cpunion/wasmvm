@@ -8,15 +8,15 @@ import "math"
 func relaxed(op uint32, a, b, c Value) (r Value) {
 	switch op {
 	case 0x100:
-		return EvalPure(0xfd0000|14, a, b, c)
+		return evalPure(14, a, b, c)
 	case 0x101, 0x102, 0x103, 0x104:
-		return EvalPure(0xfd0000|[...]uint32{248, 249, 252, 253}[op-0x101], a, b, c)
+		return evalPure([...]uint32{248, 249, 252, 253}[op-0x101], a, b, c)
 	case 0x109, 0x10a, 0x10b, 0x10c:
-		return EvalPure(0xfd0000|82, a, b, c)
+		return evalPure(82, a, b, c)
 	case 0x10d, 0x10e, 0x10f, 0x110:
-		return EvalPure(0xfd0000|[...]uint32{232, 233, 244, 245}[op-0x10d], a, b, c)
+		return evalPure([...]uint32{232, 233, 244, 245}[op-0x10d], a, b, c)
 	case 0x111:
-		return EvalPure(0xfd0000|130, a, b, c)
+		return evalPure(130, a, b, c)
 	case 0x105, 0x106:
 		p0 := float32(math.Float32frombits(uint32(a.Lo)) * math.Float32frombits(uint32(b.Lo)))
 		p1 := float32(math.Float32frombits(uint32(a.Lo>>32)) * math.Float32frombits(uint32(b.Lo>>32)))
