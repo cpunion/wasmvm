@@ -29,14 +29,18 @@ func (e *Execution) runSIMD() Status {
 	if in.C != slots.NoSlot {
 		c = values[int(in.C)]
 	}
-	im := &code.ReadSource(in.Source, &e.source).Wasm
 	sub := op & 0xffff
 	switch {
 	case sub <= 10 || sub >= 84 && sub <= 87 || sub == 92 || sub == 93:
+		im := &code.ReadSource(in.Source, &e.source).Wasm
 		result, trap = instance.Memories[im.Memory].Load(op, a.Lo, im.MemoryOffset(), im.Lane, b)
 	case sub == 11 || sub >= 88 && sub <= 91:
+		im := &code.ReadSource(in.Source, &e.source).Wasm
 		trap = instance.Memories[im.Memory].Store(op, a.Lo, im.MemoryOffset(), im.Lane, b)
+	case sub >= 35 || (sub >= 14 && sub <= 20):
+		result = simd.EvalPure(op, a, b, c)
 	default:
+		im := &code.ReadSource(in.Source, &e.source).Wasm
 		result = simd.Eval(im, a, b, c)
 	}
 	if trap != wasm.NoTrap {
