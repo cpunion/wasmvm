@@ -506,16 +506,8 @@ func (op *operation) hostBorrowedScalar(request *execute.HostCall, in *state.Ins
 	panicked := true
 	deactivated := false
 	defer func() {
-		if panicked {
-			op.cancel()
-		}
-		if !deactivated {
-			guard.mu.Lock()
-			guard.active = false
-			guard.mu.Unlock()
-		}
-		for _, v := range guard.temporary {
-			v.Release()
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
 		}
 	}()
 	signature := FunctionType(request.Function.Signature)
@@ -538,16 +530,8 @@ func (op *operation) hostScalar(request *execute.HostCall, in *state.Instance, h
 	panicked := true
 	deactivated := false
 	defer func() {
-		if panicked {
-			op.cancel()
-		}
-		if !deactivated {
-			guard.mu.Lock()
-			guard.active = false
-			guard.mu.Unlock()
-		}
-		for _, v := range guard.temporary {
-			v.Release()
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
 		}
 	}()
 	signature := FunctionType(request.Function.Signature)
@@ -570,16 +554,8 @@ func (op *operation) hostSuspendableScalar(request *execute.HostCall, in *state.
 	panicked := true
 	deactivated := false
 	defer func() {
-		if panicked {
-			op.cancel()
-		}
-		if !deactivated {
-			guard.mu.Lock()
-			guard.active = false
-			guard.mu.Unlock()
-		}
-		for _, v := range guard.temporary {
-			v.Release()
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
 		}
 	}()
 	signature := FunctionType(request.Function.Signature)
@@ -597,6 +573,20 @@ func (op *operation) hostSuspendableScalar(request *execute.HostCall, in *state.
 	guard.mu.Unlock()
 	deactivated = true
 	return scalarResults(request.Args, stack, signature.Results), nil
+}
+
+func (op *operation) cleanupCaller(guard *callerState, panicked, deactivated bool) {
+	if panicked {
+		op.cancel()
+	}
+	if !deactivated {
+		guard.mu.Lock()
+		guard.active = false
+		guard.mu.Unlock()
+	}
+	for _, v := range guard.temporary {
+		v.Release()
+	}
 }
 
 func (op *operation) hostError(err error) error {
