@@ -363,7 +363,6 @@ func (s *Store) Collect() error {
 func (s *Store) collectLocked(op *operation) {
 	var roots []state.ReferenceValue
 	var active []*state.Instance
-	marked := make(map[uint64]bool)
 	visit := func(t wasm.ValueType, v value.Value) {
 		if t.IsReference() && v.Lo != 0 {
 			roots = append(roots, state.ReferenceValue{Type: t, Value: v})
@@ -380,9 +379,15 @@ func (s *Store) collectLocked(op *operation) {
 			frame.RetainedInstances(func(in *state.Instance) { active = append(active, in) })
 		}
 	}
-	s.state.CollectReferences(roots, active, func(id uint64) { marked[id] = true })
+	var marked map[uint64]bool
+	var markExternal func(uint64)
+	if len(s.externs) != 0 {
+		marked = make(map[uint64]bool, len(s.externs))
+		markExternal = func(id uint64) { marked[id] = true }
+	}
+	s.state.CollectReferences(roots, active, markExternal)
 	if len(s.nativeModules) != 0 {
-		live := make(map[*slots.Module]bool)
+		live := make(map[*slots.Module]bool, len(s.nativeModules))
 		s.state.RetainedModules(func(m *slots.Module) { live[m] = true })
 		for m, lease := range s.nativeModules {
 			if !live[m] {

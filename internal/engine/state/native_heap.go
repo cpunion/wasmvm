@@ -102,6 +102,120 @@ func (s *Store) reserveNativePayload(size uint64) error {
 	return nil
 }
 
+//go:noinline
+func copyPayloadRun(data []byte, to, from, n uint64) {
+	copy(data[to:to+n], data[from:from+n])
+}
+
+//go:noinline
+func (s *Store) clearDeadExtra(index uint32) {
+	extra := &s.heapObjects[uint64(index)/heapObjectsPerPage].extras[uint64(index)%heapObjectsPerPage]
+	*extra = heapObjectExtra{}
+}
+
+//go:noinline
+func (s *Store) liveExtraBytes(index uint32) uint64 {
+	return s.heapObjects[uint64(index)/heapObjectsPerPage].extras[uint64(index)%heapObjectsPerPage].Bytes
+}
+
+// sweepNativeHeap sweeps and compacts nonempty native objects during collection.
+// When no metadata page holds empty objects, surviving objects account for the
+// complete heap usage directly, so dead slots never load their object headers or
+// layouts. Freed slots are linked in ascending order with a contiguous-run hint
+// so batch preparation streams sequentially instead of chasing pointers.
+func (s *Store) sweepNativeHeap() {
+	for i := range s.heapObjects {
+		if s.heapObjects[i].hasEmpty {
+			s.compactNativeHeap(true)
+			return
+		}
+	}
+	h := s.nativeHeap
+	kept := 0
+	var used, liveBytes uint64
+	var runFrom, runTo, runBytes uint64
+	heap := s.heap
+	heapLen := uint64(len(heap))
+	views := h.views
+	var headers []heapObject
+	if len(views) != 0 {
+		headers = unsafe.Slice((*heapObject)(unsafe.Pointer(unsafe.SliceData(views))), len(views)/4)
+	}
+	data := h.data
+	var dataBase uint64
+	if len(data) != 0 {
+		dataBase = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(data))))
+	}
+	layouts := s.heapLayouts
+	lastType := ^uint32(0)
+	var lastLayout *heapLayout
+	freeHead := s.heapFree
+	objects := h.objects
+	for _, a := range objects {
+		index := uint32(a.handle)
+		if a.handle&heapTag == 0 || index == 0 || uint64(index) >= heapLen {
+			continue
+		}
+		slot := &heap[index]
+		if slot.Generation != uint32(a.handle>>32) {
+			continue
+		}
+		next := slot.Next
+		if next&heapMarked == 0 {
+			if next&heapHasExtra != 0 {
+				s.clearDeadExtra(index)
+			}
+			*(*[4]uint64)(unsafe.Pointer(&views[uint64(index)*4])) = [4]uint64{}
+			gen := slot.Generation & heapGenMask
+			if gen < heapGenMask {
+				slot.Generation = gen + 1
+				slot.Next = freeHead
+				freeHead = index
+			} else {
+				slot.Generation = gen
+				slot.Next = 0
+			}
+			continue
+		}
+		slot.Next = next &^ heapMarked
+		o := &headers[index]
+		if o.Type != lastType {
+			lastType = o.Type
+			lastLayout = layouts[lastType]
+		}
+		size := lastLayout.size
+		if lastLayout.stride != 0 {
+			size = uint64(o.Length) * uint64(lastLayout.stride)
+		}
+		liveBytes += size + lastLayout.overhead
+		if next&heapHasExtra != 0 {
+			liveBytes += s.liveExtraBytes(index)
+		}
+		if size != 0 && a.offset != used {
+			if runBytes != 0 && a.offset != runFrom+runBytes {
+				copyPayloadRun(data, runTo, runFrom, runBytes)
+				runBytes = 0
+			}
+			if runBytes == 0 {
+				runFrom, runTo = a.offset, used
+			}
+			runBytes += size
+			views[uint64(index)*4+1] = dataBase + used
+		}
+		a.offset = used
+		used += size
+		objects[kept] = a
+		kept++
+	}
+	s.heapFree = freeHead
+	if runBytes != 0 {
+		copyPayloadRun(data, runTo, runFrom, runBytes)
+	}
+	s.usage.HeapObjects = uint64(kept)
+	s.usage.HeapBytes = liveBytes
+	h.objects, h.used = objects[:kept], used
+}
+
 // Collection sweeps nonempty objects while compacting their payloads. Capacity
 // maintenance removes only tombstones and leaves live mark bits alone.
 func (s *Store) compactNativeHeap(sweep bool) {

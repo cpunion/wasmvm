@@ -165,22 +165,21 @@ func (s *Store) finishNativeAllocations(types []uint32) (uint64, error) {
 	heap := s.heap
 	heapLen := uint64(len(heap))
 	views := h.views
-	viewsLen := uint64(len(views))
+	viewsLimit := min(heapLen, uint64(len(views))/4)
 	var dataBase uint64
 	if len(h.data) != 0 {
 		dataBase = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(h.data))))
 	}
 	for i, ref := range refs {
 		index := uint32(ref)
-		at := uint64(index) * 4
-		if index == 0 || uint64(index) >= heapLen || at+4 > viewsLen || heap[index].Generation != uint32(ref>>32)&heapGenMask {
+		if index == 0 || uint64(index) >= viewsLimit || heap[index].Generation != uint32(ref>>32)&heapGenMask {
 			s.releaseNativeReservations(0)
 			return 0, wasm.ErrInvalid
 		}
 		if index > maxIndex {
 			maxIndex = index
 		}
-		v := (*[4]uint64)(unsafe.Pointer(&views[at]))
+		v := (*[4]uint64)(unsafe.Pointer(&views[uint64(index)*4]))
 		w2 := v[2]
 		local := w2 >> 32
 		if v[0] != ref || local >= uint64(len(types)) || v[3] != 0 {
@@ -245,16 +244,13 @@ func (s *Store) finishNativeAllocations(types []uint32) (uint64, error) {
 		return 0, err
 	}
 	heapPages := s.heapObjects
-	prevCheckPage := ^uint64(0)
-	prevPageLen := uint64(0)
-	for _, ref := range refs {
-		index := uint64(uint32(ref))
-		page := index / heapObjectsPerPage
-		if page != prevCheckPage {
-			prevCheckPage = page
-			prevPageLen = uint64(len(heapPages[page].objects))
-		}
-		if index%heapObjectsPerPage >= prevPageLen {
+	maxPage := uint64(maxIndex) / heapObjectsPerPage
+	if maxPage >= uint64(len(heapPages)) || uint64(maxIndex)%heapObjectsPerPage >= uint64(len(heapPages[maxPage].objects)) {
+		s.releaseNativeReservations(0)
+		panic("state: metadata page truncated")
+	}
+	for p := uint64(0); p < maxPage; p++ {
+		if len(heapPages[p].objects) != heapObjectsPerPage {
 			s.releaseNativeReservations(0)
 			panic("state: metadata page truncated")
 		}
@@ -275,12 +271,13 @@ func (s *Store) finishNativeAllocations(types []uint32) (uint64, error) {
 		if layoutSize != 0 {
 			baseObj := len(objects)
 			objects = objects[:baseObj+int(count)]
+			dstObj := objects[baseObj : baseObj+len(refs)]
 			for i, ref := range refs {
 				serial++
 				index := uint32(ref)
 				o := &headers[index]
 				o.Type, o.Serial = typ, serial
-				objects[baseObj+i] = nativeHeapAllocation{offset, ref}
+				dstObj[i] = nativeHeapAllocation{offset, ref}
 				heap[index].Generation |= heapLive
 				offset += layoutSize
 			}

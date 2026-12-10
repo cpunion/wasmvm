@@ -208,6 +208,15 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 					}
 				}
 				if lastSingleHeapRef {
+					if headers != nil {
+						nextObj, nextIdx, cont := traceSingleHeapRefChain(o, heap, headers, lastType, lastRefOffset, external)
+						if cont {
+							o = nextObj
+							idx = nextIdx
+							continue
+						}
+						break
+					}
 					v := heapReferenceAt(o, lastRefOffset)
 					if v&heapTag != 0 {
 						childIdx := uint32(v)
@@ -216,11 +225,7 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 							if slot.Generation == uint32(v>>32) && slot.Next&heapMarked == 0 {
 								slot.Next |= heapMarked
 								idx = childIdx
-								if headers != nil {
-									o = &headers[childIdx]
-								} else {
-									o = s.heapObjectAt(childIdx)
-								}
+								o = s.heapObjectAt(childIdx)
 								continue
 							}
 						}
@@ -303,7 +308,7 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 		}
 	}
 	if s.nativeHeap != nil {
-		s.compactNativeHeap(true)
+		s.sweepNativeHeap()
 		s.sweepNativeEmpty()
 	} else {
 		for i := 1; i < len(s.heap); i++ {
@@ -347,6 +352,39 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 // a variable payload slice and its checks for every object in the graph.
 func heapReferenceAt(o *heapObject, offset uint64) uint64 {
 	return binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(unsafe.Pointer(o.Data), uintptr(offset)))[:])
+}
+
+// traceSingleHeapRefChain follows homogeneous single-reference struct chains
+// (such as linked lists) in a small register set without spilling worklist state
+// or reloading heap[idx] to check heapHasExtra on every hop.
+func traceSingleHeapRefChain(o *heapObject, heap []heapSlot, headers []heapObject, typ uint32, refOffset uint64, external func(uint64)) (*heapObject, uint32, bool) {
+	heapLen := uint64(len(heap))
+	for {
+		v := heapReferenceAt(o, refOffset)
+		if v&heapTag == 0 {
+			if v&externalTag != 0 && v&i31Tag == 0 && external != nil {
+				external(v &^ externalTag)
+			}
+			return nil, 0, false
+		}
+		childIdx := uint32(v)
+		if childIdx == 0 || uint64(childIdx) >= heapLen {
+			return nil, 0, false
+		}
+		slot := &heap[childIdx]
+		if slot.Generation != uint32(v>>32) {
+			return nil, 0, false
+		}
+		next := slot.Next
+		if next&heapMarked != 0 {
+			return nil, 0, false
+		}
+		slot.Next = next | heapMarked
+		o = &headers[childIdx]
+		if next&heapHasExtra != 0 || o.Type != typ {
+			return o, childIdx, true
+		}
+	}
 }
 
 func (s *Store) dispose(in *Instance) {
