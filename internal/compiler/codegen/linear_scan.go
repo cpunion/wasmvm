@@ -125,6 +125,24 @@ func (e *functionEmitter) prepareSlotLinearScan(regions map[int]memoryRegion, ma
 	if !e.unmetered {
 		return
 	}
+	// If every referenced slot already has a permanent register home in the
+	// baseline plan, installRegisterPlans can never find an unallocated slot
+	// (useful == false) and would discard the entire scan.
+	if len(e.registerPriorities) != 0 {
+		baseline := e.currentRegisterPlan()
+		unallocated := false
+		for s, w := range e.registerPriorities {
+			if w != 0 {
+				if kind, _ := registerLocation(baseline, slots.Slot(s)); kind == 0 {
+					unallocated = true
+					break
+				}
+			}
+		}
+		if !unallocated {
+			return
+		}
+	}
 	starts := make([]bool, len(e.f.Code))
 	starts[0] = true
 	for _, edge := range e.f.Edges {

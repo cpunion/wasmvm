@@ -29,8 +29,10 @@ func (d *decoder) blockType() int64 {
 func (d *decoder) expr() module.Expr {
 	// An explicit syntax stack keeps untrusted nesting off the host call stack.
 	// 4 marks an if before else; 5 marks an if after else.
-	stack := []byte{0}
-	var code module.Expr
+	var stackBuf [32]byte
+	stack := stackBuf[:1]
+	hint := min(d.r.Remaining()/4+4, 64)
+	code := make(module.Expr, 0, hint)
 	for {
 		d.charge(1)
 		in := module.Instr{Offset: d.r.Offset(), Op: uint32(d.byte())}

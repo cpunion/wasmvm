@@ -9,6 +9,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
@@ -58,6 +59,10 @@ func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Modu
 	return compiled, err
 }
 
+var codeBufferPool = sync.Pool{}
+
+const maxRetainedModuleCodeBytes = 1 << 20
+
 func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink bool) (*Module, error) {
 	out := &Module{}
 	var totalInstrs uint64
@@ -65,16 +70,33 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		totalInstrs += uint64(len(f.Code))
 	}
 	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(16<<20))
-	if est := totalInstrs * 128; est < codeCap {
+	if est := totalInstrs * 256; est < codeCap {
 		codeCap = est
 	}
 	var code []byte
+	var pooled *[]byte
 	if codeCap > 0 {
-		code = make([]byte, 0, int(codeCap))
+		if raw := codeBufferPool.Get(); raw != nil {
+			pooled = raw.(*[]byte)
+			code = (*pooled)[:0]
+		} else {
+			code = make([]byte, 0, int(codeCap))
+		}
 	}
+	defer func() {
+		if cap(code) > 0 && cap(code) <= maxRetainedModuleCodeBytes {
+			if pooled == nil {
+				pooled = new([]byte)
+			}
+			*pooled = code[:0]
+			codeBufferPool.Put(pooled)
+		}
+	}()
 	entries := make([]uint32, 0, len(m.Functions)*2)
 	definition := m.IR.Validated.Definition()
 	var minimum uint32
+	var hasMax bool
+	var maximum uint32
 	var importedFunctions uint32
 	var tables, memories uint32
 	var shared []bool
@@ -90,6 +112,9 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			memories++
 			if memories == 1 && !im.Memory.Index64 {
 				minimum = uint32(im.Memory.Min)
+				if im.Memory.HasMax && im.Memory.PageBytes() == 65536 && im.Memory.Max <= 65536 {
+					hasMax, maximum = true, uint32(im.Memory.Max)
+				}
 			}
 		}
 		if im.Kind == 1 {
@@ -110,69 +135,107 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	}
 	if len(definition.Memories) != 0 && memories == uint32(len(definition.Memories)) && !definition.Memories[0].Index64 {
 		minimum = uint32(definition.Memories[0].Min)
+		if definition.Memories[0].HasMax && definition.Memories[0].PageBytes() == 65536 && definition.Memories[0].Max <= 65536 {
+			hasMax, maximum = true, uint32(definition.Memories[0].Max)
+		}
 	}
 	out.first = importedFunctions
 	out.entries = make([]functionEntries, len(m.Functions))
-	callees := make(map[uint32]*slots.Function, len(m.Functions))
-	for i, f := range m.Functions {
-		callees[importedFunctions+uint32(i)] = f
-	}
-	var linkedCallees map[uint32]*slots.Function
-	var linkedGlobals []uint32
-	if allowLink {
-		seen := map[uint32]bool{}
-		for _, f := range m.Functions {
-			for _, in := range f.Code {
-				if in.Op == 0x11 || in.Op == 0x14 || in.Op == 0x10 && callees[f.Sources[in.Source].Wasm.A] != nil {
-					linkedCallees = callees
-				}
-				if in.Op == 0x23 || in.Op == 0x24 {
-					seen[f.Sources[in.Source].Wasm.A] = true
-				}
+	hasCalls := false
+	for _, f := range m.Functions {
+		for _, in := range f.Code {
+			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 {
+				hasCalls = true
+				break
 			}
 		}
-		for index := range seen {
-			linkedGlobals = append(linkedGlobals, index)
+		if hasCalls {
+			break
 		}
-		slices.Sort(linkedGlobals)
+	}
+	var callees map[uint32]*slots.Function
+	var linkedCallees map[uint32]*slots.Function
+	var linkedGlobals []uint32
+	if hasCalls {
+		callees = make(map[uint32]*slots.Function, len(m.Functions))
+		for i, f := range m.Functions {
+			callees[importedFunctions+uint32(i)] = f
+		}
+		if allowLink {
+			var seen map[uint32]bool
+			for _, f := range m.Functions {
+				for _, in := range f.Code {
+					if in.Op == 0x11 || in.Op == 0x14 || in.Op == 0x10 && callees[f.Sources[in.Source].Wasm.A] != nil {
+						linkedCallees = callees
+					}
+					if in.Op == 0x23 || in.Op == 0x24 {
+						if seen == nil {
+							seen = map[uint32]bool{}
+						}
+						seen[f.Sources[in.Source].Wasm.A] = true
+					}
+				}
+			}
+			for index := range seen {
+				linkedGlobals = append(linkedGlobals, index)
+			}
+			slices.Sort(linkedGlobals)
+		}
 	}
 	out.linked = linkedCallees != nil
 	relocations := [2][]codegen.CallRelocation{}
 	dispatchSites := [2][]uint32{}
 	var dispatchBytes uint64
-	targets := [2]map[uint32]uint32{{}, {}}
+	var targets [2]map[uint32]uint32
+	if out.linked {
+		targets = [2]map[uint32]uint32{make(map[uint32]uint32, len(m.Functions)), make(map[uint32]uint32, len(m.Functions))}
+	}
 	usesMemory := false
-	// Index structurally identical types once. Bound code expansion per type,
-	// independently of map iteration order and table contents at instantiation.
-	keys := m.IR.Validated.TypeLabels()
-	bySignature := map[uint32][]uint32{}
-	leafCandidates := map[uint32]bool{}
-	for i, f := range m.Functions {
-		key := keys[definition.Functions[i].Type]
-		if codegen.CanExpandLeaf(f, callees) {
-			leafCandidates[importedFunctions+uint32(i)] = true
-			if len(bySignature[key]) < 4 {
-				bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
+	var keys []uint32
+	var leafCandidates map[uint32]bool
+	var indirect map[uint32][]uint32
+	var linkedSignatures []uint32
+	var wantExpansion map[*slots.Function]bool
+	if hasCalls {
+		// Index structurally identical types once. Bound code expansion per type,
+		// independently of map iteration order and table contents at instantiation.
+		keys = m.IR.Validated.TypeLabels()
+		bySignature := map[uint32][]uint32{}
+		leafCandidates = map[uint32]bool{}
+		for i, f := range m.Functions {
+			key := keys[definition.Functions[i].Type]
+			if codegen.CanExpandLeaf(f, callees) {
+				leafCandidates[importedFunctions+uint32(i)] = true
+				if len(bySignature[key]) < 4 {
+					bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
+				}
 			}
 		}
+		indirect = map[uint32][]uint32{}
+		for i, key := range keys {
+			indirect[uint32(i)] = bySignature[key]
+		}
+		linkedSignatures = make([]uint32, len(m.Functions))
+		for i, f := range definition.Functions {
+			linkedSignatures[i] = keys[f.Type]
+		}
+		wantExpansion = map[*slots.Function]bool{}
 	}
-	indirect := map[uint32][]uint32{}
-	for i, key := range keys {
-		indirect[uint32(i)] = bySignature[key]
-	}
-	linkedSignatures := make([]uint32, len(m.Functions))
-	for i, f := range definition.Functions {
-		linkedSignatures[i] = keys[f.Type]
-	}
-	wantExpansion := map[*slots.Function]bool{}
 	features := codegen.X86Features(native.CPUFeatures())
 	armFeatures := codegen.ARM64Features(native.ARM64CPUFeatures())
 	// Publish all required ordinary tiers before spending spare code budget
 	// on optional expansion, including when later functions are large.
-	for tier := 0; tier < 3; tier++ {
+	tiers := 2
+	if hasCalls {
+		tiers = 3
+	}
+	for tier := 0; tier < tiers; tier++ {
+		if tier == 2 && len(wantExpansion) == 0 {
+			continue
+		}
 		bounded := limits
 		bounded.MaxCodeBytes = min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
-		config := codegen.Config{Unmetered: tier != 1, NativeAllocations: tier != 1, NativeThreads: true, MemoryMinimumPages: minimum, X86Features: features, ARM64Features: armFeatures,
+		config := codegen.Config{Unmetered: tier != 1, NativeAllocations: tier != 1, NativeThreads: true, MemoryMinimumPages: minimum, MemoryHasMax: hasMax, MemoryMaximumPages: maximum, X86Features: features, ARM64Features: armFeatures,
 			MemoryPageSizes: pageSizes, HeapTypes: definition.TypeDefs,
 			FunctionCount: importedFunctions + uint32(len(m.Functions)), ScalarImports: importedFunctions, TableCount: tables, MemoryCount: memories, SharedMemories: shared, Globals: globals}
 		config.LinkedCallees, config.LinkedGlobals = linkedCallees, linkedGlobals
@@ -257,7 +320,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			for _, site := range body.DispatchRelocations {
 				dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
 			}
-			if tier != 2 {
+			if tier != 2 && out.linked {
 				targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
 			}
 			for _, relocation := range body.CallRelocations {
