@@ -34,17 +34,17 @@ type HTTPConfig struct {
 	TLSConfig                                                                                *tls.Config
 }
 type HTTP struct {
-	mu              sync.Mutex
-	config          HTTPConfig
-	network         *Sockets
-	fields          host.HTTPFieldLimits
-	emptyFields     *host.HTTPFields
-	ctx             context.Context
-	cancel          context.CancelFunc
-	stop            func() bool
-	closed          bool
-	done            chan struct{}
-	active, workers sync.WaitGroup
+	mu                 sync.Mutex
+	config             HTTPConfig
+	network            *Sockets
+	fields             host.HTTPFieldLimits
+	emptyFields        *host.HTTPFields
+	ctx                context.Context
+	cancel             context.CancelFunc
+	stop               func() bool
+	closed             bool
+	done               chan struct{}
+	active, workers    sync.WaitGroup
 	next               uint64
 	types              map[string]*component.HostResourceType
 	fieldsType         *component.HostResourceType
@@ -52,15 +52,15 @@ type HTTP struct {
 	requestOptionsType *component.HostResourceType
 	responseType       *component.HostResourceType
 	entries            map[uint32]*httpEntry
-	bodies          map[*httpBody]struct{}
-	freeBodies      []*httpBody
-	checkedHandler  atomic.Pointer[component.Function]
-	requests        uint32
-	cleanup         chan func()
-	cleanupDone     chan struct{}
-	cleanupStopping bool
-	transports      map[httpTimeouts]*http.Transport
-	transportOrder  []httpTimeouts
+	bodies             map[*httpBody]struct{}
+	freeBodies         []*httpBody
+	checkedHandler     atomic.Pointer[component.Function]
+	requests           uint32
+	cleanup            chan func()
+	cleanupDone        chan struct{}
+	cleanupStopping    bool
+	transports         map[httpTimeouts]*http.Transport
+	transportOrder     []httpTimeouts
 }
 type httpEntry struct {
 	id             uint32
