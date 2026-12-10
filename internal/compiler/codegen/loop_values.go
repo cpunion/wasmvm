@@ -156,7 +156,7 @@ func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValu
 		}
 		in := e.f.Code[pc]
 		guardedField := r.heap != nil && e.isLoopStructAccess(in, r.heap)
-		if !guardedField && (!plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc]) {
+		if !guardedField && !e.isLoopGlobal(in) && (!plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc]) {
 			return nil
 		}
 		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)

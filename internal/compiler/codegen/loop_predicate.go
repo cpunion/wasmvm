@@ -8,6 +8,7 @@ import "github.com/cpunion/wasmvm/internal/compiler/slots"
 type frameSnapshot struct {
 	copies        []loopSlotCopy
 	predicate     *loopPredicate
+	globals       *loopGlobals
 	savedCallRegs bool
 }
 
@@ -93,6 +94,7 @@ func (e *functionEmitter) materializeFrameSnapshot(s *frameSnapshot, known, cond
 		e.literal(*s.predicate.literal)
 	}
 	e.materializeFrameCopies(s.copies)
+	e.flushLoopGlobals(s.globals)
 	if s.predicate == nil {
 		return
 	}

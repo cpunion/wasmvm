@@ -27,13 +27,13 @@ func (e *functionEmitter) addNativeLoops(regions map[int]memoryRegion) map[int]m
 		if pc%256 == 0 {
 			starts[pc] = true
 		}
-		if !plainOpcode(in.Op) && pc+1 < len(starts) {
+		if !plainOpcode(in.Op) && !e.isLoopGlobal(in) && pc+1 < len(starts) {
 			starts[pc+1] = true
 		}
 	}
 	for start := 0; start < len(e.f.Code); {
 		end := start
-		for end < len(e.f.Code) && plainOpcode(e.f.Code[end].Op) && (end == start || !starts[end]) {
+		for end < len(e.f.Code) && (plainOpcode(e.f.Code[end].Op) || e.isLoopGlobal(e.f.Code[end])) && (end == start || !starts[end]) {
 			end++
 		}
 		if end == start {
@@ -92,6 +92,9 @@ func (e *functionEmitter) nativeLoop(start int, r memoryRegion) *nativeLoop {
 	for pc := start; pc <= r.end; pc++ {
 		in := e.f.Code[pc]
 		if r.heap != nil && e.isLoopStructAccess(in, r.heap) {
+			continue
+		}
+		if e.isLoopGlobal(in) {
 			continue
 		}
 		if !plainOpcode(in.Op) || scalarCanTrap(in.Op) || in.Op == 0x3f || isMemoryAccess(in.Op) && !r.proven[pc] {

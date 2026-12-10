@@ -314,6 +314,11 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		e.initializeLoopMemoryValue(warm.cache)
 		e.forwardedMemory++
 		restoreMemory = restoreMemory || e.a.arch == "amd64" && warm.cache.register == 11
+	} else {
+		warm.globals = e.planLoopGlobals(start, candidate)
+		if warm.globals != nil {
+			e.initializeLoopGlobals(warm.globals)
+		}
 	}
 	scaled := e.planLoopScaledMemory(start, warm)
 	if scaled != nil && !equalRegisterPlans(previous, e.currentRegisterPlan()) {
@@ -328,8 +333,8 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 	}
 	var snapshot *frameSnapshot
 	var finalAliases map[slots.Slot]slots.Slot
-	if predicate != nil || warm.copies != nil || savedCallRegs {
-		snapshot = &frameSnapshot{predicate: predicate, savedCallRegs: savedCallRegs}
+	if predicate != nil || warm.copies != nil || savedCallRegs || warm.globals != nil {
+		snapshot = &frameSnapshot{predicate: predicate, savedCallRegs: savedCallRegs, globals: warm.globals}
 	}
 	if warm.copies != nil {
 		snapshot.copies = warm.copies.final
@@ -337,7 +342,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 	}
 	header := e.a.label()
 	exitLabel := 0
-	if scaled == nil && plans == nil && warm.cache == nil && coalesced == nil {
+	if scaled == nil && plans == nil && warm.cache == nil && warm.globals == nil && coalesced == nil {
 		if u := e.planNativeLoopUnroll(start, candidate, predicate); u != nil {
 			exitLabel = e.a.label()
 			var deadOnBackedge map[slots.Slot]bool

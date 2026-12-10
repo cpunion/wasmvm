@@ -28,6 +28,7 @@ type Execution struct {
 	values          []value.Value
 	runtimeData     *native.Memory
 	runtimeWords    []uint64
+	runtimeHeapBase int
 	allocationView  uint64
 	runtimeInstance *state.Instance
 	runtimeFunction *slots.Function
@@ -349,8 +350,11 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 		} else {
 			exit, err = e.native.RunState(module.code, entry, s)
 		}
+		var committed uint64
 		if e.allocationView != 0 {
-			if finishErr := fn.Instance.Owner.FinishNativeAllocations(fn.Instance.Types); finishErr != nil {
+			var finishErr error
+			committed, finishErr = fn.Instance.Owner.FinishNativeAllocationsCount(fn.Instance.Types)
+			if finishErr != nil {
 				return 0, s.Fuel, finishErr
 			}
 		}
@@ -418,6 +422,56 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 				exit == native.RuntimeHelper && (op >= 0xe0 && op <= 0xe6 || op>>16 == 0xfe || sharedMemoryBoundary(fn, fn.Code.Code[pc]) || op == 8 || op == 10 || op >= 0x23 && op <= 0x26 || op == 0xd2 || op == 0xd3 || op>>16 == 0xfb || op == slots.ControlBase+uint32(ir.IfCast) || op >= 0xfc0008 && op <= 0xfc0011 || op>>16 == 0xfd)
 			if !valid {
 				return 0, s.Fuel, wasm.ErrInvalid
+			}
+			if exit == native.RuntimeHelper && e.allocationView != 0 && committed != 0 && !e.metered && (op == 0xfb0000 || op == 0xfb0001) {
+				active, exists := module.function(fn)
+				if exists && active.allocationBatch != 0 && instance.Owner.CanRefillNativeAllocations() {
+					view, prepErr := instance.Owner.PrepareNativeAllocations(active.allocationBatch)
+					if prepErr != nil {
+						return 0, s.Fuel, prepErr
+					}
+					if view != 0 {
+						e.allocationView = view
+						e.runtimeWords[e.runtimeHeapBase], e.runtimeWords[e.runtimeHeapBase+1] = instance.Owner.NativeHeapView()
+						e.runtimeWords[e.runtimeHeapBase+2] = view
+						s.Continuation = pc
+						continue
+					}
+				}
+			}
+			if exit == native.GrowMemory && op == 0x40 && !e.metered && e.allocationView == 0 && instance.Owner != nil {
+				code := fn.Code
+				site := &code.Code[pc]
+				if uint64(site.Extra) < uint64(len(instance.Memories)) {
+					mem := instance.Memories[site.Extra]
+					values := e.values[base : base+len(code.Slots)]
+					delta := mem.Limits().Address(values[site.A].Lo)
+					old, ok := instance.Owner.GrowMemory(mem, delta)
+					result := old
+					if !ok {
+						result = mem.Limits().Failure()
+					}
+					if site.Dst != slots.NoSlot {
+						values[site.Dst] = value.Value{Lo: result}
+					}
+					if ok && delta != 0 && s.Payload[2] != 0 {
+						binding := fn.Code
+						activeGlobals := entries.globals
+						if module.linked {
+							binding = nil
+							if active, exists := module.function(fn); exists {
+								activeGlobals = active.globals
+							}
+						}
+						var bindErr error
+						s.Payload[2], bindErr = e.bindRuntimeGlobals(instance, binding, activeGlobals)
+						if bindErr != nil {
+							return 0, s.Fuel, bindErr
+						}
+					}
+					s.Continuation = pc + 1
+					continue
+				}
 			}
 			// Internal scalar leaves operate on host state only. They can finish
 			// in the current native frame without a public Caller or a frame
