@@ -64,6 +64,8 @@ type Store struct {
 	heap                      []heapSlot
 	heapObjects               []heapObjectPage
 	markObjects               []*heapObject
+	markInstances             map[*Instance]bool
+	markQueue                 []*Instance
 	nativeHeap                *nativeHeap
 	heapLayouts               []*heapLayout
 	heapFree                  uint32

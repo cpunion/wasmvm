@@ -54,11 +54,23 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 	if s.closed {
 		return
 	}
-	marked := make(map[*Instance]bool)
-	queue := make([]*Instance, 0, len(active))
+	marked := s.markInstances
+	if marked == nil {
+		marked = make(map[*Instance]bool, max(1, len(s.instances)))
+		s.markInstances = marked
+	} else {
+		clear(marked)
+	}
+	queue := s.markQueue[:0]
 	objects := s.markObjects[:cap(s.markObjects)]
 	pending := 0
 	s.markObjects = nil
+	heap := s.heap
+	heapLen := uint64(len(heap))
+	var headers []heapObject
+	if s.nativeHeap != nil && len(s.nativeHeap.views) != 0 {
+		headers = unsafe.Slice((*heapObject)(unsafe.Pointer(unsafe.SliceData(s.nativeHeap.views))), len(s.nativeHeap.views)/4)
+	}
 	mark := func(in *Instance) {
 		if in != nil && in.Owner == s && !in.disposed && !marked[in] {
 			marked[in] = true
@@ -79,15 +91,24 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 			return
 		}
 		if v.Lo&heapTag != 0 {
-			if slot := s.heapSlot(v.Lo); slot != nil && slot.Next&heapMarked == 0 {
-				slot.Next |= heapMarked
-				o := s.heapObjectAt(uint32(v.Lo))
-				if pending == len(objects) {
-					objects = appendValue(objects, o)
-				} else {
-					objects[pending] = o
+			index := uint32(v.Lo)
+			if index != 0 && uint64(index) < heapLen {
+				slot := &heap[index]
+				if slot.Generation == uint32(v.Lo>>32) && slot.Next&heapMarked == 0 {
+					slot.Next |= heapMarked
+					var o *heapObject
+					if headers != nil {
+						o = &headers[index]
+					} else {
+						o = s.heapObjectAt(index)
+					}
+					if pending == len(objects) {
+						objects = appendValue(objects, o)
+					} else {
+						objects[pending] = o
+					}
+					pending++
 				}
-				pending++
 			}
 		} else if v.Lo&i31Tag != 0 {
 		} else if v.Lo&externalTag != 0 {
@@ -151,6 +172,11 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 			}
 			in.RetainedValues(visit)
 		}
+		layouts := s.heapLayouts
+		lastType := ^uint32(0)
+		var lastLayout *heapLayout
+		lastSingleHeapRef := false
+		var lastRefOffset uint64
 		for pending != 0 {
 			// Retain only pending objects. Long chains need a small worklist,
 			// while mark bits still deduplicate cycles and shared children.
@@ -158,32 +184,121 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 			pending--
 			o := objects[pending]
 			objects[pending] = nil
-
-			if extra := s.existingObjectExtras(o); extra != nil {
-				if extra.Tag != nil {
-					mark(extra.Tag.OwnerInstance)
+			idx := uint32(o.Ref)
+			for {
+				if idx != 0 && heap[idx].Next&heapHasExtra != 0 {
+					extra := &s.heapObjects[uint64(idx)/heapObjectsPerPage].extras[uint64(idx)%heapObjectsPerPage]
+					if extra.Tag != nil {
+						mark(extra.Tag.OwnerInstance)
+					} else {
+						if extra.Continuation != nil {
+							extra.Continuation.Visit(visit, mark)
+						}
+						if extra.Descriptor != 0 {
+							visit(wasm.AnyRef, value.Value{Lo: extra.Descriptor})
+						}
+					}
+				}
+				if o.Type != lastType {
+					lastType = o.Type
+					lastLayout = layouts[lastType]
+					lastSingleHeapRef = lastLayout.stride == 0 && len(lastLayout.references) == 1 && !lastLayout.references[0].typ.IsFunctionReference() && !lastLayout.references[0].typ.IsExternalReference()
+					if lastSingleHeapRef {
+						lastRefOffset = uint64(lastLayout.references[0].offset)
+					}
+				}
+				if lastSingleHeapRef {
+					v := heapReferenceAt(o, lastRefOffset)
+					if v&heapTag != 0 {
+						childIdx := uint32(v)
+						if childIdx != 0 && uint64(childIdx) < heapLen {
+							slot := &heap[childIdx]
+							if slot.Generation == uint32(v>>32) && slot.Next&heapMarked == 0 {
+								slot.Next |= heapMarked
+								idx = childIdx
+								if headers != nil {
+									o = &headers[childIdx]
+								} else {
+									o = s.heapObjectAt(childIdx)
+								}
+								continue
+							}
+						}
+					} else if v&externalTag != 0 && v&i31Tag == 0 && external != nil {
+						external(v &^ externalTag)
+					}
+					break
+				}
+				if lastLayout.stride != 0 {
+					if len(lastLayout.references) != 0 {
+						typ := lastLayout.references[0].typ
+						stride := uint64(lastLayout.stride)
+						if !typ.IsFunctionReference() && !typ.IsExternalReference() {
+							base := unsafe.Pointer(o.Data)
+							for i := uint32(0); i < o.Length; i++ {
+								v := binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(base, uintptr(uint64(i)*stride)))[:])
+								if v&heapTag != 0 {
+									childIdx := uint32(v)
+									if childIdx != 0 && uint64(childIdx) < heapLen {
+										slot := &heap[childIdx]
+										if slot.Generation == uint32(v>>32) && slot.Next&heapMarked == 0 {
+											slot.Next |= heapMarked
+											var child *heapObject
+											if headers != nil {
+												child = &headers[childIdx]
+											} else {
+												child = s.heapObjectAt(childIdx)
+											}
+											if pending == len(objects) {
+												objects = appendValue(objects, child)
+											} else {
+												objects[pending] = child
+											}
+											pending++
+										}
+									}
+								} else if v&externalTag != 0 && v&i31Tag == 0 && external != nil {
+									external(v &^ externalTag)
+								}
+							}
+						} else {
+							for i := uint32(0); i < o.Length; i++ {
+								visit(typ, value.Value{Lo: heapReferenceAt(o, uint64(i)*stride)})
+							}
+						}
+					}
 				} else {
-					if extra.Continuation != nil {
-						extra.Continuation.Visit(visit, mark)
-					}
-					if extra.Descriptor != 0 {
-						visit(wasm.AnyRef, value.Value{Lo: extra.Descriptor})
+					for _, ref := range lastLayout.references {
+						v := heapReferenceAt(o, uint64(ref.offset))
+						if v == 0 {
+							continue
+						}
+						if !ref.typ.IsFunctionReference() && v&heapTag != 0 {
+							childIdx := uint32(v)
+							if childIdx != 0 && uint64(childIdx) < heapLen {
+								slot := &heap[childIdx]
+								if slot.Generation == uint32(v>>32) && slot.Next&heapMarked == 0 {
+									slot.Next |= heapMarked
+									var child *heapObject
+									if headers != nil {
+										child = &headers[childIdx]
+									} else {
+										child = s.heapObjectAt(childIdx)
+									}
+									if pending == len(objects) {
+										objects = appendValue(objects, child)
+									} else {
+										objects[pending] = child
+									}
+									pending++
+								}
+							}
+							continue
+						}
+						visit(ref.typ, value.Value{Lo: v})
 					}
 				}
-			}
-			layout := s.heapLayouts[o.Type]
-			if layout.stride != 0 {
-				if len(layout.references) != 0 {
-					typ := layout.references[0].typ
-					for i := uint32(0); i < o.Length; i++ {
-						offset := uint64(i) * uint64(layout.stride)
-						visit(typ, value.Value{Lo: heapReferenceAt(o, offset)})
-					}
-				}
-			} else {
-				for _, ref := range layout.references {
-					visit(ref.typ, value.Value{Lo: heapReferenceAt(o, uint64(ref.offset))})
-				}
+				break
 			}
 		}
 	}
@@ -205,7 +320,8 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 	}
 	s.heapThreshold = max(1<<20, s.usage.HeapBytes*2)
 	s.markObjects = objects[:0]
-
+	clear(queue)
+	s.markQueue = queue[:0]
 	kept := s.instances[:0]
 	for _, in := range s.instances {
 		if marked[in] {
@@ -214,6 +330,7 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 			s.dispose(in)
 		}
 	}
+	clear(marked)
 	clear(s.instances[len(kept):])
 	s.instances = kept
 	// Never reuse an interior identity. Removing a suffix is safe because no
@@ -368,6 +485,8 @@ func (s *Store) Close() {
 	s.heap = nil
 	s.heapObjects = nil
 	s.markObjects = nil
+	s.markInstances = nil
+	s.markQueue = nil
 	if s.nativeHeap != nil {
 		s.nativeHeap.close()
 	}

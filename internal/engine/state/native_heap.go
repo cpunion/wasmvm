@@ -19,6 +19,8 @@ type nativeHeap struct {
 	objects                             []nativeHeapAllocation
 	allocation                          *native.Memory
 	allocationWords                     []uint64
+	batchSizes                          []uint64
+	batchTypes                          []uint32
 	pendingCount                        uint64
 	allocationBatches, allocatedObjects uint64
 }
@@ -107,43 +109,97 @@ func (s *Store) compactNativeHeap(sweep bool) {
 	kept := 0
 	var used uint64
 	var runFrom, runTo, runBytes uint64
-	for _, a := range h.objects {
-		slot := s.heapSlot(a.handle)
-		if slot == nil {
+	heap := s.heap
+	heapLen := uint64(len(heap))
+	views := h.views
+	var headers []heapObject
+	if len(views) != 0 {
+		headers = unsafe.Slice((*heapObject)(unsafe.Pointer(unsafe.SliceData(views))), len(views)/4)
+	}
+	data := h.data
+	var dataBase uint64
+	if len(data) != 0 {
+		dataBase = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(data))))
+	}
+	layouts := s.heapLayouts
+	lastType := ^uint32(0)
+	var lastLayout *heapLayout
+	freeHead := s.heapFree
+	var freedObjects, freedBytes uint64
+	objects := h.objects
+	for _, a := range objects {
+		index := uint32(a.handle)
+		if a.handle&heapTag == 0 || index == 0 || uint64(index) >= heapLen {
 			continue
 		}
-		o := s.heapObjectAt(uint32(a.handle))
+		slot := &heap[index]
+		if slot.Generation != uint32(a.handle>>32) {
+			continue
+		}
+		o := &headers[index]
+		if o.Type != lastType {
+			lastType = o.Type
+			lastLayout = layouts[lastType]
+		}
+		size := lastLayout.size
+		if lastLayout.stride != 0 {
+			size = uint64(o.Length) * uint64(lastLayout.stride)
+		}
 		if sweep {
 			if slot.Next&heapMarked == 0 {
-				s.releaseHeapObject(uint32(a.handle), slot)
+				if slot.Next&heapHasExtra != 0 {
+					s.heapFree = freeHead
+					s.usage.HeapObjects -= freedObjects
+					s.usage.HeapBytes -= freedBytes
+					freedObjects, freedBytes = 0, 0
+					s.releaseHeapObject(index, slot)
+					freeHead = s.heapFree
+				} else {
+					freedObjects++
+					freedBytes += size + lastLayout.overhead
+					*(*[4]uint64)(unsafe.Pointer(&views[uint64(index)*4])) = [4]uint64{}
+					gen := slot.Generation & heapGenMask
+					if gen < heapGenMask {
+						slot.Generation = gen + 1
+						slot.Next = freeHead
+						freeHead = index
+					} else {
+						slot.Generation = gen
+						slot.Next = 0
+					}
+				}
 				continue
 			}
 			slot.Next &^= heapMarked
 		}
-		size := s.objectSize(o)
 		if size != 0 && a.offset != used {
 			// Adjacent survivors share one overlapping-safe move. Object views
 			// may be rebound before the move because this serialized safepoint
 			// exposes no payloads until the complete run has been copied.
 			if runBytes != 0 && a.offset != runFrom+runBytes {
-				copy(h.data[runTo:runTo+runBytes], h.data[runFrom:runFrom+runBytes])
+				copy(data[runTo:runTo+runBytes], data[runFrom:runFrom+runBytes])
 				runBytes = 0
 			}
 			if runBytes == 0 {
 				runFrom, runTo = a.offset, used
 			}
 			runBytes += size
-			h.views[uint64(uint32(a.handle))*4+1] = uint64(uintptr(unsafe.Pointer(&h.data[used])))
+			views[uint64(index)*4+1] = dataBase + used
 		}
 		a.offset = used
 		used += size
-		h.objects[kept] = a
+		objects[kept] = a
 		kept++
 	}
-	if runBytes != 0 {
-		copy(h.data[runTo:runTo+runBytes], h.data[runFrom:runFrom+runBytes])
+	if freedObjects != 0 {
+		s.heapFree = freeHead
+		s.usage.HeapObjects -= freedObjects
+		s.usage.HeapBytes -= freedBytes
 	}
-	h.objects, h.used = h.objects[:kept], used
+	if runBytes != 0 {
+		copy(data[runTo:runTo+runBytes], data[runFrom:runFrom+runBytes])
+	}
+	h.objects, h.used = objects[:kept], used
 }
 
 func (s *Store) trackNativeEmpty(index uint32) {
