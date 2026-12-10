@@ -7,17 +7,73 @@ import (
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
+var (
+	arm64FloatRegisterPool = [...]byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+	amd64FloatRegisterPool = [...]byte{3, 4, 5, 6, 7, 8, 9, 10}
+)
+
 func (e *functionEmitter) floatRegisterPool() []byte {
 	if e.a.arch == "arm64" {
-		return []byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+		return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
 	}
-	return []byte{3, 4, 5, 6, 7, 8, 9, 10}
+	return amd64FloatRegisterPool[:len(amd64FloatRegisterPool):len(amd64FloatRegisterPool)]
 }
 
 func registerBankPlan(f *slots.Function, integers, floats *scanBank, pinned *registerPlan) *registerPlan {
-	plan := &registerPlan{homes: map[slots.Slot]byte{}, floats: map[slots.Slot]byte{}, vectors: map[slots.Slot]byte{}}
+	intCount, floatCount, vecCount := 0, 0, 0
+	for _, resident := range integers.resident {
+		if resident.valid {
+			intCount++
+		}
+	}
+	for _, resident := range floats.resident {
+		if resident.valid {
+			if f.Slots[resident.interval.slot] == wasm.V128 {
+				vecCount++
+			} else {
+				floatCount++
+			}
+		}
+	}
+	var plan *registerPlan
 	if pinned != nil {
-		plan = cloneRegisterPlan(pinned)
+		plan = &registerPlan{
+			shared: pinned.shared,
+			slots:  make([]slots.Slot, len(pinned.slots), len(pinned.slots)+intCount+floatCount+vecCount),
+		}
+		copy(plan.slots, pinned.slots)
+		if n := len(pinned.homes) + intCount; n != 0 {
+			plan.homes = make(map[slots.Slot]byte, n)
+			for s, r := range pinned.homes {
+				plan.homes[s] = r
+			}
+		}
+		if n := len(pinned.floats) + floatCount; n != 0 {
+			plan.floats = make(map[slots.Slot]byte, n)
+			for s, r := range pinned.floats {
+				plan.floats[s] = r
+			}
+		}
+		if n := len(pinned.vectors) + vecCount; n != 0 {
+			plan.vectors = make(map[slots.Slot]byte, n)
+			for s, r := range pinned.vectors {
+				plan.vectors[s] = r
+			}
+		}
+	} else {
+		plan = &registerPlan{}
+		if total := intCount + floatCount + vecCount; total != 0 {
+			plan.slots = make([]slots.Slot, 0, total)
+		}
+		if intCount != 0 {
+			plan.homes = make(map[slots.Slot]byte, intCount)
+		}
+		if floatCount != 0 {
+			plan.floats = make(map[slots.Slot]byte, floatCount)
+		}
+		if vecCount != 0 {
+			plan.vectors = make(map[slots.Slot]byte, vecCount)
+		}
 	}
 	for i, resident := range integers.resident {
 		if resident.valid {

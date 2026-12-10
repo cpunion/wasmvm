@@ -112,10 +112,19 @@ func cloneRegisterPlan(p *registerPlan) *registerPlan {
 func setRegisterHome(p *registerPlan, s slots.Slot, kind, reg byte) {
 	switch kind {
 	case 1:
+		if p.homes == nil {
+			p.homes = map[slots.Slot]byte{}
+		}
 		p.homes[s] = reg
 	case 2:
+		if p.floats == nil {
+			p.floats = map[slots.Slot]byte{}
+		}
 		p.floats[s] = reg
 	case 3:
+		if p.vectors == nil {
+			p.vectors = map[slots.Slot]byte{}
+		}
 		p.vectors[s] = reg
 	}
 }

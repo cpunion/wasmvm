@@ -40,19 +40,22 @@ func (e *functionEmitter) loopValuePlans(start int, r memoryRegion, exit *regist
 	// midway would otherwise need a different live-in member at each split.
 	// Ordinary slots still split across definitions in every physical bank.
 	shared := e.coalescedRegisterSlots()
-	pinned := &registerPlan{homes: map[slots.Slot]byte{}, floats: map[slots.Slot]byte{}, vectors: map[slots.Slot]byte{}, shared: old.shared}
+	var pinned *registerPlan
 	var integerUsed, floatUsed [32]bool
-	for _, s := range old.slots {
-		if !shared[s] {
-			continue
-		}
-		kind, reg := registerLocation(old, s)
-		setRegisterHome(pinned, s, kind, reg)
-		pinned.slots = append(pinned.slots, s)
-		if kind == 1 {
-			integerUsed[reg] = true
-		} else {
-			floatUsed[reg] = true
+	if len(shared) != 0 {
+		pinned = &registerPlan{shared: old.shared}
+		for _, s := range old.slots {
+			if !shared[s] {
+				continue
+			}
+			kind, reg := registerLocation(old, s)
+			setRegisterHome(pinned, s, kind, reg)
+			pinned.slots = append(pinned.slots, s)
+			if kind == 1 {
+				integerUsed[reg] = true
+			} else {
+				floatUsed[reg] = true
+			}
 		}
 	}
 	accesses := map[slots.Slot][]int{}
@@ -110,8 +113,9 @@ func (e *functionEmitter) loopValuePlans(start int, r memoryRegion, exit *regist
 	position := 0
 	remaining := len(result.plans) * 128
 	var previous *registerPlan
+	var inInteger, inFloat []registerInterval
 	for pc := start; pc <= end; pc++ {
-		var inInteger, inFloat []registerInterval
+		inInteger, inFloat = inInteger[:0], inFloat[:0]
 		for position < len(order) && order[position].first == pc {
 			interval := order[position]
 			kind := e.f.Slots[interval.slot]
@@ -126,17 +130,22 @@ func (e *functionEmitter) loopValuePlans(start int, r memoryRegion, exit *regist
 			inInteger = integers.seed(old, inInteger, false)
 			inFloat = floats.seed(old, inFloat, true)
 		}
-		integers.advance(pc, inInteger)
-		floats.advance(pc, inFloat)
-		plan := registerBankPlan(e.f, &integers, &floats, pinned)
-		if equalRegisterPlans(plan, previous) {
+		intChanged := integers.advance(pc, inInteger)
+		floatChanged := floats.advance(pc, inFloat)
+		var plan *registerPlan
+		if previous != nil && !intChanged && !floatChanged {
 			plan = previous
 		} else {
-			remaining -= len(plan.slots) + 1
-			if remaining < 0 {
-				return nil
+			plan = registerBankPlan(e.f, &integers, &floats, pinned)
+			if equalRegisterPlans(plan, previous) {
+				plan = previous
+			} else {
+				remaining -= len(plan.slots) + 1
+				if remaining < 0 {
+					return nil
+				}
+				result.usesCallRegs = result.usesCallRegs || e.usesLoopCallRegisters(plan)
 			}
-			result.usesCallRegs = result.usesCallRegs || e.usesLoopCallRegisters(plan)
 		}
 		result.plans[pc-start], previous = plan, plan
 	}
