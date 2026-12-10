@@ -123,18 +123,6 @@ func (h *hostCall) invokeDone(core *vm.Caller, done func(*Caller, bool) error, c
 	defer h.expire(c)
 	return done(c, cancelled)
 }
-func (h *hostCall) contextErr() error {
-	if h.canceled {
-		return context.Canceled
-	}
-	if h.ctx != nil {
-		return h.ctx.Err()
-	}
-	if h.baseCtx != nil {
-		return h.baseCtx.Err()
-	}
-	return nil
-}
 func (h *hostCall) ensureContext() context.Context {
 	if h.ctx == nil {
 		base := h.baseCtx

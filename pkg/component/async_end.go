@@ -19,8 +19,9 @@ const (
 // State transitions occur on event delivery, preserving buffer ownership until
 // the consumer actually observes completion, cancellation or peer closure.
 type asyncEndPair struct {
-	ends    [2]asyncEnd
-	retired uint8
+	ends         [2]asyncEnd
+	parkedBuffer guestBuffer
+	retired      uint8
 }
 
 type asyncEnd struct {
@@ -34,7 +35,6 @@ type asyncEnd struct {
 	state          uint8
 	other          *asyncEnd
 	buffer         *guestBuffer
-	parkedBuffer   guestBuffer
 	source         *sourceState
 	sourceJob      *componentTask
 	waitable       waitable
@@ -74,8 +74,10 @@ func (e *asyncEnd) event(*vm.Caller) ([3]uint32, error) {
 	return [3]uint32{code, e.id, result}, nil
 }
 func (e *asyncEnd) clearBuffer() {
+	if e.pair != nil && e.buffer == &e.pair.parkedBuffer {
+		e.pair.parkedBuffer = guestBuffer{}
+	}
 	e.buffer = nil
-	e.parkedBuffer = guestBuffer{}
 }
 func (e *asyncEnd) notify(progress uint32) { e.progress = progress; e.waitable.notify() }
 func (e *asyncEnd) unlink() {
@@ -288,17 +290,31 @@ func (e *asyncEnd) copyImmediate(c *vm.Caller, b *guestBuffer) error {
 			if handled, err := e.in.tryImmediateSourceRead(c, e, other, b, batch); handled || err != nil {
 				return err
 			}
-			e.parkedBuffer = *b
-			return e.in.startSourceJob(c, e, other, &e.parkedBuffer, batch)
+			if e.pair != nil {
+				e.pair.parkedBuffer = *b
+				return e.in.startSourceJob(c, e, other, &e.pair.parkedBuffer, batch)
+			}
+			parked := *b
+			return e.in.startSourceJob(c, e, other, &parked, batch)
 		}
-		e.parkedBuffer = *b
-		e.buffer = &e.parkedBuffer
+		if e.pair != nil {
+			e.pair.parkedBuffer = *b
+			e.buffer = &e.pair.parkedBuffer
+			return nil
+		}
+		parked := *b
+		e.buffer = &parked
 		return nil
 	}
 	park, err := e.copyWithPeer(c, other, b)
 	if err == nil && park {
-		e.parkedBuffer = *b
-		e.buffer = &e.parkedBuffer
+		if e.pair != nil {
+			e.pair.parkedBuffer = *b
+			e.buffer = &e.pair.parkedBuffer
+		} else {
+			parked := *b
+			e.buffer = &parked
+		}
 	}
 	return err
 }

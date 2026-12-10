@@ -46,7 +46,16 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 	if consume == nil {
 		return nil, vm.ErrType
 	}
-	parent, parentHost := c.parentContextLocked()
+	var parent context.Context
+	var parentHost *hostCall
+	if c.ctx != nil {
+		parent = c.ctx
+	} else if c.taskCtx && c.owner != nil {
+		parent = c.owner.baseCtx
+		parentHost = c.owner
+	} else {
+		parent = c.core.Context()
+	}
 	if ctx == nil {
 		ctx = parent
 	}
@@ -134,8 +143,8 @@ func (r *pendingHostRead) resolve() {
 
 func (r *pendingHostRead) complete(fresh *Caller) (*Value, error) {
 	failed := r.ctx.Err()
-	if failed == nil && r.parentHost != nil {
-		failed = r.parentHost.contextErr()
+	if failed == nil && r.parentHost != nil && r.parentHost.canceled {
+		failed = context.Canceled
 	}
 	if failed == nil {
 		failed = r.parent.Err()

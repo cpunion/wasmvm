@@ -91,17 +91,24 @@ func (c *Caller) WaitSignal(ctx context.Context, signal <-chan struct{}) error {
 	if c.prompt {
 		return vm.ErrType
 	}
-	parent, parentHost := c.parentContextLocked()
+	var parent context.Context
+	var parentHost *hostCall
+	if c.ctx != nil {
+		parent = c.ctx
+	} else if c.taskCtx && c.owner != nil {
+		parent = c.owner.baseCtx
+		parentHost = c.owner
+	} else {
+		parent = c.core.Context()
+	}
 	if ctx == nil {
 		ctx, parent = parent, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if parentHost != nil {
-		if err := parentHost.contextErr(); err != nil {
-			return err
-		}
+	if parentHost != nil && parentHost.canceled {
+		return context.Canceled
 	}
 	err := c.instance.awaitTasksContexts(c.core, ctx, parent, parentHost, func() bool {
 		select {
@@ -114,8 +121,8 @@ func (c *Caller) WaitSignal(ctx context.Context, signal <-chan struct{}) error {
 	if err == nil {
 		err = ctx.Err()
 	}
-	if err == nil && parentHost != nil {
-		err = parentHost.contextErr()
+	if err == nil && parentHost != nil && parentHost.canceled {
+		err = context.Canceled
 	}
 	if err == nil && parent != nil {
 		err = parent.Err()
@@ -144,7 +151,16 @@ func (c *Caller) readAsyncContext(ctx context.Context, ref *Resource, limit uint
 	if c.prompt {
 		return ReadResult{}, vm.ErrType
 	}
-	parent, parentHost := c.parentContextLocked()
+	var parent context.Context
+	var parentHost *hostCall
+	if c.ctx != nil {
+		parent = c.ctx
+	} else if c.taskCtx && c.owner != nil {
+		parent = c.owner.baseCtx
+		parentHost = c.owner
+	} else {
+		parent = c.core.Context()
+	}
 	if ctx == nil {
 		ctx, parent = parent, nil
 	}
@@ -154,8 +170,8 @@ func (c *Caller) readAsyncContext(ctx context.Context, ref *Resource, limit uint
 	if err == nil {
 		err = ctx.Err()
 	}
-	if err == nil && parentHost != nil {
-		err = parentHost.contextErr()
+	if err == nil && parentHost != nil && parentHost.canceled {
+		err = context.Canceled
 	}
 	if err == nil && parent != nil {
 		err = parent.Err()

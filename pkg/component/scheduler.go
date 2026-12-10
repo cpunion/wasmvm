@@ -625,10 +625,8 @@ func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if parentHost != nil {
-			if err := parentHost.contextErr(); err != nil {
-				return err
-			}
+		if parentHost != nil && parentHost.canceled {
+			return context.Canceled
 		}
 		if parent != nil {
 			if err := parent.Err(); err != nil {

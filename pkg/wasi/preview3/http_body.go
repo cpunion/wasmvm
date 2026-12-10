@@ -121,7 +121,7 @@ type httpBody struct {
 	mu                         sync.Mutex
 	owner                      *HTTP
 	refs                       uint32
-	hooks                      httpBodyHooks
+	hooks                      *httpBodyHooks
 	ctx                        context.Context
 	cancel                     context.CancelFunc
 	ctxCanceled                atomic.Bool
@@ -191,7 +191,7 @@ func (p *HTTP) newBody() (*httpBody, error) {
 }
 
 func (b *httpBody) initHooks() {
-	b.hooks = httpBodyHooks{
+	b.hooks = &httpBodyHooks{
 		release:              b.release,
 		txReadReady:          b.tx.readReady,
 		txRead:               b.txRead,

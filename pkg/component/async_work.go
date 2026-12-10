@@ -88,7 +88,7 @@ type workState struct {
 }
 
 type refSliceAllocator struct {
-	block *[32]*Resource
+	block *[16]*Resource
 	next  uint8
 }
 
@@ -97,11 +97,11 @@ func (a *refSliceAllocator) clone(src []*Resource) []*Resource {
 	if n == 0 {
 		return nil
 	}
-	if n > 32 {
+	if n > 16 {
 		return append([]*Resource(nil), src...)
 	}
 	if a.block == nil || int(a.next)+n > len(a.block) {
-		a.block = new([32]*Resource)
+		a.block = new([16]*Resource)
 		a.next = 0
 	}
 	start := int(a.next)
