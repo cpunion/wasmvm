@@ -52,6 +52,25 @@ func (e *Execution) adoptNativeFrames(batch *state.NativeFrames) error {
 		e.values = batch.Values
 		return nil
 	}
+	if len(frames) == 1 && batch.Parents == 0 {
+		f := frames[0]
+		if f.Function != root.function || f.Base != root.base || f.PC != batch.PC ||
+			f.Function == nil || f.Function.Code == nil || f.Base < 0 ||
+			uint64(f.PC) >= uint64(len(f.Function.Code.Code)) {
+			return wasm.ErrInvalid
+		}
+		base := uint64(root.base) + uint64(len(f.Function.Code.Slots))
+		if base > uint64(e.config.Limits.MaxSlots) {
+			return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest frame slots"}
+		}
+		if base != uint64(len(batch.Values)) {
+			return wasm.ErrInvalid
+		}
+		rf := &e.frames[rootIndex]
+		rf.pc, rf.callPC, rf.suspended = f.PC, f.CallPC, false
+		e.values = batch.Values
+		return nil
+	}
 	if uint64(rootIndex)+uint64(len(frames)) > uint64(e.config.Limits.MaxFrames) {
 		return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest call stack exhausted"}
 	}
@@ -119,20 +138,22 @@ func (e *Execution) adoptNativeFrames(batch *state.NativeFrames) error {
 	}
 	if needed > cap(e.frames) {
 		grown := make([]frame, needed)
-		copy(grown, e.frames[:rootIndex])
+		copy(grown, e.frames[:rootIndex+1])
 		e.frames = grown
 	} else {
 		e.frames = e.frames[:needed]
 	}
 	for i, f := range frames {
-		dest := root.dest
-		if i != 0 {
-			parent := frames[i-1]
-			code := parent.Function.Code
-			call := code.Code[parent.CallPC]
-			start := call.Extra + call.Count
-			dest = code.Args[start : start+uint32(len(f.Function.Signature.Results))]
+		if i == 0 {
+			rf := &e.frames[rootIndex]
+			rf.pc, rf.callPC, rf.suspended = f.PC, f.CallPC, len(frames) > 1
+			continue
 		}
+		parent := frames[i-1]
+		code := parent.Function.Code
+		call := code.Code[parent.CallPC]
+		start := call.Extra + call.Count
+		dest := code.Args[start : start+uint32(len(f.Function.Signature.Results))]
 		e.frames[rootIndex+i] = frame{function: f.Function, base: f.Base, pc: f.PC,
 			callPC: f.CallPC, suspended: i+1 != len(frames), dest: dest}
 	}
