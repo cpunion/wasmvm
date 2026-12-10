@@ -100,18 +100,18 @@ type callbackCallerAllocation struct {
 }
 
 type callbackCallerAllocator struct {
-	block *[5]callbackCallerAllocation
+	block *[16]callbackCallerAllocation
 	next  uint8
 }
 
 func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function, prompt bool, owner *hostCall) *Caller {
 	var allocation *callbackCallerAllocation
 	if a.block == nil && a.next == 0 {
-		a.next = 5
+		a.next = 16
 		allocation = &callbackCallerAllocation{}
 	} else {
 		if a.block == nil || a.next == uint8(len(a.block)) {
-			a.block = new([5]callbackCallerAllocation)
+			a.block = new([16]callbackCallerAllocation)
 			a.next = 0
 		}
 		allocation = &a.block[a.next]
@@ -159,6 +159,7 @@ type callerState struct {
 	mu       sync.Mutex
 	active   bool
 	prompt   bool
+	taskCtx  bool
 	core     *vm.Caller
 	instance *Instance
 	function *Function
@@ -220,10 +221,40 @@ func (c *Caller) FunctionInfo() FunctionInfo {
 }
 
 func (c *Caller) Context() context.Context {
-	if c.ctx != nil {
+	if c.taskCtx {
+		c.mu.Lock()
+		if c.ctx == nil && c.owner != nil {
+			c.ctx = c.owner.ensureContext()
+		}
+		ctx := c.ctx
+		c.mu.Unlock()
+		if ctx != nil {
+			return ctx
+		}
+	} else if c.ctx != nil {
 		return c.ctx
 	}
 	return c.core.Context()
+}
+
+func (c *Caller) contextErrLocked() error {
+	if c.ctx != nil {
+		return c.ctx.Err()
+	}
+	if c.taskCtx && c.owner != nil {
+		return c.owner.contextErr()
+	}
+	return c.core.Context().Err()
+}
+
+func (c *Caller) parentContextLocked() (context.Context, *hostCall) {
+	if c.ctx != nil {
+		return c.ctx, nil
+	}
+	if c.taskCtx && c.owner != nil {
+		return c.owner.baseCtx, c.owner
+	}
+	return c.core.Context(), nil
 }
 
 func (c *Caller) enter() error {
@@ -237,7 +268,7 @@ func (c *Caller) enter() error {
 		c.mu.Unlock()
 		return wasm.ErrClosed
 	}
-	if err := c.Context().Err(); err != nil {
+	if err := c.contextErrLocked(); err != nil {
 		c.mu.Unlock()
 		return err
 	}

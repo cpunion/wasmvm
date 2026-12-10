@@ -197,23 +197,27 @@ func (p *HTTP) fieldsFromHeader(header http.Header) (*host.HTTPFields, error) {
 	return host.NewHTTPFields(p.fields, fields, true)
 }
 func httpHeader(fields *host.HTTPFields) http.Header {
-	if fields == nil || fields.Len() == 0 {
+	if fields == nil {
 		return http.Header{}
 	}
-	n := fields.Len()
-	out := make(http.Header, n)
-	vals := make([]string, n)
+	var stack [8]host.HTTPField
+	entries := fields.AppendEntries(stack[:0])
+	if len(entries) == 0 {
+		return http.Header{}
+	}
+	out := make(http.Header, len(entries))
+	vals := make([]string, len(entries))
 	i := 0
-	fields.ForEach(func(field host.HTTPField) {
+	for _, field := range entries {
 		key := textproto.CanonicalMIMEHeaderKey(field.Name)
 		if existing, ok := out[key]; ok {
 			out[key] = append(existing, field.Value)
-			return
+			continue
 		}
 		vals[i] = field.Value
 		out[key] = vals[i : i+1 : i+1]
 		i++
-	})
+	}
 	return out
 }
 func httpContentLength(fields *host.HTTPFields) (*uint64, error) {

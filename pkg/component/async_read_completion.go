@@ -46,10 +46,10 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 	if consume == nil {
 		return nil, vm.ErrType
 	}
+	parent, parentHost := c.parentContextLocked()
 	if ctx == nil {
-		ctx = c.Context()
+		ctx = parent
 	}
-	parent := c.Context()
 	in := c.instance
 	e, err := in.readable(ref)
 	if err != nil {
@@ -65,7 +65,7 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 	if err != nil {
 		return nil, err
 	}
-	state := &pendingHostRead{in: in, end: e, ctx: ctx, parent: parent, consume: consume}
+	state := &pendingHostRead{in: in, end: e, ctx: ctx, parent: parent, parentHost: parentHost, consume: consume}
 	b := in.initHostReadBuffer(&state.storage, e, batch, limit, check, into, rejectIntoError)
 	state.buffer = b
 	e.waitable.syncWaiter = true
@@ -75,15 +75,17 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 		return nil, err
 	}
 	c.addRead(state)
-	if e.waitable.pending {
+	if e.waitable.pending || parentHost != nil && parentHost.canceled {
 		// The resolver checks both cancellation scopes before accepting this
 		// already available event. No cancellation watcher is needed to wake it.
 		state.resolve()
 		return &state.completion, nil
 	}
 	fn := state.resolve
-	state.stopOperation = context.AfterFunc(ctx, fn)
-	if parent != ctx {
+	if ctx.Done() != nil {
+		state.stopOperation = context.AfterFunc(ctx, fn)
+	}
+	if parent != ctx && parent.Done() != nil {
 		state.stopParent = context.AfterFunc(parent, fn)
 	}
 	return &state.completion, nil
@@ -119,6 +121,7 @@ type pendingHostRead struct {
 	storage       hostReadBuffer
 	completion    HostCompletion
 	ctx, parent   context.Context
+	parentHost    *hostCall
 	consume       func(*Caller, ReadResult, error) (*Value, error)
 	finished      bool
 	stopOperation func() bool
@@ -126,11 +129,14 @@ type pendingHostRead struct {
 }
 
 func (r *pendingHostRead) resolve() {
-	_ = r.completion.Resolve(r.complete)
+	_ = r.completion.resolveRead(r)
 }
 
 func (r *pendingHostRead) complete(fresh *Caller) (*Value, error) {
 	failed := r.ctx.Err()
+	if failed == nil && r.parentHost != nil {
+		failed = r.parentHost.contextErr()
+	}
 	if failed == nil {
 		failed = r.parent.Err()
 	}

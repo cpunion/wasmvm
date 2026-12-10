@@ -72,6 +72,7 @@ type AsyncSource struct {
 type ReadCompletion struct {
 	completion *HostCompletion
 	lease      *ByteLease
+	result     Value
 	count      uint32
 	closed     bool
 	hasData    bool
@@ -127,7 +128,8 @@ func (r *ReadCompletion) encode(value ReadResult) (*Value, error) {
 	r.hasData = len(value.Values) != 0 || value.Bytes != "" || value.Lease != nil
 	if r.unit {
 		releaseByteLease(value.Lease)
-		return &Value{Bits: uint64(value.Count)}, nil
+		r.result = Value{Bits: uint64(value.Count)}
+		return &r.result, nil
 	}
 	kinds := 0
 	if value.Values != nil {
@@ -145,9 +147,11 @@ func (r *ReadCompletion) encode(value ReadResult) (*Value, error) {
 	}
 	if value.Lease != nil {
 		r.lease = value.Lease
-		return &Value{}, nil
+		r.result = Value{}
+		return &r.result, nil
 	}
-	return &Value{Elements: value.Values, Text: value.Bytes}, nil
+	r.result = Value{Elements: value.Values, Text: value.Bytes}
+	return &r.result, nil
 }
 func (r *ReadCompletion) Cancelled() error {
 	if r == nil || r.completion == nil {
@@ -191,6 +195,15 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 			in.hostSourceScope = &namespace{handles: in.hostResources}
 		}
 		scope = in.hostSourceScope
+	} else if t.scope != nil {
+		if in.hostResourceScopes == nil {
+			in.hostResourceScopes = make(map[*namespace]*namespace, 4)
+		}
+		scope = in.hostResourceScopes[t.scope]
+		if scope == nil {
+			scope = &namespace{resources: t.resources, handles: in.hostResources}
+			in.hostResourceScopes[t.scope] = scope
+		}
 	} else {
 		scope = &namespace{resources: t.resources, handles: in.hostResources}
 	}
@@ -291,7 +304,7 @@ func (c *Caller) newOwnedSource(t ValueType, source AsyncSource, returnOwned boo
 	if len(end.other.source.owned) == 0 {
 		return v, nil, nil
 	}
-	return v, append([]*Resource(nil), end.other.source.owned...), nil
+	return v, c.instance.refSlices.clone(end.other.source.owned), nil
 }
 func (in *Instance) NewSource(ctx context.Context, t ValueType, source AsyncSource) (v Value, err error) {
 	_, err = in.store.WithCallerCleanup(ctx, CallOptions{}, func(c *vm.Caller) (err error) {
@@ -320,8 +333,8 @@ func (w *asyncEnd) closeSource() {
 	if r := w.other; r != nil {
 		if job := r.sourceJob; job != nil {
 			job.cancelRequested = true
-			if job.host != nil && job.host.cancel != nil {
-				job.host.cancel()
+			if job.host != nil {
+				job.host.cancelHost()
 			}
 		}
 		r.other, w.other = nil, nil
@@ -572,7 +585,7 @@ func (s *sourceState) start(c *Caller, limit uint32) (*ReadCompletion, error) {
 	if s.source.ReadOwned != nil {
 		var owned []*Resource
 		if len(s.owned) != 0 {
-			owned = append([]*Resource(nil), s.owned...)
+			owned = s.in.refSlices.clone(s.owned)
 		}
 		return s.source.ReadOwned(c, owned, limit)
 	}

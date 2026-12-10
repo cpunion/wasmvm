@@ -148,9 +148,9 @@ func forwardEnds(c *vm.Caller, src, dst *asyncEnd) error {
 			if reader.buffer.remain() > writer.buffer.remain() {
 				smaller = writer
 			}
-			buffer := smaller.buffer
-			smaller.buffer = nil
-			if err := smaller.copy(c, buffer); err != nil {
+			buffer := *smaller.buffer
+			smaller.clearBuffer()
+			if err := smaller.copy(c, &buffer); err != nil {
 				return err
 			}
 		}

@@ -54,6 +54,7 @@ type pendingFunctionCheck struct {
 type FunctionInfo struct {
 	typ       *validate.Type
 	resources map[uint64]*resourceType
+	scope     *namespace
 }
 
 // Async reports the component function type, independently of its Core ABI.
@@ -62,6 +63,7 @@ func (f FunctionInfo) Async() bool { return f.typ != nil && f.typ.Kind == model.
 type ValueType struct {
 	typ       *model.Type
 	resources map[uint64]*resourceType
+	scope     *namespace
 }
 
 // Info returns the immutable checked signature of an exported function.
@@ -74,7 +76,7 @@ func (f *Function) Info() FunctionInfo {
 	if f.scope != nil {
 		resources = f.scope.resources
 	}
-	return FunctionInfo{typ: f.typ, resources: resources}
+	return FunctionInfo{typ: f.typ, resources: resources, scope: f.scope}
 }
 
 func (f FunctionInfo) ParameterCount() int {
@@ -88,13 +90,13 @@ func (f FunctionInfo) Parameter(i int) (string, ValueType) {
 		return "", ValueType{}
 	}
 	p := f.typ.Parameters[i]
-	return p.Name, ValueType{p.Type, f.resources}
+	return p.Name, ValueType{p.Type, f.resources, f.scope}
 }
 func (f FunctionInfo) Result() ValueType {
 	if f.typ == nil {
 		return ValueType{}
 	}
-	return ValueType{f.typ.Result, f.resources}
+	return ValueType{f.typ.Result, f.resources, f.scope}
 }
 func (t ValueType) Valid() bool { return t.typ != nil }
 func (t ValueType) Kind() ValueKind {
@@ -107,13 +109,13 @@ func (t ValueType) Element() ValueType {
 	if t.typ == nil {
 		return ValueType{}
 	}
-	return ValueType{t.typ.Element, t.resources}
+	return ValueType{t.typ.Element, t.resources, t.scope}
 }
 func (t ValueType) Key() ValueType {
 	if t.typ == nil {
 		return ValueType{}
 	}
-	return ValueType{t.typ.Key, t.resources}
+	return ValueType{t.typ.Key, t.resources, t.scope}
 }
 func (t ValueType) Length() uint32 {
 	if t.typ == nil {
@@ -132,7 +134,7 @@ func (t ValueType) Field(i int) (string, ValueType) {
 		return "", ValueType{}
 	}
 	f := t.typ.Fields[i]
-	return f.Name, ValueType{f.Type, t.resources}
+	return f.Name, ValueType{f.Type, t.resources, t.scope}
 }
 func (t ValueType) CaseCount() int {
 	if t.typ == nil {
@@ -145,7 +147,7 @@ func (t ValueType) Case(i int) (string, ValueType) {
 		return "", ValueType{}
 	}
 	f := t.typ.Cases[i]
-	return f.Name, ValueType{f.Type, t.resources}
+	return f.Name, ValueType{f.Type, t.resources, t.scope}
 }
 func (t ValueType) LabelCount() int {
 	if t.typ == nil {

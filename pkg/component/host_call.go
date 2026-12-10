@@ -16,8 +16,10 @@ type hostCall struct {
 	inlineReads   [1]*pendingHostRead
 	created       []*Resource
 	reads         []*pendingHostRead
+	baseCtx       context.Context
 	ctx           context.Context
 	cancel        context.CancelFunc
+	canceled      bool
 	completion    *HostCompletion
 	closed        bool
 	prompt        bool
@@ -111,20 +113,67 @@ func (h *hostCall) invoke(core *vm.Caller, fn func(*Caller) (*Value, error)) (*V
 	defer h.expire(c)
 	return fn(c)
 }
+func (h *hostCall) invokeRead(core *vm.Caller, r *pendingHostRead) (*Value, error) {
+	c := h.caller(core)
+	defer h.expire(c)
+	return r.complete(c)
+}
 func (h *hostCall) invokeDone(core *vm.Caller, done func(*Caller, bool) error, cancelled bool) error {
 	c := h.caller(core)
 	defer h.expire(c)
 	return done(c, cancelled)
 }
+func (h *hostCall) contextErr() error {
+	if h.canceled {
+		return context.Canceled
+	}
+	if h.ctx != nil {
+		return h.ctx.Err()
+	}
+	if h.baseCtx != nil {
+		return h.baseCtx.Err()
+	}
+	return nil
+}
+func (h *hostCall) ensureContext() context.Context {
+	if h.ctx == nil {
+		base := h.baseCtx
+		if base == nil {
+			base = context.Background()
+		}
+		h.ctx, h.cancel = context.WithCancel(base)
+		if h.canceled {
+			h.cancel()
+		}
+	}
+	return h.ctx
+}
+func (h *hostCall) cancelOnly() {
+	h.canceled = true
+	if h.cancel != nil {
+		h.cancel()
+	}
+}
+func (h *hostCall) cancelHost() {
+	h.canceled = true
+	if h.cancel != nil {
+		h.cancel()
+	}
+	for _, r := range h.reads {
+		r.resolve()
+	}
+}
 func (h *hostCall) startWith(core *vm.Caller, fn func(*Caller) (*HostCompletion, error)) (*HostCompletion, error) {
 	c := h.caller(core)
 	c.ctx = h.ctx
+	c.taskCtx = true
 	defer h.expire(c)
 	return fn(c)
 }
 func (h *hostCall) start(core *vm.Caller) (p *HostCompletion, err error) {
 	c := h.caller(core)
 	c.ctx = h.ctx
+	c.taskCtx = true
 	defer h.expire(c)
 	return h.function.asyncHost(c, h.args)
 }
@@ -187,9 +236,7 @@ func (h *hostCall) finish(core *vm.Caller, complete bool, err error) error {
 	if complete && err == nil && len(h.reads) == 0 && h.completion == nil {
 		if r, ok := h.codec.Resources.(*resourceCodec); h.codec.Resources == nil || ok {
 			h.closed = true
-			if h.cancel != nil {
-				h.cancel()
-			}
+			h.cancelOnly()
 			created := h.created
 			h.created = nil
 			h.args = nil
@@ -219,9 +266,7 @@ func (h *hostCall) finishRollbackAfterSuccess(r *resourceCodec, err error) error
 func (h *hostCall) finishSlow(core *vm.Caller, complete bool, err error) error {
 	h.closed = true
 	defer h.releaseAccounting()
-	if h.cancel != nil {
-		h.cancel()
-	}
+	h.cancelOnly()
 
 	created := h.created
 	h.created = nil

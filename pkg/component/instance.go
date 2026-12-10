@@ -67,6 +67,8 @@ type Instance struct {
 	references            canonical.ReferenceAllocator
 	borrowScopes          canonical.BorrowScopeAllocator
 	callers               callbackCallerAllocator
+	refSlices             refSliceAllocator
+	eventBuf              [8]byte
 	tasks                 *taskScheduler
 	taskSched             taskScheduler
 	heldValues, heldBytes uint64
@@ -79,6 +81,7 @@ type Instance struct {
 	resourceBudget        *canonical.ResourceBudget
 	hostResources         *canonical.Resources
 	hostSourceScope       *namespace
+	hostResourceScopes    map[*namespace]*namespace
 	hostTypes             map[*hostResourceDefinition]*resourceType
 	importResourceIDs     map[uint64]*resourceType
 	functionChecks        []pendingFunctionCheck
@@ -144,6 +147,8 @@ func (in *Instance) finishShutdown() {
 	in.references.Clear()
 	in.borrowScopes.Clear()
 	in.callers.clear()
+	in.refSlices.clear()
+	in.hostResourceScopes = nil
 	in.flushSourceCleanup(nil)
 }
 
@@ -368,7 +373,7 @@ func (c *Compiled) Instantiate(ctx context.Context, imports Imports, options vm.
 			return nil, err
 		}
 		if v.check != nil {
-			if err := v.check(ValueType{v.typ, in.importResourceIDs}); err != nil {
+			if err := v.check(ValueType{typ: v.typ, resources: in.importResourceIDs}); err != nil {
 				return nil, err
 			}
 		}

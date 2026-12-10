@@ -303,10 +303,9 @@ func (in *Instance) eventBits(c *vm.Caller, n *namespace, plan *validate.Canonic
 	if ptr&3 != 0 {
 		return 0, wasm.ErrTrap
 	}
-	var bytes [8]byte
-	binary.LittleEndian.PutUint32(bytes[:4], event[1])
-	binary.LittleEndian.PutUint32(bytes[4:], event[2])
-	if err := c.WriteExternalMemory(n.items[model.CoreMemorySort][*plan.Memory].core, ptr, bytes[:]); err != nil {
+	binary.LittleEndian.PutUint32(in.eventBuf[:4], event[1])
+	binary.LittleEndian.PutUint32(in.eventBuf[4:], event[2])
+	if err := c.WriteExternalMemory(n.items[model.CoreMemorySort][*plan.Memory].core, ptr, in.eventBuf[:]); err != nil {
 		return 0, err
 	}
 	return event[0], nil

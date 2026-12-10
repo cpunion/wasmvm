@@ -87,12 +87,38 @@ type workState struct {
 	cleanup       func()
 }
 
+type refSliceAllocator struct {
+	block *[32]*Resource
+	next  uint8
+}
+
+func (a *refSliceAllocator) clone(src []*Resource) []*Resource {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if n > 32 {
+		return append([]*Resource(nil), src...)
+	}
+	if a.block == nil || int(a.next)+n > len(a.block) {
+		a.block = new([32]*Resource)
+		a.next = 0
+	}
+	start := int(a.next)
+	end := start + n
+	a.next = uint8(end)
+	out := a.block[start:end:end]
+	copy(out, src)
+	return out
+}
+
+func (a *refSliceAllocator) clear() { a.block, a.next = nil, 0 }
+
 type scheduledTask struct {
 	task       componentTask
 	scope      namespace
 	function   Function
 	work       workState
-	control    Cancellation
 	host       resourceHostCall
 	inlineRefs [2]*Resource
 }
@@ -100,7 +126,7 @@ type scheduledTask struct {
 func (s *workState) startWork(caller *Caller) (*HostCompletion, error) {
 	var args []*Resource
 	if len(s.refs) != 0 {
-		args = append([]*Resource(nil), s.refs...)
+		args = caller.instance.refSlices.clone(s.refs)
 	}
 	return s.start(caller, args)
 }
@@ -201,12 +227,11 @@ func (c *Caller) Schedule(work AsyncWork) error {
 		return err
 	}
 	state := &alloc.work
-	if state.control == nil {
-		state.control = &alloc.control
-	}
-	if err := state.control.attach(in.scheduler().wake); err != nil {
-		t.finish(c.core, err)
-		return err
+	if state.control != nil {
+		if err := state.control.attach(in.scheduler().wake); err != nil {
+			t.finish(c.core, err)
+			return err
+		}
 	}
 	t.work = state
 	state.values, state.bytes = n, bytes
@@ -268,10 +293,10 @@ func (in *Instance) drainPromptWork(c *vm.Caller) error {
 	return nil
 }
 func (t *componentTask) syncCancellation() {
-	if t.work != nil && t.work.control.requested.Load() {
+	if t.work != nil && t.work.control != nil && t.work.control.requested.Load() {
 		t.cancelRequested = true
-		if t.host != nil && t.host.cancel != nil {
-			t.host.cancel()
+		if t.host != nil {
+			t.host.cancelHost()
 		}
 	}
 }
@@ -280,7 +305,9 @@ func (s *workState) finish(c *vm.Caller, in *Instance) {
 		in.heldValues -= s.values
 		in.heldBytes -= s.bytes
 		s.values, s.bytes = 0, 0
-		s.control.release()
+		if s.control != nil {
+			s.control.release()
+		}
 	}()
 	refs := s.refs
 	s.refs = nil

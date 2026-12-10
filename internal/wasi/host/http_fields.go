@@ -157,6 +157,11 @@ func (h *HTTPFields) Entries() []HTTPField {
 	defer h.mu.RUnlock()
 	return append([]HTTPField(nil), h.fields...)
 }
+func (h *HTTPFields) AppendEntries(dst []HTTPField) []HTTPField {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return append(dst, h.fields...)
+}
 func (h *HTTPFields) Len() int {
 	h.mu.RLock()
 	n := len(h.fields)

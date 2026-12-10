@@ -34,6 +34,7 @@ type asyncEnd struct {
 	state          uint8
 	other          *asyncEnd
 	buffer         *guestBuffer
+	parkedBuffer   guestBuffer
 	source         *sourceState
 	sourceJob      *componentTask
 	waitable       waitable
@@ -52,18 +53,18 @@ func (e *asyncEnd) event(*vm.Caller) ([3]uint32, error) {
 	result := uint32(0)
 	if e.typ.Kind == model.Future && e.progress == 1 {
 		e.state = endDone
-		e.buffer = nil
+		e.clearBuffer()
 	} else if e.other == nil {
 		result = 1
 		e.state = endDone
-		e.buffer = nil
+		e.clearBuffer()
 	} else if e.state == endCancelling {
 		result = 2
 		e.state = endIdle
-		e.buffer = nil
+		e.clearBuffer()
 	} else if e.typ.Kind == model.Stream && e.state == endCopying {
 		e.state = endIdle
-		e.buffer = nil
+		e.clearBuffer()
 	} else {
 		return [3]uint32{}, wasm.ErrTrap
 	}
@@ -71,6 +72,10 @@ func (e *asyncEnd) event(*vm.Caller) ([3]uint32, error) {
 		result |= e.progress << 4
 	}
 	return [3]uint32{code, e.id, result}, nil
+}
+func (e *asyncEnd) clearBuffer() {
+	e.buffer = nil
+	e.parkedBuffer = guestBuffer{}
 }
 func (e *asyncEnd) notify(progress uint32) { e.progress = progress; e.waitable.notify() }
 func (e *asyncEnd) unlink() {
@@ -94,7 +99,7 @@ func (e *asyncEnd) detach() {
 		other := e.other
 		if other.source != nil {
 			other.closeSource()
-			e.buffer = nil
+			e.clearBuffer()
 			return
 		}
 		other.other = nil
@@ -103,7 +108,7 @@ func (e *asyncEnd) detach() {
 			other.notify(0)
 		}
 	}
-	e.buffer = nil
+	e.clearBuffer()
 }
 func (e *asyncEnd) markRetired() {
 	pair := e.pair
@@ -283,17 +288,17 @@ func (e *asyncEnd) copyImmediate(c *vm.Caller, b *guestBuffer) error {
 			if handled, err := e.in.tryImmediateSourceRead(c, e, other, b, batch); handled || err != nil {
 				return err
 			}
-			parked := *b
-			return e.in.startSourceJob(c, e, other, &parked, batch)
+			e.parkedBuffer = *b
+			return e.in.startSourceJob(c, e, other, &e.parkedBuffer, batch)
 		}
-		parked := *b
-		e.buffer = &parked
+		e.parkedBuffer = *b
+		e.buffer = &e.parkedBuffer
 		return nil
 	}
 	park, err := e.copyWithPeer(c, other, b)
 	if err == nil && park {
-		parked := *b
-		e.buffer = &parked
+		e.parkedBuffer = *b
+		e.buffer = &e.parkedBuffer
 	}
 	return err
 }
@@ -324,11 +329,11 @@ func (e *asyncEnd) copyWithPeer(c *vm.Caller, other *asyncEnd, b *guestBuffer) (
 		e.notify(b.progress)
 		other.notify(ob.progress)
 		if ob.remain() == 0 {
-			other.buffer = nil
+			other.clearBuffer()
 		}
 	} else if b.remain() > 0 || e.read && ob.remain() == 0 {
 		other.notify(0)
-		other.buffer = nil
+		other.clearBuffer()
 		return true, nil
 	} else {
 		e.notify(0)

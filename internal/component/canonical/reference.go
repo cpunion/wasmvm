@@ -50,7 +50,7 @@ func initializeReference(allocation *referenceAllocation, table *Resources, type
 // Blocks stay <= 368 B so BDWGC serves them from lock-free thread-local freelists.
 type ReferenceAllocator struct {
 	_     referenceAllocatorNoCopy
-	block *[5]referenceAllocation
+	block *[16]referenceAllocation
 	next  uint8
 }
 
@@ -62,11 +62,11 @@ func (*referenceAllocatorNoCopy) Unlock() {}
 func (a *ReferenceAllocator) New(table *Resources, typeID *ResourceType, id uint32, owner any, scope *BorrowScope) *Reference {
 	if a.block == nil && a.next == 0 {
 		// An owner creating only one capability needs no partially used block.
-		a.next = 5
+		a.next = 16
 		return NewReference(table, typeID, id, owner, scope)
 	}
 	if a.block == nil || a.next == uint8(len(a.block)) {
-		a.block = new([5]referenceAllocation)
+		a.block = new([16]referenceAllocation)
 		a.next = 0
 	}
 	slot := &a.block[a.next]

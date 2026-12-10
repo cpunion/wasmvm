@@ -230,7 +230,7 @@ func (t *componentTask) ready() bool {
 	if t.needsExclusive() && t.n.exclusive != nil && t.n.exclusive != t {
 		return false
 	}
-	if t.work != nil && t.work.control.requested.Load() && !t.cancelRequested {
+	if t.work != nil && t.work.control != nil && t.work.control.requested.Load() && !t.cancelRequested {
 		return true
 	}
 	if t.host != nil {
@@ -307,8 +307,8 @@ func (t *componentTask) finish(c *vm.Caller, failed error) error {
 	if failed != nil && t.started && t.task.plan != nil {
 		t.n.failed = true
 	}
-	if host != nil && host.cancel != nil {
-		host.cancel()
+	if host != nil {
+		host.cancelOnly()
 	}
 	guard := cleanupGuard{}
 	if core != nil {
@@ -357,7 +357,7 @@ func (t *componentTask) requestCancel(c *vm.Caller) error {
 		return t.resume(c)
 	}
 	if t.host != nil {
-		t.host.cancel()
+		t.host.cancelHost()
 		if t.host.completion != nil && t.host.completion.ready() {
 			return t.resume(c)
 		}
@@ -614,16 +614,21 @@ func (in *Instance) externalProgressPossible() bool {
 }
 
 func (in *Instance) awaitTasksContext(c *vm.Caller, ctx context.Context, ready func() bool) error {
-	return in.awaitTasksContexts(c, ctx, nil, ready, nil)
+	return in.awaitTasksContexts(c, ctx, nil, nil, ready, nil)
 }
 
 // Preserve the callback and optional operation cancellations independently.
 // Context channels are needed only while actually blocking; ready transfers
 // do not allocate a child context or register propagation callbacks.
-func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context, ready func() bool, signal <-chan struct{}) error {
+func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context, parentHost *hostCall, ready func() bool, signal <-chan struct{}) error {
 	for !ready() {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if parentHost != nil {
+			if err := parentHost.contextErr(); err != nil {
+				return err
+			}
 		}
 		if parent != nil {
 			if err := parent.Err(); err != nil {

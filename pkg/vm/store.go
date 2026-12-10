@@ -78,9 +78,9 @@ type operation struct {
 	workspaceDone  bool
 	inlineConts    [4]*Continuation
 	continuations  []*Continuation
-	contBlock      *[2]Continuation
+	contBlock      *[8]Continuation
 	nextCont       uint8
-	callerBlock    *[5]callerAllocation
+	callerBlock    *[16]callerAllocation
 	nextCaller     uint8
 }
 

@@ -143,7 +143,7 @@ func (collector *httpCollector) collectBody(c *component.Caller, b *httpBody, ex
 		remaining := collector.limit - uint64(len(collector.data))
 		next := min(remaining+1, uint64(b.owner.network.io.config.MaxWriteBytes), uint64(b.owner.config.BodyBufferBytes))
 		collector.reserved = 0
-		r, failed := c.ReadAsyncInto(b.ctx, stream, uint32(next), dest)
+		r, failed := c.ReadAsyncInto(b.waitContext(), stream, uint32(next), dest)
 		if failed != nil {
 			return failed
 		}
@@ -167,7 +167,7 @@ func (collector *httpCollector) collectBody(c *component.Caller, b *httpBody, ex
 	b.mu.Lock()
 	fields, failure := b.trailersValue, b.failure
 	b.mu.Unlock()
-	if failure == nil && b.ctx.Err() != nil {
+	if failure == nil && b.contextErr() != nil {
 		failure = errConnectionTerminated
 	}
 	if failure != nil {
