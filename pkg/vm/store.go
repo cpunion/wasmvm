@@ -59,6 +59,10 @@ type Store struct {
 	workspace     *callWorkspace
 	resultBlock   *[32]Value
 	nextResult    uint8
+	callerBlock   *[32]callerAllocation
+	nextCaller    uint8
+	contBlock     *[16]Continuation
+	nextCont      uint8
 }
 type operation struct {
 	store          *Store
@@ -68,6 +72,7 @@ type operation struct {
 	stopInterrupt  func() bool
 	options        CallOptions
 	fuel           uint64
+	inlineFrames   [2]*execute.Execution
 	frames         []*execute.Execution
 	pending        []*state.Instance
 	depth          uint32
@@ -78,10 +83,6 @@ type operation struct {
 	workspaceDone  bool
 	inlineConts    [4]*Continuation
 	continuations  []*Continuation
-	contBlock      *[2]Continuation
-	nextCont       uint8
-	callerBlock    *[5]callerAllocation
-	nextCaller     uint8
 }
 
 func (e *Engine) NewStore(config StoreConfig) (*Store, error) {
@@ -139,6 +140,9 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 	op.options, op.fuel = options, options.Fuel
 	op.ownedWorkspace = grabWorkspace
 	op.workspaceDone = true
+	if op.frames == nil {
+		op.frames = op.inlineFrames[:0]
+	}
 	if isBackground {
 		op.background.parent = ctx
 		op.background.canceled.Store(false)
@@ -227,11 +231,6 @@ func (op *operation) finish() {
 	if len(op.continuations) != 0 {
 		op.finishContinuations()
 	}
-	// Retained capabilities own their blocks through interior pointers. The
-	// finished driver need not retain unrelated, expired capabilities.
-	op.callerBlock = nil
-	op.contBlock = nil
-	op.nextCont = 0
 	op.continuations = nil
 	op.inlineConts = [4]*Continuation{}
 	cached := false
@@ -260,6 +259,8 @@ func (op *operation) finish() {
 	if !s.closing && !op.exposed.Load() && op.cancelParent == nil &&
 		op.background.child.Load() == nil && len(op.frames) == 0 && op.depth == 0 {
 		op.pending = nil
+		op.inlineFrames = [2]*execute.Execution{}
+		op.frames = op.inlineFrames[:0]
 		op.options, op.fuel, op.collect = CallOptions{}, 0, false
 		op.ownedWorkspace, op.workspaceDone = false, false
 		s.idleOperation = op
@@ -299,6 +300,10 @@ func (s *Store) closeLocked() {
 	s.idleOperation = nil
 	s.resultBlock = nil
 	s.nextResult = 0
+	s.callerBlock = nil
+	s.nextCaller = 0
+	s.contBlock = nil
+	s.nextCont = 0
 	if s.workspace != nil {
 		s.workspace.execution.Close()
 		s.workspace = nil

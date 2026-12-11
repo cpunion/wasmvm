@@ -17,6 +17,7 @@ type Cancellation struct {
 	requested atomic.Bool
 	used      bool
 	cancel    func()
+	source    *sourceState
 	wake      chan<- struct{}
 }
 
@@ -27,10 +28,13 @@ func (s *Cancellation) Cancel() {
 	}
 	s.requested.Store(true)
 	s.mu.Lock()
-	cancel, wake := s.cancel, s.wake
+	cancel, source, wake := s.cancel, s.source, s.wake
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if source != nil {
+		source.queue(true)
 	}
 	if wake != nil {
 		select {
@@ -58,7 +62,11 @@ func (s *Cancellation) bind(cancel func()) {
 		cancel()
 	}
 }
-func (s *Cancellation) release() { s.mu.Lock(); s.cancel = nil; s.wake = nil; s.mu.Unlock() }
+func (s *Cancellation) release() {
+	s.mu.Lock()
+	s.cancel, s.source, s.wake = nil, nil, nil
+	s.mu.Unlock()
+}
 
 // AsyncWork starts after the current guest turn parks or returns. It shares
 // task/fuel/cancellation state with the component scheduler. Start resolves a

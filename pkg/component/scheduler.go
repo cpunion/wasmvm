@@ -129,7 +129,9 @@ func (in *Instance) recycleTask(guest *guestComponentTask, sched *scheduledTask,
 		return
 	}
 	if guest != nil && len(in.freeGuestTasks) < 4 {
+		realloc := guest.codecs.param.realloc
 		*guest = guestComponentTask{}
+		guest.codecs.param.realloc = realloc
 		in.freeGuestTasks = append(in.freeGuestTasks, guest)
 	}
 	if sched != nil && len(in.freeScheduledTasks) < 4 {
@@ -444,7 +446,8 @@ func (t *componentTask) resume(c *vm.Caller) (err error) {
 				return err
 			}
 		}
-		slots, failed := lowerParameters(codec, plan, args)
+		var slotBuf [canonical.MaxFlatParams]canonical.Slot
+		slots, failed := lowerParametersInto(codec, plan, args, slotBuf[:0])
 		if failed != nil {
 			return failed
 		}
@@ -494,7 +497,7 @@ func (t *componentTask) resume(c *vm.Caller) (err error) {
 	t.core = nil
 	if !plan.Async {
 		codec := t.task.parameters
-		t.in.configureCodecMemory(codec, &t.codecs.param.memory, c, t.n, plan, false)
+		t.in.configureCodecState(codec, &t.codecs.param, c, t.n, plan, false)
 		bindResourceCaller(codec, c)
 		t.task.result, err = liftResult(codec, plan, called.Values)
 		if err != nil {

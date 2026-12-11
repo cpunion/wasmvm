@@ -67,6 +67,7 @@ type Instance struct {
 	references            canonical.ReferenceAllocator
 	borrowScopes          canonical.BorrowScopeAllocator
 	callers               callbackCallerAllocator
+	sourceStates          sourceStateAllocator
 	refSlices             refSliceAllocator
 	eventBuf              [8]byte
 	tasks                 *taskScheduler
@@ -147,6 +148,7 @@ func (in *Instance) finishShutdown() {
 	in.references.Clear()
 	in.borrowScopes.Clear()
 	in.callers.clear()
+	in.sourceStates.clear()
 	in.refSlices.clear()
 	in.hostResourceScopes = nil
 	in.flushSourceCleanup(nil)

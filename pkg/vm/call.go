@@ -34,19 +34,20 @@ type callerAllocation struct {
 
 func (op *operation) newCaller(instance *state.Instance) *Caller {
 	op.exposed.Store(true)
+	s := op.store
 	var allocation *callerAllocation
-	if op.callerBlock == nil && op.nextCaller == 0 {
-		// Most leases need only their initial capability. Allocate a batch only
-		// after a callback actually creates another Caller in the same lease.
+	if s.callerBlock == nil && s.nextCaller == 0 {
+		// Most stores need only a single capability for one call. Allocate a
+		// batch only once a store actually creates multiple callbacks.
 		allocation = &callerAllocation{}
-		op.nextCaller = 5
+		s.nextCaller = 32
 	} else {
-		if op.callerBlock == nil || op.nextCaller == uint8(len(op.callerBlock)) {
-			op.callerBlock = new([5]callerAllocation)
-			op.nextCaller = 0
+		if s.callerBlock == nil || s.nextCaller == uint8(len(s.callerBlock)) {
+			s.callerBlock = new([32]callerAllocation)
+			s.nextCaller = 0
 		}
-		allocation = &op.callerBlock[op.nextCaller]
-		op.nextCaller++
+		allocation = &s.callerBlock[s.nextCaller]
+		s.nextCaller++
 	}
 	// Slots are consumed once, never reset or rebound. Retained header copies
 	// keep their own guard alive, including across collection and block growth.

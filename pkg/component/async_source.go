@@ -212,7 +212,7 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 		in.releaseEndPair(ends)
 		return Value{}, err
 	}
-	state := &sourceState{source: source, in: in, values: n, bytes: bytes, writer: w, hasOwned: n != 0}
+	state := in.sourceStates.new(source, in, n, bytes, w)
 	if source.Cancel != nil {
 		if err := source.Cancel.attach(in.scheduler().wake); err != nil {
 			r.abort()
@@ -260,7 +260,7 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 		source.Cancel.mu.Lock()
 		requested := false
 		if !state.closed.Load() {
-			source.Cancel.cancel = func() { state.queue(true) }
+			source.Cancel.source = state
 			requested = source.Cancel.requested.Load()
 		}
 		source.Cancel.mu.Unlock()
@@ -526,6 +526,34 @@ func (in *Instance) bufferType(element *model.Type) (*model.Type, error) {
 	in.bufferTypes[element] = t
 	return t, nil
 }
+
+type sourceStateAllocator struct {
+	block *[16]sourceState
+	next  uint8
+}
+
+func (a *sourceStateAllocator) new(source AsyncSource, in *Instance, values, bytes uint64, writer *asyncEnd) *sourceState {
+	var state *sourceState
+	if a.block == nil && a.next == 0 {
+		a.next = 16
+		state = &sourceState{}
+	} else {
+		if a.block == nil || a.next == uint8(len(a.block)) {
+			a.block = new([16]sourceState)
+			a.next = 0
+		}
+		state = &a.block[a.next]
+		a.next++
+	}
+	state.in = in
+	state.values, state.bytes = values, bytes
+	state.writer = writer
+	state.hasOwned = values != 0
+	state.source = source
+	return state
+}
+
+func (a *sourceStateAllocator) clear() { a.block, a.next = nil, 0 }
 
 type sourceState struct {
 	in                  *Instance

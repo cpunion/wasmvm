@@ -146,6 +146,10 @@ func (c *Codec) liftFlat(t *model.Type, slots []Slot, at *int, depth uint32) (Va
 }
 
 func (c *Codec) LowerFlat(t *model.Type, v Value) ([]Slot, error) {
+	return c.LowerFlatInto(t, v, nil)
+}
+
+func (c *Codec) LowerFlatInto(t *model.Type, v Value, dst []Slot) ([]Slot, error) {
 	if err := c.validate(t, v, 0); err != nil {
 		return nil, err
 	}
@@ -153,8 +157,12 @@ func (c *Codec) LowerFlat(t *model.Type, v Value) ([]Slot, error) {
 	if l.FlatCount > MaxFlatParams {
 		return nil, invalid("flat value requires memory")
 	}
-	result := make([]Slot, 0, l.FlatCount)
-	return c.lowerFlat(t, v, result, 0)
+	if cap(dst)-len(dst) < int(l.FlatCount) {
+		grown := make([]Slot, len(dst), len(dst)+int(l.FlatCount))
+		copy(grown, dst)
+		dst = grown
+	}
+	return c.lowerFlat(t, v, dst, 0)
 }
 
 func (c *Codec) lowerFlat(t *model.Type, v Value, out []Slot, depth uint32) ([]Slot, error) {

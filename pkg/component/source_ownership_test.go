@@ -374,7 +374,7 @@ func TestSourceLateCancellationAfterJoinedClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	signal.mu.Lock()
-	late := signal.cancel
+	late := signal.source
 	signal.mu.Unlock()
 	if late == nil {
 		t.Fatal("missing source cancellation binding")
@@ -383,7 +383,7 @@ func TestSourceLateCancellationAfterJoinedClose(t *testing.T) {
 	if err := in.WaitClosed(nil); err != nil {
 		t.Fatal(err)
 	}
-	late()
+	late.queue(true)
 	in.mu.Lock()
 	queued := in.sourceCleanup != nil
 	in.mu.Unlock()

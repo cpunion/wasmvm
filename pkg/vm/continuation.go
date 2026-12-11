@@ -52,17 +52,18 @@ type Continuation struct {
 }
 
 func (op *operation) newContinuation(work *callWorkspace, result []wasm.ValueType) *Continuation {
+	s := op.store
 	var call *Continuation
-	if op.contBlock == nil && op.nextCont == 0 {
+	if s.contBlock == nil && s.nextCont == 0 {
 		call = &Continuation{}
-		op.nextCont = 2
+		s.nextCont = 16
 	} else {
-		if op.contBlock == nil || op.nextCont == uint8(len(op.contBlock)) {
-			op.contBlock = new([2]Continuation)
-			op.nextCont = 0
+		if s.contBlock == nil || s.nextCont == uint8(len(s.contBlock)) {
+			s.contBlock = new([16]Continuation)
+			s.nextCont = 0
 		}
-		call = &op.contBlock[op.nextCont]
-		op.nextCont++
+		call = &s.contBlock[s.nextCont]
+		s.nextCont++
 	}
 	call.op = op
 	call.work = work

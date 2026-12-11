@@ -161,18 +161,18 @@ type callbackCallerAllocation struct {
 }
 
 type callbackCallerAllocator struct {
-	block *[5]callbackCallerAllocation
+	block *[32]callbackCallerAllocation
 	next  uint8
 }
 
 func (a *callbackCallerAllocator) new(core *vm.Caller, in *Instance, f *Function, prompt bool, owner *hostCall) *Caller {
 	var allocation *callbackCallerAllocation
 	if a.block == nil && a.next == 0 {
-		a.next = 5
+		a.next = 32
 		allocation = &callbackCallerAllocation{}
 	} else {
 		if a.block == nil || a.next == uint8(len(a.block)) {
-			a.block = new([5]callbackCallerAllocation)
+			a.block = new([32]callbackCallerAllocation)
 			a.next = 0
 		}
 		allocation = &a.block[a.next]
@@ -435,9 +435,17 @@ func (m memory) WriteString(at uint64, data string) error {
 // Each state belongs to one call; grouping its objects does not reuse budgets
 // or resource ownership across callers.
 type resourceCodecState struct {
-	codec     canonical.Codec
-	resources resourceCodec
-	memory    memory
+	codec         canonical.Codec
+	resources     resourceCodec
+	memory        memory
+	reallocCaller *vm.Caller
+	reallocScope  *namespace
+	reallocPlan   *validate.CanonicalFunction
+	realloc       func(uint64, uint64, uint64, uint64) (uint64, error)
+}
+
+func (s *resourceCodecState) reallocate(old, size, alignment, next uint64) (uint64, error) {
+	return canonicalReallocate(s.reallocCaller, s.reallocScope, s.reallocPlan, old, size, alignment, next)
 }
 
 func (s *resourceCodecState) reset() {
@@ -448,6 +456,7 @@ func (s *resourceCodecState) reset() {
 	if s.memory.caller != nil {
 		s.memory = memory{}
 	}
+	s.reallocCaller, s.reallocScope, s.reallocPlan = nil, nil, nil
 }
 
 func (in *Instance) initResourceCodecState(state *resourceCodecState, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool) *canonical.Codec {
@@ -456,7 +465,7 @@ func (in *Instance) initResourceCodecState(state *resourceCodecState, caller *vm
 		state.resources = resourceCodec{in: in, n: n, core: caller}
 		codec.Resources = &state.resources
 	}
-	in.configureCodecMemory(codec, &state.memory, caller, n, plan, realloc)
+	in.configureCodecState(codec, state, caller, n, plan, realloc)
 	return codec
 }
 
@@ -471,13 +480,13 @@ func (in *Instance) initBufferCodec(state *resourceCodecState, caller *vm.Caller
 		case model.Bool, model.S8, model.U8, model.S16, model.U16, model.S32, model.U32,
 			model.S64, model.U64, model.F32, model.F64, model.Char, model.String, model.Flags, model.Enum:
 			// Only strings among these leaf elements can need canonical reallocation.
-			in.configureCodecMemory(&state.codec, &state.memory, caller, n, plan, element.Kind == model.String)
+			in.configureCodecState(&state.codec, state, caller, n, plan, element.Kind == model.String)
 			return &state.codec
 		default:
 			return in.initResourceCodecState(state, caller, n, plan, true)
 		}
 	}
-	in.configureCodecMemory(&state.codec, &state.memory, caller, n, plan, false)
+	in.configureCodecState(&state.codec, state, caller, n, plan, false)
 	return &state.codec
 }
 
@@ -486,18 +495,18 @@ func (in *Instance) codec(caller *vm.Caller, n *namespace, plan *validate.Canoni
 }
 
 func (in *Instance) configureCodec(codec *canonical.Codec, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool) {
-	in.configureCodecMemory(codec, nil, caller, n, plan, realloc)
+	in.configureCodecState(codec, nil, caller, n, plan, realloc)
 }
 
-func (in *Instance) configureCodecMemory(codec *canonical.Codec, mem *memory, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool) {
-	in.configureCanonicalCodecMemory(codec, mem, caller, n, plan, realloc, nil)
+func (in *Instance) configureCodecState(codec *canonical.Codec, state *resourceCodecState, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool) {
+	in.configureCanonicalCodecMemory(codec, state, caller, n, plan, realloc, nil)
 }
 
 func (in *Instance) configureCanonicalCodec(codec *canonical.Codec, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool, frame *canonicalFrame) {
 	in.configureCanonicalCodecMemory(codec, nil, caller, n, plan, realloc, frame)
 }
 
-func (in *Instance) configureCanonicalCodecMemory(codec *canonical.Codec, mem *memory, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool, frame *canonicalFrame) {
+func (in *Instance) configureCanonicalCodecMemory(codec *canonical.Codec, state *resourceCodecState, caller *vm.Caller, n *namespace, plan *validate.CanonicalFunction, realloc bool, frame *canonicalFrame) {
 	transfer := &codec.Transfer
 	*transfer = canonical.Transfer{Context: caller.Context(), MaxBytes: in.config.MaxBytes}
 	if plan != nil {
@@ -507,23 +516,25 @@ func (in *Instance) configureCanonicalCodecMemory(codec *canonical.Codec, mem *m
 			if frame != nil {
 				frame.memory = view
 				transfer.Memory = &frame.memory
-			} else if mem != nil {
-				*mem = view
-				transfer.Memory = mem
+			} else if state != nil {
+				state.memory = view
+				transfer.Memory = &state.memory
 			} else {
 				transfer.Memory = view
 			}
 		}
 		if realloc && plan.Realloc != nil {
-			if frame == nil {
-				transfer.Realloc = func(old, size, alignment, next uint64) (uint64, error) {
-					return canonicalReallocate(caller, n, plan, old, size, alignment, next)
-				}
-			} else {
+			if frame != nil {
 				if frame.realloc == nil {
 					frame.realloc = frame.reallocate
 				}
 				transfer.Realloc = frame.realloc
+			} else if state != nil {
+				state.reallocCaller, state.reallocScope, state.reallocPlan = caller, n, plan
+				if state.realloc == nil {
+					state.realloc = state.reallocate
+				}
+				transfer.Realloc = state.realloc
 			}
 		}
 	}
@@ -668,11 +679,13 @@ func (in *Instance) canonical(caller *vm.Caller, n *namespace, plan *validate.Ca
 				guard.finish()
 			}()
 
-			slots, err := lowerParameters(codec, plan, args)
+			var slotBuf [canonical.MaxFlatParams]canonical.Slot
+			slots, err := lowerParametersInto(codec, plan, args, slotBuf[:0])
 			if err != nil {
 				return nil, err
 			}
-			called, err := caller.Call(fn, vmValues(slots))
+			var argBuf [canonical.MaxFlatParams]vm.Value
+			called, err := caller.Call(fn, vmValuesInto(slots, argBuf[:0]))
 			if err != nil {
 				return nil, err
 			}
@@ -780,8 +793,7 @@ func (c *Caller) CloseInstance() error {
 	return nil
 }
 
-func lowerParameters(codec *canonical.Codec, plan *validate.CanonicalFunction, args []Value) ([]canonical.Slot, error) {
-	var slots []canonical.Slot
+func lowerParametersInto(codec *canonical.Codec, plan *validate.CanonicalFunction, args []Value, dst []canonical.Slot) ([]canonical.Slot, error) {
 	if typ := plan.ABI.ParameterMemory; typ != nil {
 		layout, err := codec.Layouts.Build(typ)
 		if err != nil {
@@ -794,14 +806,14 @@ func lowerParameters(codec *canonical.Codec, plan *validate.CanonicalFunction, a
 		if err := codec.Store(typ, ptr, Value{Elements: args}); err != nil {
 			return nil, err
 		}
-		slots = []canonical.Slot{{Type: plan.Signature.Params[0], Bits: ptr}}
-	} else {
-		for i, p := range plan.Type.Parameters {
-			flat, err := codec.LowerFlat(p.Type, args[i])
-			if err != nil {
-				return nil, err
-			}
-			slots = append(slots, flat...)
+		return append(dst, canonical.Slot{Type: plan.Signature.Params[0], Bits: ptr}), nil
+	}
+	slots := dst
+	for i, p := range plan.Type.Parameters {
+		var err error
+		slots, err = codec.LowerFlatInto(p.Type, args[i], slots)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return slots, nil
