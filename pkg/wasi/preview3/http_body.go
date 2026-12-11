@@ -90,13 +90,19 @@ func (b *httpBody) txRead(c *component.Caller, _ uint32) (*component.ReadComplet
 		b.release()
 	})
 	s.pending = completion
-	s.stop = context.AfterFunc(c.Context(), func() { _ = completion.Cancelled() })
+	if stop := afterCancel(c.Context(), func() { _ = completion.Cancelled() }); stop != nil {
+		s.stop = stop
+	} else {
+		s.stop = noopStop
+	}
 	s.mu.Unlock()
 	return completion, nil
 }
 
 type httpBodyHooks struct {
 	release              func()
+	stopCancel0          func() bool
+	stopCancel1          func() bool
 	txReadReady          func(*component.Caller, uint32) (component.ReadResult, bool, error)
 	txRead               func(*component.Caller, uint32) (*component.ReadCompletion, error)
 	watchTrailersWork    component.AsyncWork
@@ -117,14 +123,28 @@ var closedHTTPReadResolve = func(*component.Caller) (component.ReadResult, error
 	return component.ReadResult{Closed: true}, nil
 }
 
+type httpBodyContext struct {
+	body *httpBody
+}
+
+func (c *httpBodyContext) Deadline() (time.Time, bool)     { return time.Time{}, false }
+func (c *httpBodyContext) Value(any) any                   { return nil }
+func (c *httpBodyContext) Err() error                      { return c.body.contextErr() }
+func (c *httpBodyContext) Done() <-chan struct{}           { return c.body.standardContext().Done() }
+func (c *httpBodyContext) AfterFunc(fn func()) func() bool { return c.body.afterCancel(fn) }
+
 type httpBody struct {
 	mu                         sync.Mutex
 	owner                      *HTTP
 	refs                       uint32
 	hooks                      *httpBodyHooks
+	bodyCtx                    httpBodyContext
 	ctx                        context.Context
 	cancel                     context.CancelFunc
 	ctxCanceled                atomic.Bool
+	cancelFired                bool
+	cancelSlot0, cancelSlot1   func()
+	cancelExtra                []*callCancelEntry
 	closed, bodyDone, eof      bool
 	readerClosed, closeQueued  bool
 	transmitted, handlingDone  bool
@@ -181,8 +201,10 @@ func (p *HTTP) newBody() (*httpBody, error) {
 		p.freeBodies = p.freeBodies[:n-1]
 		b.owner = p
 		b.refs = 1
+		b.bodyCtx.body = b
 	} else {
 		b = &httpBody{owner: p, refs: 1}
+		b.bodyCtx.body = b
 		b.initHooks()
 	}
 	p.bodies[b] = struct{}{}
@@ -193,6 +215,8 @@ func (p *HTTP) newBody() (*httpBody, error) {
 func (b *httpBody) initHooks() {
 	b.hooks = &httpBodyHooks{
 		release:              b.release,
+		stopCancel0:          b.clearCancelSlot0,
+		stopCancel1:          b.clearCancelSlot1,
 		txReadReady:          b.tx.readReady,
 		txRead:               b.txRead,
 		watchTrailersWork:    component.AsyncWork{Prompt: true, Start: b.watchTrailersStart, Cleanup: b.watchTrailersCleanup},
@@ -223,7 +247,65 @@ func (b *httpBody) contextErr() error {
 	return nil
 }
 
-func (b *httpBody) waitContext() context.Context {
+func (b *httpBody) clearCancelSlot0() bool {
+	b.mu.Lock()
+	if b.cancelSlot0 != nil {
+		b.cancelSlot0 = nil
+		b.mu.Unlock()
+		return true
+	}
+	b.mu.Unlock()
+	return false
+}
+
+func (b *httpBody) clearCancelSlot1() bool {
+	b.mu.Lock()
+	if b.cancelSlot1 != nil {
+		b.cancelSlot1 = nil
+		b.mu.Unlock()
+		return true
+	}
+	b.mu.Unlock()
+	return false
+}
+
+func (b *httpBody) afterCancel(fn func()) func() bool {
+	if fn == nil {
+		return noopStopFalse
+	}
+	b.mu.Lock()
+	if b.closed || b.cancelFired || b.owner != nil && b.owner.ctx != nil && b.owner.ctx.Err() != nil {
+		b.unpooled = true
+		b.mu.Unlock()
+		go fn()
+		return noopStopFalse
+	}
+	if b.cancelSlot0 == nil {
+		b.cancelSlot0 = fn
+		b.mu.Unlock()
+		return b.hooks.stopCancel0
+	}
+	if b.cancelSlot1 == nil {
+		b.cancelSlot1 = fn
+		b.mu.Unlock()
+		return b.hooks.stopCancel1
+	}
+	entry := &callCancelEntry{fn: fn}
+	b.cancelExtra = append(b.cancelExtra, entry)
+	b.mu.Unlock()
+	return func() bool {
+		b.mu.Lock()
+		if !b.cancelFired && entry.fn != nil {
+			entry.fn = nil
+			b.mu.Unlock()
+			return true
+		}
+		b.mu.Unlock()
+		return false
+	}
+}
+
+func (b *httpBody) standardContext() context.Context {
 	b.mu.Lock()
 	ctx := b.ctx
 	if ctx == nil {
@@ -240,6 +322,10 @@ func (b *httpBody) waitContext() context.Context {
 	}
 	b.mu.Unlock()
 	return ctx
+}
+
+func (b *httpBody) waitContext() context.Context {
+	return &b.bodyCtx
 }
 func (b *httpBody) markUnpooled() {
 	b.mu.Lock()
@@ -443,8 +529,14 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 	b.mu.Lock()
 	first := !b.closed
 	b.closed = true
+	b.cancelFired = true
 	b.ctxCanceled.Store(true)
 	bodyCancel := b.cancel
+	cs0, cs1, cextra := b.cancelSlot0, b.cancelSlot1, b.cancelExtra
+	b.cancelSlot0, b.cancelSlot1, b.cancelExtra = nil, nil, nil
+	if cs0 != nil || cs1 != nil || len(cextra) != 0 {
+		b.unpooled = true
+	}
 	original, trailers, anchor := b.original, b.trailers, b.anchor
 	if c != nil {
 		b.original, b.trailers, b.anchor = nil, nil, nil
@@ -467,6 +559,17 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 		}
 		if bodyCancel != nil {
 			bodyCancel()
+		}
+		if cs0 != nil {
+			go cs0()
+		}
+		if cs1 != nil {
+			go cs1()
+		}
+		for _, e := range cextra {
+			if e.fn != nil {
+				go e.fn()
+			}
 		}
 		if cancel != nil {
 			cancel()

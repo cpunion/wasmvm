@@ -54,6 +54,10 @@ type HTTP struct {
 	entries            map[uint32]*httpEntry
 	bodies             map[*httpBody]struct{}
 	freeBodies         []*httpBody
+	activeCalls        *httpCallContext
+	callCtxBlock       *[16]httpCallContext
+	callCtxNext        uint8
+	freeTimers         []*httpCallTimer
 	checkedHandler     atomic.Pointer[component.Function]
 	requests           uint32
 	cleanup            chan func()
@@ -348,12 +352,26 @@ func (p *HTTP) Close() {
 	}
 	p.bodies = nil
 	p.freeBodies = nil
+	calls := p.activeCalls
+	p.activeCalls = nil
+	for c := calls; c != nil; c = c.nextCall {
+		c.linked = false
+	}
+	p.callCtxBlock = nil
+	p.callCtxNext = 0
+	p.freeTimers = nil
 	p.checkedHandler.Store(nil)
 	transports := p.transports
 	p.transports = nil
 	p.mu.Unlock()
 	if p.stop != nil {
 		p.stop()
+	}
+	for c := calls; c != nil; {
+		next := c.nextCall
+		c.prevCall, c.nextCall = nil, nil
+		c.cancel(context.Canceled)
+		c = next
 	}
 	for _, b := range bodies {
 		b.dispose(nil, httpErr("connection-terminated"))

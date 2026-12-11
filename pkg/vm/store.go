@@ -65,11 +65,11 @@ type Store struct {
 	nextCont      uint8
 }
 type operation struct {
-	store          *Store
-	ctx            context.Context
-	cancelParent   context.CancelFunc
-	background     operationContext
-	stopInterrupt  func() bool
+	store            *Store
+	ctx              context.Context
+	parentCancelable bool
+	background       operationContext
+	stopInterrupt    func() bool
 	options        CallOptions
 	fuel           uint64
 	inlineFrames   [2]*execute.Execution
@@ -130,7 +130,7 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 			s.mu.Unlock()
 			return nil, err
 		}
-		watch = s.engine.config.Backend == "native" && ctx.Done() != nil
+		watch = s.engine.config.Backend == "native"
 	}
 	op := s.idleOperation
 	s.idleOperation = nil
@@ -143,13 +143,11 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 	if op.frames == nil {
 		op.frames = op.inlineFrames[:0]
 	}
-	if isBackground {
-		op.background.parent = ctx
-		op.background.canceled.Store(false)
-		op.ctx = &op.background
-	} else {
-		op.ctx, op.cancelParent = context.WithCancel(ctx)
-	}
+	op.parentCancelable = !isBackground
+	op.background.parent = ctx
+	op.background.canceled.Store(false)
+	op.background.fired = false
+	op.ctx = &op.background
 	if grabWorkspace && s.workspace != nil {
 		w := s.workspace
 		s.workspace = nil
@@ -161,9 +159,7 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 			err = w.execution.Rebind(op.ctx, s.config.Execution, op.options.Metered, op.fuel)
 		}
 		if err != nil {
-			if op.cancelParent != nil {
-				op.cancelParent()
-			}
+			op.cancelContext()
 			s.mu.Unlock()
 			w.execution.Close()
 			return nil, err
@@ -177,11 +173,17 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 		op.workspace = w
 	}
 	if watch {
-		op.stopInterrupt = context.AfterFunc(op.ctx, op.interrupt)
+		op.background.parentWatched = true
+		op.stopInterrupt = afterCancel(ctx, op.onParentCancel)
 	}
 	s.active = op
 	s.mu.Unlock()
 	return op, nil
+}
+
+func (op *operation) onParentCancel() {
+	op.background.onParentCancel()
+	op.interrupt()
 }
 
 func (op *operation) interrupt() {
@@ -256,7 +258,8 @@ func (op *operation) finish() {
 	// Only private background operations can return to this one-slot cache.
 	// No Caller, continuation, published context/channel or parent watcher may
 	// retain them. Their frames have synchronously left and quiesced already.
-	if !s.closing && !op.exposed.Load() && op.cancelParent == nil &&
+	if !s.closing && !op.exposed.Load() && !op.parentCancelable &&
+		!op.background.observed.Load() && !op.background.parentWatched &&
 		op.background.child.Load() == nil && len(op.frames) == 0 && op.depth == 0 {
 		op.pending = nil
 		op.inlineFrames = [2]*execute.Execution{}

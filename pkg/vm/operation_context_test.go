@@ -111,7 +111,7 @@ func TestOperationContextParentSelectionAndUnobservedRetirement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if op.cancelParent != nil || op.ctx != &op.background || op.background.child.Load() != nil {
+			if op.parentCancelable || op.ctx != &op.background || op.background.child.Load() != nil {
 				t.Fatal("standard background was not lazy")
 			}
 			op.finish()
@@ -131,7 +131,7 @@ func TestOperationContextParentSelectionAndUnobservedRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			retained := op.publicContext()
-			if op.cancelParent == nil || retained.Value(key) != "retained" {
+			if !op.parentCancelable || retained.Value(key) != "retained" {
 				t.Fatal("custom parent changed")
 			}
 			op.finish()
@@ -140,4 +140,63 @@ func TestOperationContextParentSelectionAndUnobservedRetirement(t *testing.T) {
 			}
 		}
 	})
+}
+
+type customAfterFuncParent struct {
+	context.Context
+	fn func()
+}
+
+func (p *customAfterFuncParent) AfterFunc(fn func()) func() bool {
+	p.fn = fn
+	return func() bool {
+		if p.fn != nil {
+			p.fn = nil
+			return true
+		}
+		return false
+	}
+}
+
+func TestOperationContextAfterFuncPaths(t *testing.T) {
+	if stop := afterCancel(nil, func() {}); stop != nil {
+		t.Fatal("nil context registered watcher")
+	}
+	parent := &customAfterFuncParent{Context: context.Background()}
+	c := &operationContext{parent: parent}
+	if stop := c.AfterFunc(nil); stop() {
+		t.Fatal("nil callback returned active stop")
+	}
+	stopped := false
+	stop0 := c.AfterFunc(func() { stopped = true })
+	if !stop0() || stop0() {
+		t.Fatal("stop0 did not unregister once")
+	}
+	fired := make(chan int, 3)
+	s0 := c.AfterFunc(func() { fired <- 0 })
+	s1 := c.AfterFunc(func() { fired <- 1 })
+	s2 := c.AfterFunc(func() { fired <- 2 })
+	if parent.fn == nil {
+		t.Fatal("parent AfterFunc was not registered")
+	}
+	parent.fn()
+	for range 3 {
+		select {
+		case <-fired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher did not fire on parent cancel")
+		}
+	}
+	if stopped || s0() || s1() || s2() {
+		t.Fatal("fired watchers reported stopped")
+	}
+	late := make(chan struct{})
+	if stopLate := c.AfterFunc(func() { close(late) }); stopLate() {
+		t.Fatal("already-canceled AfterFunc reported stopped")
+	}
+	select {
+	case <-late:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late AfterFunc did not fire")
+	}
 }

@@ -289,7 +289,7 @@ func (s *Store) encodeValuesIntoLocked(values []value.Value, types []wasm.ValueT
 	return out, nil
 }
 func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error) {
-	if op.cancelParent != nil || op.background.canceled.Load() {
+	if op.parentCancelable || op.background.canceled.Load() {
 		if err := op.ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -377,7 +377,7 @@ func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status
 			completed = true
 			return nil, op.guestError(e.Err())
 		case execute.HostRequest:
-			if op.cancelParent != nil || op.background.canceled.Load() {
+			if op.parentCancelable || op.background.canceled.Load() {
 				if err := op.ctx.Err(); err != nil {
 					completed = true
 					return nil, err
@@ -385,7 +385,7 @@ func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status
 			}
 			request := e.Host()
 			results, err := op.host(request, request.Caller)
-			if err == nil && (op.cancelParent != nil || op.background.canceled.Load()) {
+			if err == nil && (op.parentCancelable || op.background.canceled.Load()) {
 				err = op.ctx.Err()
 			}
 			e.SetFuel(op.fuel)

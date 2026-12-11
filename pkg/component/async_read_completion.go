@@ -74,7 +74,7 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 	if err != nil {
 		return nil, err
 	}
-	state := &pendingHostRead{in: in, end: e, ctx: ctx, parent: parent, parentHost: parentHost, consume: consume}
+	state := in.hostReads.new(in, e, ctx, parent, parentHost, consume)
 	b := in.initHostReadBuffer(&state.storage, e, batch, limit, check, into, rejectIntoError)
 	state.buffer = b
 	e.waitable.syncWaiter = true
@@ -91,11 +91,9 @@ func (c *Caller) awaitRead(ctx context.Context, ref *Resource, limit uint32, che
 		return &state.completion, nil
 	}
 	fn := state.resolve
-	if ctx.Done() != nil {
-		state.stopOperation = context.AfterFunc(ctx, fn)
-	}
-	if parent != ctx && parent.Done() != nil {
-		state.stopParent = context.AfterFunc(parent, fn)
+	state.stopOperation = afterCancel(ctx, fn)
+	if parent != ctx {
+		state.stopParent = afterCancel(parent, fn)
 	}
 	return &state.completion, nil
 }
@@ -122,6 +120,45 @@ func (c *Caller) AwaitSourceRead(ctx context.Context, ref *Resource, limit uint3
 	result.completion = completion
 	return result, nil
 }
+
+func afterCancel(ctx context.Context, fn func()) func() bool {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		return nil
+	}
+	if w, ok := ctx.(interface{ AfterFunc(func()) func() bool }); ok {
+		return w.AfterFunc(fn)
+	}
+	return context.AfterFunc(ctx, fn)
+}
+
+type hostReadAllocator struct {
+	block *[16]pendingHostRead
+	next  uint8
+}
+
+func (a *hostReadAllocator) new(in *Instance, end *asyncEnd, ctx, parent context.Context, parentHost *hostCall, consume func(*Caller, ReadResult, error) (*Value, error)) *pendingHostRead {
+	var state *pendingHostRead
+	if a.block == nil && a.next == 0 {
+		a.next = 16
+		state = &pendingHostRead{}
+	} else {
+		if a.block == nil || a.next == uint8(len(a.block)) {
+			a.block = new([16]pendingHostRead)
+			a.next = 0
+		}
+		state = &a.block[a.next]
+		a.next++
+	}
+	state.in = in
+	state.end = end
+	state.ctx = ctx
+	state.parent = parent
+	state.parentHost = parentHost
+	state.consume = consume
+	return state
+}
+
+func (a *hostReadAllocator) clear() { a.block, a.next = nil, 0 }
 
 type pendingHostRead struct {
 	in            *Instance
