@@ -20,9 +20,14 @@ type scalarAccess struct {
 }
 
 func (e *Execution) resetScalarStorage() {
-	clear(e.scalarBindings)
-	clear(e.scalarAccesses)
-	e.scalarBindings, e.scalarAccesses = e.scalarBindings[:0], e.scalarAccesses[:0]
+	if len(e.scalarBindings) != 0 {
+		clear(e.scalarBindings)
+		e.scalarBindings = e.scalarBindings[:0]
+	}
+	if len(e.scalarAccesses) != 0 {
+		clear(e.scalarAccesses)
+		e.scalarAccesses = e.scalarAccesses[:0]
+	}
 	e.scalarInstance = nil
 }
 

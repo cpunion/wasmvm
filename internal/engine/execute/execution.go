@@ -114,7 +114,7 @@ func (e *Execution) Start(ref uint64, args []value.Value) error {
 		e.status = HostRequest
 		return nil
 	}
-	if err := e.push(fn, nil); err != nil {
+	if err := e.pushWithParams(fn, nil, len(args)); err != nil {
 		e.fail(err)
 		return err
 	}
@@ -122,6 +122,9 @@ func (e *Execution) Start(ref uint64, args []value.Value) error {
 	return nil
 }
 func (e *Execution) push(fn *state.Function, dest []slots.Slot) error {
+	return e.pushWithParams(fn, dest, 0)
+}
+func (e *Execution) pushWithParams(fn *state.Function, dest []slots.Slot, paramCount int) error {
 	if uint64(len(e.frames)) >= uint64(e.config.Limits.MaxFrames) {
 		return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest call stack exhausted"}
 	}
@@ -153,7 +156,9 @@ func (e *Execution) push(fn *state.Function, dest []slots.Slot) error {
 	} else {
 		e.values = e.values[:needed]
 	}
-	clear(e.values[base:])
+	if base+paramCount < needed {
+		clear(e.values[base+paramCount:])
+	}
 	// Reuse frame capacity directly; the pinned LLGo scalar append otherwise
 	// allocates temporary argument storage on every guest call.
 	i := len(e.frames)

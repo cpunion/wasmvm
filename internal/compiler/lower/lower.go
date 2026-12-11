@@ -86,6 +86,7 @@ func Compile(m *validate.Module, limits Limits) (result *Module, err error) {
 			return nil, err
 		}
 		l.prune()
+		scheduleHighLatency(out)
 		if err = verify.Verify(out); err != nil {
 			return nil, err
 		}

@@ -15,8 +15,10 @@ type globalBinding struct {
 }
 
 func (e *Execution) resetRuntimeGlobals() {
-	clear(e.runtimeGlobals)
-	e.runtimeGlobals = e.runtimeGlobals[:0]
+	if len(e.runtimeGlobals) != 0 {
+		clear(e.runtimeGlobals)
+		e.runtimeGlobals = e.runtimeGlobals[:0]
+	}
 	e.runtimeFunction = nil
 }
 

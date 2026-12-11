@@ -11,8 +11,10 @@ import (
 
 func (e *Execution) resetCalls() {
 	e.resumeToken, e.resumeDepth = 0, 0
-	clear(e.callFrames)
-	e.callFrames = e.callFrames[:0]
+	if len(e.callFrames) != 0 {
+		clear(e.callFrames)
+		e.callFrames = e.callFrames[:0]
+	}
 	e.callEnabled = false
 	if len(e.callWords) != 0 {
 		e.callWords[0] = 0

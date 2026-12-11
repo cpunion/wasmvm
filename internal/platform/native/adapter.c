@@ -175,6 +175,9 @@ static inline struct wasmvm_fp_environment wasmvm_fp_read(void) {
                       : "=r"(env.control), "=r"(env.status) : : "memory");
     return env;
 }
+static inline void wasmvm_fpsr_write(uint64_t status) {
+    __asm__ volatile ("msr fpsr, %0" : : "r"(status) : "memory");
+}
 static inline void wasmvm_fp_write(struct wasmvm_fp_environment env) {
     __asm__ volatile ("msr fpcr, %0\n\tmsr fpsr, %1\n\tisb"
                       : : "r"(env.control), "r"(env.status) : "memory");
@@ -211,15 +214,29 @@ static uint32_t wasmvm_enter_impl(const void *entry, struct wasmvm_record *ctx, 
     }
 #ifdef __aarch64__
     /* FPCR=0 gives nearest-even, gradual underflow and masked exceptions.
-       Preserve FPSR too: guest exceptions and SIMD saturation cannot leak. */
+       Preserve FPSR too: guest exceptions and SIMD saturation cannot leak.
+       Skip serializing msr fpcr + isb flushes when FPCR is already 0 and
+       unchanged; FPSR writes are self-synchronizing in program order. */
     struct wasmvm_fp_environment saved = wasmvm_fp_read();
-    wasmvm_fp_write((struct wasmvm_fp_environment){0, 0});
+    if (__builtin_expect(saved.control != 0, 0)) {
+        wasmvm_fp_write((struct wasmvm_fp_environment){0, 0});
+    } else if (__builtin_expect(saved.status != 0, 0)) {
+        wasmvm_fpsr_write(0);
+    }
+    uint32_t result = ((uint32_t (*)(struct wasmvm_record *))entry)(ctx);
+    struct wasmvm_fp_environment after = wasmvm_fp_read();
+    if (__builtin_expect(after.control != saved.control, 0)) {
+        wasmvm_fp_write(saved);
+    } else if (__builtin_expect(after.status != saved.status, 0)) {
+        wasmvm_fpsr_write(saved.status);
+    }
+    return result;
 #else
     struct wasmvm_fp_environment saved = wasmvm_fp_begin();
-#endif
     uint32_t result = ((uint32_t (*)(struct wasmvm_record *))entry)(ctx);
     wasmvm_fp_write(saved);
     return result;
+#endif
 }
 uint32_t wasmvm_enter(const void *entry, struct wasmvm_record *ctx) {
     return wasmvm_enter_impl(entry, ctx, 0);
