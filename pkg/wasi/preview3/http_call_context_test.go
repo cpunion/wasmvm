@@ -145,17 +145,17 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 	if d, ok := call.Deadline(); !ok || time.Until(d) > time.Second {
 		t.Fatalf("call deadline = %v, ok=%v", d, ok)
 	}
-	if stop := call.AfterCancel(nil); stop() {
+	if stop := call.AfterFunc(nil); stop() {
 		t.Fatal("nil callback stopped")
 	}
-	stop0 := call.AfterCancel(func() {})
+	stop0 := call.AfterFunc(func() {})
 	if !stop0() || stop0() {
 		t.Fatal("stop0 did not stop once")
 	}
 	fired := make(chan int, 3)
-	s0 := call.AfterCancel(func() { fired <- 0 })
-	s1 := call.AfterCancel(func() { fired <- 1 })
-	s2 := call.AfterCancel(func() { fired <- 2 })
+	s0 := call.AfterFunc(func() { fired <- 0 })
+	s1 := call.AfterFunc(func() { fired <- 1 })
+	s2 := call.AfterFunc(func() { fired <- 2 })
 	parentCancel()
 	for range 3 {
 		select {
@@ -168,8 +168,11 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 		t.Fatal("fired call watchers reported stopped")
 	}
 	late := make(chan struct{})
-	if call.AfterCancel(func() { close(late) })() {
+	if call.AfterFunc(func() { close(late) })() {
 		t.Fatal("late call watcher reported stopped")
+	}
+	if _, ok := any(call).(interface{ AfterFunc(func()) func() bool }); !ok {
+		t.Fatal("httpCallContext must implement AfterFunc")
 	}
 	<-late
 	call.finish()
@@ -180,6 +183,9 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 	}
 	defer b.release()
 	bctx := b.waitContext()
+	if _, ok := any(bctx).(interface{ AfterFunc(func()) func() bool }); !ok {
+		t.Fatal("httpBodyContext must implement AfterFunc")
+	}
 	if _, ok := bctx.Deadline(); ok || bctx.Value(struct{}{}) != nil {
 		t.Fatal("unexpected body context metadata")
 	}

@@ -125,8 +125,8 @@ func afterCancel(ctx context.Context, fn func()) func() bool {
 	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
 		return nil
 	}
-	if w, ok := ctx.(interface{ AfterCancel(func()) func() bool }); ok {
-		return w.AfterCancel(fn)
+	if w, ok := ctx.(interface{ AfterFunc(func()) func() bool }); ok {
+		return w.AfterFunc(fn)
 	}
 	return context.AfterFunc(ctx, fn)
 }

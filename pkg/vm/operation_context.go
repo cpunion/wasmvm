@@ -11,8 +11,8 @@ func afterCancel(ctx context.Context, fn func()) func() bool {
 	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
 		return nil
 	}
-	if w, ok := ctx.(interface{ AfterCancel(func()) func() bool }); ok {
-		return w.AfterCancel(fn)
+	if w, ok := ctx.(interface{ AfterFunc(func()) func() bool }); ok {
+		return w.AfterFunc(fn)
 	}
 	return context.AfterFunc(ctx, fn)
 }
@@ -25,9 +25,10 @@ const (
 )
 
 // An invocation context avoids eager context.WithCancel allocation until a Done
-// channel is observed. Internal watchers use AfterCancel to avoid Done channel
-// allocations and bridge goroutines. Each instance belongs to one operation and
-// is never rebound once exposed, observed, or bound to a custom parent.
+// channel is observed. It implements Go's context.AfterFunc interface so both
+// internal and standard-library watchers avoid Done channel allocations and
+// bridge goroutines. Each instance belongs to one operation and is never
+// rebound once exposed, observed, or bound to a custom parent.
 type operationContext struct {
 	parent        context.Context
 	hasParent     bool
@@ -107,7 +108,7 @@ func (c *operationContext) cancel() {
 	c.fireWatchers(nil)
 }
 
-func (c *operationContext) AfterCancel(fn func()) func() bool {
+func (c *operationContext) AfterFunc(fn func()) func() bool {
 	prev := c.state.Or(opStateObserved)
 	if fn == nil {
 		return noopStopFalse
@@ -166,6 +167,19 @@ func (c *operationContext) Done() <-chan struct{} {
 		if c.fired || prev&opStateCanceled != 0 {
 			close(ch)
 			c.doneClosed = true
+		} else if !c.parentWatched && c.parent != nil && c.parent != context.Background() && c.parent != context.TODO() {
+			if perr := c.parent.Err(); perr != nil {
+				err := perr
+				c.parentErr.CompareAndSwap(nil, &err)
+				c.fired = true
+				c.state.Or(opStateCanceled)
+				c.canceled.Store(true)
+				close(ch)
+				c.doneClosed = true
+			} else {
+				c.parentWatched = true
+				c.stopParent = afterCancel(c.parent, c.onParentCancel)
+			}
 		}
 		c.done = ch
 	}

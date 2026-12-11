@@ -148,7 +148,7 @@ type customAfterFuncParent struct {
 	fn func()
 }
 
-func (p *customAfterFuncParent) AfterCancel(fn func()) func() bool {
+func (p *customAfterFuncParent) AfterFunc(fn func()) func() bool {
 	p.fn = fn
 	return func() bool {
 		if p.fn != nil {
@@ -165,18 +165,18 @@ func TestOperationContextAfterFuncPaths(t *testing.T) {
 	}
 	parent := &customAfterFuncParent{Context: context.Background()}
 	c := &operationContext{parent: parent}
-	if stop := c.AfterCancel(nil); stop() {
+	if stop := c.AfterFunc(nil); stop() {
 		t.Fatal("nil callback returned active stop")
 	}
 	stopped := false
-	stop0 := c.AfterCancel(func() { stopped = true })
+	stop0 := c.AfterFunc(func() { stopped = true })
 	if !stop0() || stop0() {
 		t.Fatal("stop0 did not unregister once")
 	}
 	fired := make(chan int, 3)
-	s0 := c.AfterCancel(func() { fired <- 0 })
-	s1 := c.AfterCancel(func() { fired <- 1 })
-	s2 := c.AfterCancel(func() { fired <- 2 })
+	s0 := c.AfterFunc(func() { fired <- 0 })
+	s1 := c.AfterFunc(func() { fired <- 1 })
+	s2 := c.AfterFunc(func() { fired <- 2 })
 	if parent.fn == nil {
 		t.Fatal("parent AfterFunc was not registered")
 	}
@@ -192,12 +192,37 @@ func TestOperationContextAfterFuncPaths(t *testing.T) {
 		t.Fatal("fired watchers reported stopped")
 	}
 	late := make(chan struct{})
-	if stopLate := c.AfterCancel(func() { close(late) }); stopLate() {
+	if stopLate := c.AfterFunc(func() { close(late) }); stopLate() {
 		t.Fatal("already-canceled AfterFunc reported stopped")
 	}
 	select {
 	case <-late:
 	case <-time.After(2 * time.Second):
 		t.Fatal("late AfterFunc did not fire")
+	}
+	// Verify Done() watches a custom parent directly and closes immediately if already canceled.
+	parentDone, parentCancel := context.WithCancel(context.Background())
+	c2 := &operationContext{parent: parentDone, hasParent: true}
+	ch2 := c2.Done()
+	select {
+	case <-ch2:
+		t.Fatal("Done closed prematurely")
+	default:
+	}
+	parentCancel()
+	select {
+	case <-ch2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Done did not close when custom parent canceled")
+	}
+	c3 := &operationContext{parent: parentDone, hasParent: true}
+	select {
+	case <-c3.Done():
+	default:
+		t.Fatal("Done did not close immediately for already-canceled parent")
+	}
+	// Verify operationContext satisfies stdlib context's afterFuncer interface.
+	if _, ok := any(c3).(interface{ AfterFunc(func()) func() bool }); !ok {
+		t.Fatal("operationContext must implement AfterFunc for stdlib context.WithCancel fast path")
 	}
 }

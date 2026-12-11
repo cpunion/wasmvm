@@ -18,7 +18,7 @@ type hostCall struct {
 	reads         []*pendingHostRead
 	baseCtx       context.Context
 	ctx           context.Context
-	cancel        context.CancelFunc
+	callCtx       *hostCallContext
 	canceled      bool
 	completion    *HostCompletion
 	closed        bool
@@ -124,28 +124,26 @@ func (h *hostCall) invokeDone(core *vm.Caller, done func(*Caller, bool) error, c
 	return done(c, cancelled)
 }
 func (h *hostCall) ensureContext() context.Context {
-	if h.ctx == nil {
-		base := h.baseCtx
-		if base == nil {
-			base = context.Background()
-		}
-		h.ctx, h.cancel = context.WithCancel(base)
+	if h.callCtx == nil {
+		c := newHostCallContext(h.baseCtx)
 		if h.canceled {
-			h.cancel()
+			c.markCanceled()
 		}
+		h.callCtx = c
+		h.ctx = c
 	}
 	return h.ctx
 }
 func (h *hostCall) cancelOnly() {
 	h.canceled = true
-	if h.cancel != nil {
-		h.cancel()
+	if h.callCtx != nil {
+		h.callCtx.cancel()
 	}
 }
 func (h *hostCall) cancelHost() {
 	h.canceled = true
-	if h.cancel != nil {
-		h.cancel()
+	if h.callCtx != nil {
+		h.callCtx.cancel()
 	}
 	for _, r := range h.reads {
 		r.resolve()
@@ -238,7 +236,7 @@ func (s *resourceHostCall) reset() {
 		}
 		h.reads = nil
 	}
-	h.baseCtx, h.ctx, h.cancel = nil, nil, nil
+	h.baseCtx, h.ctx, h.callCtx = nil, nil, nil
 	h.canceled = false
 	h.completion = nil
 	h.closed = false

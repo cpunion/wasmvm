@@ -1,7 +1,6 @@
 package component
 
 import (
-	"context"
 	"github.com/cpunion/wasmvm/internal/component/model"
 	"github.com/cpunion/wasmvm/pkg/vm"
 )
@@ -54,8 +53,8 @@ func (t *componentTask) resumeHost(c *vm.Caller) error {
 		t.started = true
 		h.baseCtx = c.Context()
 		if t.work != nil && t.work.control != nil {
-			h.ctx, h.cancel = context.WithCancel(h.baseCtx)
-			t.work.control.bind(h.cancel)
+			h.ensureContext()
+			t.work.control.bind(h.callCtx.cancel)
 		}
 
 		var p *HostCompletion

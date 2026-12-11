@@ -149,7 +149,7 @@ func (c *httpBodyContext) Done() <-chan struct{} {
 	b.mu.Unlock()
 	return ch
 }
-func (c *httpBodyContext) AfterCancel(fn func()) func() bool { return c.body.afterCancel(fn) }
+func (c *httpBodyContext) AfterFunc(fn func()) func() bool { return c.body.afterCancel(fn) }
 
 type httpBody struct {
 	mu                         sync.Mutex
