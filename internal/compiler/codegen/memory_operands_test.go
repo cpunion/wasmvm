@@ -59,8 +59,10 @@ func TestMemoryOperandFactsDefinitionsCopiesSelectsAndBoundaries(t *testing.T) {
 		case "memory64":
 			emit(0x42, 7, slots.NoSlot, slots.NoSlot, 0, 9)
 			address, want = 7, false
-		case "fresh-entry", "not-proven", "arm64":
+		case "fresh-entry", "not-proven":
 			want = false
+		case "arm64":
+			// arm64 computes memory operand facts just like amd64.
 		}
 		pc := len(f.Code)
 		emit(0x28, 6, address, slots.NoSlot, 0, 0)

@@ -14,7 +14,7 @@ type memoryOperand struct {
 // this bounded region establish a zero-extended i32 index or exact constant.
 // Interior cold entries retain the original checked address calculation.
 func (e *functionEmitter) memoryOperandFacts(start, end int, r memoryRegion) map[int]memoryOperand {
-	if e.a.arch != "amd64" || len(r.proven) == 0 {
+	if (e.a.arch != "amd64" && e.a.arch != "arm64") || len(r.proven) == 0 {
 		return nil
 	}
 	values := map[slots.Slot]memoryOperand{}

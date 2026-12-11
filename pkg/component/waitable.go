@@ -205,25 +205,43 @@ func (in *Instance) waitableBuiltin(caller *vm.Caller, n *namespace, plan *valid
 	return err
 }
 
+func (in *Instance) acquireWaitableSet(n *namespace) *waitableSet {
+	if l := len(in.freeWaitableSets); l != 0 {
+		s := in.freeWaitableSets[l-1]
+		in.freeWaitableSets[l-1] = nil
+		in.freeWaitableSets = in.freeWaitableSets[:l-1]
+		*s = waitableSet{n: n}
+		return s
+	}
+	return &waitableSet{n: n}
+}
+
+func (in *Instance) releaseWaitableSet(s *waitableSet) {
+	if s == nil || len(in.freeWaitableSets) >= 8 {
+		return
+	}
+	*s = waitableSet{}
+	in.freeWaitableSets = append(in.freeWaitableSets, s)
+}
+
 func (in *Instance) waitableLeaf(n *namespace, op byte, id, other uint32) (uint64, error) {
 	if n.failed || n.blocked {
 		return 0, wasm.ErrTrap
 	}
 	switch op {
 	case 0x1f:
-		s := &waitableSet{n: n}
+		s := in.acquireWaitableSet(n)
 		id, err := n.handles.AddOpaque(s)
 		if err != nil {
+			in.releaseWaitableSet(s)
 			return 0, err
 		}
-		if in.tasks == nil {
-			in.tasks = &taskScheduler{}
-		}
-		s.id, s.group, s.next = id, in.tasks, in.tasks.sets
+		tasks := in.scheduler()
+		s.id, s.group, s.next = id, tasks, tasks.sets
 		if s.next != nil {
 			s.next.previous = s
 		}
-		in.tasks.sets = s
+		tasks.sets = s
 		return uint64(id), nil
 	case 0x22:
 		s, err := in.waitableSet(n, id)
@@ -234,6 +252,9 @@ func (in *Instance) waitableLeaf(n *namespace, op byte, id, other uint32) (uint6
 			return 0, wasm.ErrTrap
 		}
 		s.unlink()
+		err = n.handles.RemoveOpaque(id)
+		in.releaseWaitableSet(s)
+		return 0, err
 	case 0x23:
 		w, err := in.waitable(n, id)
 		if err != nil {

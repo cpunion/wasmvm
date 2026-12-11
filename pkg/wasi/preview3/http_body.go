@@ -19,7 +19,6 @@ import (
 type httpCell struct {
 	mu        sync.Mutex
 	ready     bool
-	usedAsync bool
 	readyFlag atomic.Bool
 	value     component.Value
 	resultVal [1]component.Value
@@ -43,7 +42,7 @@ func (s *httpCell) set(value component.Value) {
 	s.pending, s.stop = nil, nil
 	s.mu.Unlock()
 	if pending != nil && stop() {
-		s.resolveCompletion(pending)
+		resolveCellCompletion(pending, value)
 	}
 }
 
@@ -54,39 +53,42 @@ func (s *httpCell) readReady(*component.Caller, uint32) (component.ReadResult, b
 	return component.ReadResult{Values: s.resultVal[:1], Closed: true}, true, nil
 }
 
-func (s *httpCell) resolveCompletion(completion *component.ReadCompletion) {
+func resolveCellCompletion(completion *component.ReadCompletion, value component.Value) {
 	_ = completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
-		return component.ReadResult{Values: s.resultVal[:1], Closed: true}, nil
+		return component.ReadResult{Values: []component.Value{value}, Closed: true}, nil
 	})
 }
 
 // A message publishes one transmit future. Its read consumes a subscription
 // under the Store lease, and the producer may publish from any goroutine.
-func (s *httpCell) read(c *component.Caller, _ uint32) (*component.ReadCompletion, error) {
+func (b *httpBody) txRead(c *component.Caller, _ uint32) (*component.ReadCompletion, error) {
+	s := &b.tx
 	s.mu.Lock()
 	if s.ready {
+		value := s.value
 		s.mu.Unlock()
 		completion := component.NewReadCompletion()
-		s.resolveCompletion(completion)
+		resolveCellCompletion(completion, value)
 		return completion, nil
 	}
 	if s.pending != nil {
 		s.mu.Unlock()
 		return nil, wasm.ErrTrap
 	}
+	b.acquire()
 	var completion *component.ReadCompletion
 	completion = component.NewReadCompletionWithCleanup(func() {
 		s.mu.Lock()
-		if s.pending != completion {
+		if s.pending == completion {
+			stop := s.stop
+			s.pending, s.stop = nil, nil
 			s.mu.Unlock()
-			return
+			stop()
+		} else {
+			s.mu.Unlock()
 		}
-		stop := s.stop
-		s.pending, s.stop = nil, nil
-		s.mu.Unlock()
-		stop()
+		b.release()
 	})
-	s.usedAsync = true
 	s.pending = completion
 	s.stop = context.AfterFunc(c.Context(), func() { _ = completion.Cancelled() })
 	s.mu.Unlock()
@@ -135,6 +137,7 @@ type httpBody struct {
 	trailerSnapshot            func() (*host.HTTPFields, error)
 	networkCancel              context.CancelFunc
 	networkStop                func() bool
+	pumpHook                   *httpPump
 }
 
 func (p *HTTP) newBody() (*httpBody, error) {
@@ -161,6 +164,30 @@ func (p *HTTP) newBody() (*httpBody, error) {
 	p.mu.Unlock()
 	return b, nil
 }
+func (b *httpBody) markUnpooled() {
+	b.mu.Lock()
+	b.unpooled = true
+	b.mu.Unlock()
+}
+func (b *httpBody) setPumpHook(p *httpPump) {
+	b.mu.Lock()
+	closed := b.closed
+	err := b.failure
+	if !closed {
+		b.pumpHook = p
+	}
+	b.mu.Unlock()
+	if closed && p != nil {
+		p.abort(err)
+	}
+}
+func (b *httpBody) clearPumpHook(p *httpPump) {
+	b.mu.Lock()
+	if b.pumpHook == p {
+		b.pumpHook = nil
+	}
+	b.mu.Unlock()
+}
 func (b *httpBody) acquire() { b.mu.Lock(); b.refs++; b.mu.Unlock() }
 func (b *httpBody) release() {
 	b.mu.Lock()
@@ -186,13 +213,10 @@ func (b *httpBody) release() {
 		b.mu.Unlock()
 	}
 	if reader == nil || closed && !queued {
-		b.tx.mu.Lock()
-		usedAsync := b.tx.usedAsync
-		b.tx.mu.Unlock()
 		owner := b.owner
 		owner.mu.Lock()
 		delete(owner.bodies, b)
-		if !owner.closed && netStop == nil && !unpooled && !usedAsync && len(owner.freeBodies) < 8 {
+		if !owner.closed && netStop == nil && !unpooled && len(owner.freeBodies) < 8 {
 			*b = httpBody{}
 			owner.freeBodies = append(owner.freeBodies, b)
 		}
@@ -346,6 +370,8 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 		b.original, b.trailers, b.anchor = nil, nil, nil
 	}
 	cancel := b.networkCancel
+	pump := b.pumpHook
+	b.pumpHook = nil
 	if n := len(b.controls); n != 0 {
 		if n <= len(localControls) {
 			copy(localControls[:n], b.controls)
@@ -362,6 +388,9 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 		b.cancel()
 		if cancel != nil {
 			cancel()
+		}
+		if pump != nil {
+			pump.abort(err)
 		}
 		for _, signal := range controls {
 			signal.Cancel()
@@ -382,7 +411,7 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 }
 func (b *httpBody) txSource(c *component.Caller, t component.ValueType) (component.Value, error) {
 	b.acquire()
-	v, err := c.NewSource(t, component.AsyncSource{ReadReady: b.tx.readReady, Read: b.tx.read, Close: b.release})
+	v, err := c.NewSource(t, component.AsyncSource{ReadReady: b.tx.readReady, Read: b.txRead, Close: b.release})
 	if err != nil {
 		b.release()
 	}
@@ -650,13 +679,9 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 					return completion, nil
 				}
 			}
-			joint, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(b.ctx, cancel)
 			b.acquire()
 			err := b.owner.worker(func() {
 				defer b.release()
-				defer cancel()
-				defer stop()
 				b.readerMu.Lock()
 				defer b.readerMu.Unlock()
 				var buffer []byte
@@ -689,8 +714,10 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 				if limit == 0 {
 					return
 				}
-				if joint.Err() != nil {
-					err = joint.Err()
+				if err = ctx.Err(); err != nil {
+					return
+				}
+				if err = b.ctx.Err(); err != nil {
 					return
 				}
 				buffer = b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
@@ -711,8 +738,6 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 				}
 			})
 			if err != nil {
-				stop()
-				cancel()
 				b.release()
 				return nil, err
 			}
@@ -832,7 +857,7 @@ func (p *HTTP) worker(fn func()) error {
 	}
 	p.workers.Add(1)
 	p.mu.Unlock()
-	err := p.network.io.worker(func() { defer p.workers.Done(); fn() })
+	err := p.network.io.workerWithDone(fn, &p.workers)
 	if err != nil {
 		p.workers.Done()
 	}
@@ -923,7 +948,7 @@ func (b *httpBody) watchTrailers(c *component.Caller) error {
 	b.acquire()
 	b.trailerObserved = false
 	owned := [1]*component.Resource{ref}
-	err := c.Schedule(component.AsyncWork{Owned: owned[:], Start: func(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
+	err := c.Schedule(component.AsyncWork{Prompt: true, Owned: owned[:], Start: func(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
 		return c.AwaitRead(b.ctx, refs[0], 1, func(c *component.Caller, result component.ReadResult, err error) (*component.Value, error) {
 			var fields *host.HTTPFields
 			if err == nil {

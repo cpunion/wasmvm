@@ -46,7 +46,7 @@ func (e *functionEmitter) memoryInstruction(in slots.Instruction, proven bool) {
 }
 
 func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uint64, operand memoryOperand) {
-	if e.memoryViews && (!e.sharedDefaultMemory || !proven) {
+	if e.memoryViews && (!e.sharedDefaultMemory || in.Op == 0x3f) {
 		index := e.f.Sources[in.Source].Wasm.Memory
 		if in.Op == 0x3f {
 			index = e.f.Sources[in.Source].Wasm.A
@@ -99,6 +99,18 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 		}
 	}
 	if e.a.arch == "arm64" && proven {
+		if e.unmetered && !wide && operand.constant && (!vector || vectorDirectMemory(in.Op)) {
+			total := uint64(operand.bits) + offset
+			if total%uint64(size) == 0 && total/uint64(size) < 4096 {
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 16, 31, uint32(total)/size)
+				} else {
+					e.memoryARM64(in, load, size, 16, 31, uint32(total)/size)
+				}
+				e.directMemoryOperands++
+				return
+			}
+		}
 		if r, ok := e.registers[in.A]; ok {
 			if offset < 4096 && (!vector || vectorDirectMemory(in.Op)) {
 				// Offset the stable base first, keeping the dynamic address off
@@ -155,8 +167,15 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 			if wide {
 				e.a.branch(trap, true, 2)
 			}
-			e.a.word(0xeb11015f)      // cmp x10, x17
-			e.a.branch(trap, true, 8) // unsigned end > length
+			e.a.word(0xeb11015f) // cmp x10, x17
+			if e.memoryViews && e.sharedDefaultMemory {
+				slow, resume := e.a.label(), e.a.label()
+				e.sharedSizeReloads = append(e.sharedSizeReloads, sharedSizeReload{slow, resume, trap})
+				e.a.branch(slow, true, 8) // unsigned end > cached length
+				e.a.mark(resume)
+			} else {
+				e.a.branch(trap, true, 8) // unsigned end > length
+			}
 		}
 		e.a.word(0x8b090209) // add x9, x16, x9
 		if vector {
@@ -186,7 +205,14 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 				e.a.bytes(0x48, 0x8d, 0x48, byte(size)) // lea rcx,[rax+size]
 			}
 			e.a.bytes(0x4c, 0x39, 0xd9) // cmp rcx,r11
-			e.a.branch(trap, true, 7)
+			if e.memoryViews && e.sharedDefaultMemory {
+				slow, resume := e.a.label(), e.a.label()
+				e.sharedSizeReloads = append(e.sharedSizeReloads, sharedSizeReload{slow, resume, trap})
+				e.a.branch(slow, true, 7)
+				e.a.mark(resume)
+			} else {
+				e.a.branch(trap, true, 7)
+			}
 		}
 		if vector {
 			e.vectorMemoryAMD64(in, load, size)

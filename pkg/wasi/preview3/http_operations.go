@@ -19,11 +19,11 @@ func (p *HTTP) method(name string) component.HostFunction {
 		if err := p.begin(c.Context()); err != nil {
 			return nil, err
 		}
-		defer p.active.Done()
 		v, err := p.execute(c, name, args)
 		if err == nil {
 			err = p.check(c.Context())
 		}
+		p.active.Done()
 		return v, err
 	}
 }
