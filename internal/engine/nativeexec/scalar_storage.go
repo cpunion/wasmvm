@@ -43,7 +43,7 @@ func (e *Execution) bindScalarStorage(in *state.Instance) (uint64, error) {
 			return 0, wasm.ErrInvalid
 		}
 		words := uint64(imports) * 2
-		bindings := map[*state.ScalarStorage]int{}
+		var bindings map[*state.ScalarStorage]int
 		if in.Owner != nil {
 			for i, ref := range in.Functions[:imports] {
 				fn, ok := in.Owner.Function(ref)
@@ -54,14 +54,31 @@ func (e *Execution) bindScalarStorage(in *state.Instance) (uint64, error) {
 				if !ok {
 					continue
 				}
-				binding, exists := bindings[access.Storage]
+				binding, exists := 0, false
+				if bindings != nil {
+					binding, exists = bindings[access.Storage]
+				} else {
+					for j := range e.scalarBindings {
+						if e.scalarBindings[j].storage == access.Storage {
+							binding, exists = j, true
+							break
+						}
+					}
+				}
 				if !exists {
 					if words+1+uint64(access.Storage.Words) > uint64(^uint(0)>>1)/8 {
 						return 0, wasm.ErrLimit
 					}
 					binding = len(e.scalarBindings)
-					bindings[access.Storage] = binding
 					e.scalarBindings = append(e.scalarBindings, scalarBinding{storage: access.Storage, word: int(words)})
+					if bindings != nil {
+						bindings[access.Storage] = binding
+					} else if len(e.scalarBindings) > 16 {
+						bindings = make(map[*state.ScalarStorage]int, len(e.scalarBindings))
+						for j := range e.scalarBindings {
+							bindings[e.scalarBindings[j].storage] = j
+						}
+					}
 					words += 1 + uint64(access.Storage.Words)
 				}
 				e.scalarAccesses = append(e.scalarAccesses, scalarAccess{i, binding, access})

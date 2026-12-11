@@ -26,6 +26,7 @@ func noopStopFalse() bool { return false }
 // rebound once exposed, watched, or bound to a custom parent.
 type operationContext struct {
 	parent        context.Context
+	hasParent     bool
 	canceled      atomic.Bool
 	observed      atomic.Bool
 	parentErr     atomic.Pointer[error]
@@ -76,6 +77,7 @@ func (c *operationContext) fireWatchers(parentErr error) {
 	if parentErr != nil {
 		err := parentErr
 		c.parentErr.CompareAndSwap(nil, &err)
+		c.canceled.Store(true)
 	}
 	s0, s1, extra, stopParent := c.slot0, c.slot1, c.extra, c.stopParent
 	c.slot0, c.slot1, c.extra, c.stopParent = nil, nil, nil, nil
@@ -105,7 +107,7 @@ func (c *operationContext) onParentCancel() {
 }
 
 func (c *operationContext) cancel() {
-	if c.parent != nil && c.parent != context.Background() && c.parent != context.TODO() {
+	if c.hasParent || c.parent != nil && c.parent != context.Background() && c.parent != context.TODO() {
 		if perr := c.parent.Err(); perr != nil {
 			err := perr
 			c.parentErr.CompareAndSwap(nil, &err)
@@ -171,17 +173,17 @@ func (c *operationContext) Value(key any) any {
 	return c.parent.Value(key)
 }
 func (c *operationContext) Err() error {
-	if perr := c.parentErr.Load(); perr != nil {
-		return *perr
-	}
 	if c.canceled.Load() {
+		if perr := c.parentErr.Load(); perr != nil {
+			return *perr
+		}
 		// Complete channel publication before exposing an error to a waiter.
 		if child := c.child.Load(); child != nil {
 			child.cancel()
 		}
 		return context.Canceled
 	}
-	if c.parent != nil && c.parent != context.Background() && c.parent != context.TODO() {
+	if c.hasParent {
 		return c.parent.Err()
 	}
 	return nil

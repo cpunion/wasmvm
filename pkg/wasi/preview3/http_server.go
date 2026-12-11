@@ -227,23 +227,21 @@ func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Functio
 	}()
 	defer p.releaseRequest()
 	fuel, failed := function.CallWithResultPrepared(callCtx, options, func(c *component.Caller) ([]component.Value, error) {
-		alloc := &httpMessageEntry{
-			entry: httpEntry{kind: "request"},
-			message: httpMessage{
-				headers:      fields,
-				method:       method,
-				pathVal:      path,
-				schemeVal:    scheme,
-				authorityVal: authority,
-				body:         body,
-			},
+		body.msg = httpMessage{
+			headers:      fields,
+			method:       method,
+			pathVal:      path,
+			schemeVal:    scheme,
+			authorityVal: authority,
+			body:         body,
 		}
-		alloc.message.path = &alloc.message.pathVal
-		alloc.message.scheme = &alloc.message.schemeVal
-		alloc.message.authority = &alloc.message.authorityVal
-		alloc.entry.message = &alloc.message
-		input, failed := p.publish(c, &alloc.entry)
-		return []component.Value{input}, failed
+		body.msg.path = &body.msg.pathVal
+		body.msg.scheme = &body.msg.schemeVal
+		body.msg.authority = &body.msg.authorityVal
+		body.msgEntry = httpEntry{kind: "request", message: &body.msg}
+		input, failed := p.publish(c, &body.msgEntry)
+		body.argBuf[0] = input
+		return body.argBuf[:1], failed
 	}, func(c *component.Caller, v *component.Value) error {
 		if v == nil {
 			return vm.ErrType

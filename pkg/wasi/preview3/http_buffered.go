@@ -35,6 +35,35 @@ type httpCollector struct {
 	expected    *uint64
 	sizeFailure string
 	reserved    uint32
+	destFn      component.ByteDestination
+}
+
+func (p *HTTP) acquireCollector(limit uint64, data []byte) *httpCollector {
+	p.mu.Lock()
+	var c *httpCollector
+	if n := len(p.freeCollectors); n != 0 {
+		c = p.freeCollectors[n-1]
+		p.freeCollectors[n-1] = nil
+		p.freeCollectors = p.freeCollectors[:n-1]
+	}
+	p.mu.Unlock()
+	if c == nil {
+		c = &httpCollector{}
+		c.destFn = c.destination
+	}
+	c.limit = limit
+	c.data = data
+	return c
+}
+
+func (p *HTTP) releaseCollector(c *httpCollector) {
+	destFn := c.destFn
+	*c = httpCollector{destFn: destFn}
+	p.mu.Lock()
+	if !p.closed && len(p.freeCollectors) < 8 {
+		p.freeCollectors = append(p.freeCollectors, c)
+	}
+	p.mu.Unlock()
 }
 
 // Retain the collected response through guest task cleanup. After that join,
@@ -54,8 +83,8 @@ func (p *HTTP) CallIncomingBuffered(ctx context.Context, in *component.Instance,
 	if maxBodyBytes == 0 || maxBodyBytes > uint64(^uint(0)>>1) {
 		return nil, wasm.ErrLimit
 	}
-	collector := httpCollector{limit: maxBodyBytes}
-	return p.collectIncoming(ctx, in, request, options, &collector)
+	collector := p.acquireCollector(maxBodyBytes, nil)
+	return p.collectIncoming(ctx, in, request, options, collector)
 }
 
 // CallIncomingInto consumes and joins the complete response using dst as its
@@ -69,11 +98,12 @@ func (p *HTTP) CallIncomingInto(ctx context.Context, in *component.Instance, req
 	if len(dst) == 0 {
 		return nil, wasm.ErrLimit
 	}
-	collector := httpCollector{limit: uint64(len(dst)), data: dst[:0:len(dst)]}
-	return p.collectIncoming(ctx, in, request, options, &collector)
+	collector := p.acquireCollector(uint64(len(dst)), dst[:0:len(dst)])
+	return p.collectIncoming(ctx, in, request, options, collector)
 }
 
 func (p *HTTP) collectIncoming(ctx context.Context, in *component.Instance, request *http.Request, options component.CallOptions, collector *httpCollector) (*BufferedResponse, error) {
+	defer p.releaseCollector(collector)
 	if _, err := p.callIncoming(ctx, in, request, options, collector); err != nil {
 		return nil, err
 	}
@@ -136,7 +166,7 @@ func (collector *httpCollector) collectBody(c *component.Caller, b *httpBody, ex
 		}
 		stream = value.Resource
 	}
-	dest := collector.destination
+	dest := collector.destFn
 	for stream != nil {
 		// The extra byte detects overflow without materializing an invalid
 		// suffix. Empty/EOF batches never invoke the destination callback.

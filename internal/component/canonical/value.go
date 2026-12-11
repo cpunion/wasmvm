@@ -58,6 +58,16 @@ func (c *Codec) Clone(t *model.Type, v Value) (Value, error) {
 	return c.clone(t, v)
 }
 
+// Retain validates and charges transfer budgets for a freshly-constructed,
+// unaliased value tree without re-allocating its aggregate slices.
+func (c *Codec) Retain(t *model.Type, v Value) error {
+	if err := c.validate(t, v, 0); err != nil {
+		return err
+	}
+	_, err := c.copyValue(t, v, false, nil)
+	return err
+}
+
 func (c *Codec) clone(t *model.Type, v Value) (Value, error) {
 	return c.copyValue(t, v, true, nil)
 }

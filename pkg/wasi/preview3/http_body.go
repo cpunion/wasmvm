@@ -123,6 +123,10 @@ var closedHTTPReadResolve = func(*component.Caller) (component.ReadResult, error
 	return component.ReadResult{Closed: true}, nil
 }
 
+var errAnchorRead = func(*component.Caller, uint32) (*component.ReadCompletion, error) {
+	return nil, wasm.ErrTrap
+}
+
 type httpBodyContext struct {
 	body *httpBody
 }
@@ -165,6 +169,10 @@ type httpBody struct {
 	trailerResultBuf           [1]component.Value
 	pairBuf                    [2]component.Value
 	pairVal                    component.Value
+	msgEntry                   httpEntry
+	msg                        httpMessage
+	argBuf                     [1]component.Value
+	ownedBuf                   [2]*component.Resource
 	reader                     io.ReadCloser
 	requestBody                io.ReadCloser
 	readTimeout                time.Duration
@@ -634,12 +642,9 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 		return nil, err
 	}
 	headers.fields.Freeze()
-	entryAlloc := &httpMessageEntry{
-		entry:   httpEntry{kind: kind},
-		message: httpMessage{headers: headers.fields, method: "GET", status: 200, body: b},
-	}
-	entryAlloc.entry.message = &entryAlloc.message
-	message := &entryAlloc.message
+	b.msgEntry = httpEntry{kind: kind, message: &b.msg}
+	b.msg = httpMessage{headers: headers.fields, method: "GET", status: 200, body: b}
+	message := &b.msg
 	if kind == "request" {
 		b.sizeFailure = "HTTP-request-body-size"
 	} else {
@@ -654,14 +659,14 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 		message.options = &copy
 	}
 	_, futureType := c.FunctionInfo().Result().Field(1)
-	var ownedBuf [2]*component.Resource
-	owned := ownedBuf[:0]
+	owned := b.ownedBuf[:0]
 	if args[1].Case == 1 {
 		owned = append(owned, args[1].Elements[0].Resource)
 	}
 	owned = append(owned, args[2].Resource)
 	signal := &b.anchorCancel
-	anchor, refs, err := c.NewOwnedSource(futureType, component.AsyncSource{Owned: owned, Cancel: signal, Read: func(*component.Caller, uint32) (*component.ReadCompletion, error) { return nil, wasm.ErrTrap }})
+	anchor, refs, err := c.NewOwnedSource(futureType, component.AsyncSource{Owned: owned, Cancel: signal, Read: errAnchorRead})
+	b.ownedBuf = [2]*component.Resource{}
 	if err != nil {
 		return nil, err
 	}
@@ -678,7 +683,7 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 	if err != nil {
 		return nil, err
 	}
-	value, err := p.publish(c, &entryAlloc.entry)
+	value, err := p.publish(c, &b.msgEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -717,10 +722,12 @@ func (p *HTTP) consumeBody(c *component.Caller, kind string, args []component.Va
 	}
 	b.acquire()
 	b.consumeHandled = false
-	owned := [1]*component.Resource{args[1].Resource}
+	b.ownedBuf[0] = args[1].Resource
 	work := b.hooks.consumeBodyWork
-	work.Owned = owned[:]
-	if err := c.Schedule(work); err != nil {
+	work.Owned = b.ownedBuf[:1]
+	err = c.Schedule(work)
+	b.ownedBuf[0] = nil
+	if err != nil {
 		b.release()
 		return nil, err
 	}
@@ -935,10 +942,9 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 	b.acquire()
 	signal := &b.byteCancel
 	source := component.AsyncSource{Cancel: signal, Close: b.hooks.byteSourceClose}
-	var ownedBuf [1]*component.Resource
 	if original != nil {
-		ownedBuf[0] = original
-		source.Owned = ownedBuf[:]
+		b.ownedBuf[0] = original
+		source.Owned = b.ownedBuf[:1]
 		source.ReadOwned = b.hooks.byteSourceReadOwned
 	} else {
 		source.Prompt = true
@@ -946,6 +952,7 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 		source.Read = b.hooks.byteSourceRead
 	}
 	value, err := c.NewSource(t, source)
+	b.ownedBuf[0] = nil
 	if err != nil {
 		b.release()
 		return value, err
@@ -1197,10 +1204,11 @@ func (b *httpBody) watchTrailers(c *component.Caller) error {
 	}
 	b.acquire()
 	b.trailerObserved = false
-	owned := [1]*component.Resource{ref}
+	b.ownedBuf[0] = ref
 	work := b.hooks.watchTrailersWork
-	work.Owned = owned[:]
+	work.Owned = b.ownedBuf[:1]
 	err := c.Schedule(work)
+	b.ownedBuf[0] = nil
 	if err != nil {
 		b.release()
 		return err

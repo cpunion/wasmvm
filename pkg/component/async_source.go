@@ -71,6 +71,7 @@ type AsyncSource struct {
 // Resolve's function runs inside the Store with a fresh Caller.
 type ReadCompletion struct {
 	completion *HostCompletion
+	inline     HostCompletion
 	lease      *ByteLease
 	result     Value
 	count      uint32
@@ -79,12 +80,18 @@ type ReadCompletion struct {
 	unit       bool
 }
 
-func NewReadCompletion() *ReadCompletion { return &ReadCompletion{completion: NewHostCompletion()} }
+func NewReadCompletion() *ReadCompletion {
+	r := &ReadCompletion{}
+	r.completion = &r.inline
+	return r
+}
 
 // NewReadCompletionWithCleanup releases external batch leases after completion,
 // cancellation or abandonment, under the HostCompletion cleanup contract.
 func NewReadCompletionWithCleanup(cleanup func()) *ReadCompletion {
-	return &ReadCompletion{completion: NewHostCompletionWithCleanup(cleanup)}
+	r := &ReadCompletion{inline: HostCompletion{cleanup: cleanup}}
+	r.completion = &r.inline
+	return r
 }
 
 func (r *ReadCompletion) Resolve(fn func(*Caller) (ReadResult, error)) error {

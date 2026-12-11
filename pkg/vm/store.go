@@ -70,19 +70,19 @@ type operation struct {
 	parentCancelable bool
 	background       operationContext
 	stopInterrupt    func() bool
-	options        CallOptions
-	fuel           uint64
-	inlineFrames   [2]*execute.Execution
-	frames         []*execute.Execution
-	pending        []*state.Instance
-	depth          uint32
-	collect        bool
-	exposed        atomic.Bool
-	workspace      *callWorkspace
-	ownedWorkspace bool
-	workspaceDone  bool
-	inlineConts    [4]*Continuation
-	continuations  []*Continuation
+	options          CallOptions
+	fuel             uint64
+	inlineFrames     [2]*execute.Execution
+	frames           []*execute.Execution
+	pending          []*state.Instance
+	depth            uint32
+	collect          bool
+	exposed          atomic.Bool
+	workspace        *callWorkspace
+	ownedWorkspace   bool
+	workspaceDone    bool
+	inlineConts      [4]*Continuation
+	continuations    []*Continuation
 }
 
 func (e *Engine) NewStore(config StoreConfig) (*Store, error) {
@@ -145,6 +145,7 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 	}
 	op.parentCancelable = !isBackground
 	op.background.parent = ctx
+	op.background.hasParent = !isBackground
 	op.background.canceled.Store(false)
 	op.background.fired = false
 	op.ctx = &op.background

@@ -54,6 +54,7 @@ type HTTP struct {
 	entries            map[uint32]*httpEntry
 	bodies             map[*httpBody]struct{}
 	freeBodies         []*httpBody
+	freeCollectors     []*httpCollector
 	activeCalls        *httpCallContext
 	callCtxBlock       *[16]httpCallContext
 	callCtxNext        uint8
@@ -90,14 +91,10 @@ type httpMessage struct {
 	body                    *httpBody
 }
 
-type httpMessageEntry struct {
-	entry   httpEntry
-	message httpMessage
-}
-
 type httpFieldsEntry struct {
 	entry  httpEntry
 	fields host.HTTPFields
+	val    component.Value
 }
 
 func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
@@ -352,6 +349,7 @@ func (p *HTTP) Close() {
 	}
 	p.bodies = nil
 	p.freeBodies = nil
+	p.freeCollectors = nil
 	calls := p.activeCalls
 	p.activeCalls = nil
 	for c := calls; c != nil; c = c.nextCall {

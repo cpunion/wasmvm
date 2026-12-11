@@ -105,7 +105,8 @@ func (p *HTTP) execute(c *component.Caller, key string, args []component.Value) 
 		if err != nil {
 			return nil, err
 		}
-		return &v, nil
+		alloc.val = v
+		return &alloc.val, nil
 	case "[static]fields.from-list":
 		if uint64(len(args[0].Elements)) > uint64(p.config.MaxHeaderFields) {
 			v := httpHeaderFailure(wasm.ErrLimit)
