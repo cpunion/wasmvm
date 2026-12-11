@@ -33,6 +33,7 @@ type httpCollector struct {
 	header      http.Header
 	trailer     http.Header
 	expected    *uint64
+	preallocCap uint64
 	sizeFailure string
 	reserved    uint32
 	destFn      component.ByteDestination
@@ -121,6 +122,9 @@ func (collector *httpCollector) destination(count uint32) ([]byte, error) {
 	}
 	if size > uint64(cap(collector.data)) {
 		capacity := min(max(size, 2*uint64(cap(collector.data))), collector.limit)
+		if collector.expected != nil && *collector.expected > capacity && collector.preallocCap > capacity {
+			capacity = min(*collector.expected, collector.limit, collector.preallocCap)
+		}
 		grown := make([]byte, len(collector.data), int(capacity))
 		// A single read may accept several guest writes before its event
 		// is observed. Preserve the current batch as well as prior reads.
@@ -134,6 +138,7 @@ func (collector *httpCollector) destination(count uint32) ([]byte, error) {
 func (collector *httpCollector) collectBody(c *component.Caller, b *httpBody, expected *uint64) (err error) {
 	collector.data = collector.data[:0:cap(collector.data)]
 	collector.expected = expected
+	collector.preallocCap = uint64(b.owner.config.BodyBufferBytes)
 	collector.sizeFailure = b.sizeFailure
 	if expected != nil && *expected > collector.limit {
 		return wasm.ErrLimit

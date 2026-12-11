@@ -13,8 +13,8 @@ func afterCancel(ctx context.Context, fn func()) func() bool {
 	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
 		return nil
 	}
-	if w, ok := ctx.(interface{ AfterFunc(func()) func() bool }); ok {
-		return w.AfterFunc(fn)
+	if w, ok := ctx.(interface{ AfterCancel(func()) func() bool }); ok {
+		return w.AfterCancel(fn)
 	}
 	return context.AfterFunc(ctx, fn)
 }
@@ -25,36 +25,12 @@ func noopStopFalse() bool { return false }
 // httpCallTimer wraps a reusable time.Timer. It is returned to HTTP.freeTimers
 // only when timer.Stop() succeeds, guaranteeing fire() cannot race with reuse.
 type httpCallTimer struct {
-	mu     sync.Mutex
 	timer  *time.Timer
-	target *httpCallContext
-}
-
-func (t *httpCallTimer) arm(target *httpCallContext, d time.Duration) {
-	t.mu.Lock()
-	t.target = target
-	if t.timer == nil {
-		t.timer = time.AfterFunc(d, t.fire)
-	} else {
-		t.timer.Reset(d)
-	}
-	t.mu.Unlock()
-}
-
-func (t *httpCallTimer) stop() bool {
-	stopped := t.timer.Stop()
-	t.mu.Lock()
-	t.target = nil
-	t.mu.Unlock()
-	return stopped
+	target atomic.Pointer[httpCallContext]
 }
 
 func (t *httpCallTimer) fire() {
-	t.mu.Lock()
-	target := t.target
-	t.target = nil
-	t.mu.Unlock()
-	if target != nil {
+	if target := t.target.Swap(nil); target != nil {
 		target.cancel(context.DeadlineExceeded)
 	}
 }
@@ -131,10 +107,13 @@ func (p *HTTP) startCallCtx(ctx context.Context) *httpCallContext {
 	p.activeCalls = c
 	c.linked = true
 	timer := p.takeCallTimerLocked()
-	c.mu.Lock()
 	c.timer = timer
-	timer.arm(c, timeout)
-	c.mu.Unlock()
+	timer.target.Store(c)
+	if timer.timer == nil {
+		timer.timer = time.AfterFunc(timeout, timer.fire)
+	} else {
+		timer.timer.Reset(timeout)
+	}
 	p.mu.Unlock()
 	if customParent {
 		stop := afterCancel(ctx, c.onParentCancel)
@@ -152,11 +131,6 @@ func (p *HTTP) startCallCtx(ctx context.Context) *httpCallContext {
 	return c
 }
 
-func (p *HTTP) startCallContext(ctx context.Context) (context.Context, context.CancelFunc, func() bool) {
-	c := p.startCallCtx(ctx)
-	return c, c.finish, noopStop
-}
-
 func (c *httpCallContext) onParentCancel() {
 	err := c.parent.Err()
 	if err == nil {
@@ -166,29 +140,58 @@ func (c *httpCallContext) onParentCancel() {
 }
 
 func (c *httpCallContext) cancel(err error) {
+	c.cancelAndUnlink(err, false)
+}
+
+func (c *httpCallContext) finish() {
+	c.cancelAndUnlink(context.Canceled, true)
+}
+
+func (c *httpCallContext) cancelAndUnlink(err error, unlink bool) {
 	if err == nil {
 		err = context.Canceled
 	}
 	c.mu.Lock()
-	if c.err.Load() != nil {
-		c.mu.Unlock()
-		return
+	var timer *httpCallTimer
+	var parentStop func() bool
+	var s0, s1 func()
+	var extra []*callCancelEntry
+	if c.err.Load() == nil {
+		copied := err
+		c.err.Store(&copied)
+		if c.done != nil {
+			close(c.done)
+		}
+		timer, parentStop = c.timer, c.parentStop
+		c.timer, c.parentStop = nil, nil
+		s0, s1, extra = c.slot0, c.slot1, c.extra
+		c.slot0, c.slot1, c.extra = nil, nil, nil
 	}
-	copied := err
-	c.err.Store(&copied)
-	if c.done != nil {
-		close(c.done)
-	}
-	timer, parentStop := c.timer, c.parentStop
-	c.timer, c.parentStop = nil, nil
-	s0, s1, extra := c.slot0, c.slot1, c.extra
-	c.slot0, c.slot1, c.extra = nil, nil, nil
 	c.mu.Unlock()
-	if timer != nil && timer.stop() {
-		p := c.owner
+	var reusableTimer *httpCallTimer
+	if timer != nil {
+		stopped := timer.timer.Stop()
+		timer.target.Store(nil)
+		if stopped {
+			reusableTimer = timer
+		}
+	}
+	if p := c.owner; p != nil && (reusableTimer != nil || unlink) {
 		p.mu.Lock()
-		if !p.closed && len(p.freeTimers) < 8 {
-			p.freeTimers = append(p.freeTimers, timer)
+		if reusableTimer != nil && !p.closed && len(p.freeTimers) < 8 {
+			p.freeTimers = append(p.freeTimers, reusableTimer)
+		}
+		if unlink && c.linked {
+			if c.prevCall != nil {
+				c.prevCall.nextCall = c.nextCall
+			} else {
+				p.activeCalls = c.nextCall
+			}
+			if c.nextCall != nil {
+				c.nextCall.prevCall = c.prevCall
+			}
+			c.prevCall, c.nextCall = nil, nil
+			c.linked = false
 		}
 		p.mu.Unlock()
 	}
@@ -206,28 +209,6 @@ func (c *httpCallContext) cancel(err error) {
 			go e.fn()
 		}
 	}
-}
-
-func (c *httpCallContext) finish() {
-	c.cancel(context.Canceled)
-	p := c.owner
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	if c.linked {
-		if c.prevCall != nil {
-			c.prevCall.nextCall = c.nextCall
-		} else {
-			p.activeCalls = c.nextCall
-		}
-		if c.nextCall != nil {
-			c.nextCall.prevCall = c.prevCall
-		}
-		c.prevCall, c.nextCall = nil, nil
-		c.linked = false
-	}
-	p.mu.Unlock()
 }
 
 func (c *httpCallContext) Deadline() (time.Time, bool) { return c.deadline, true }
@@ -263,7 +244,7 @@ func (c *httpCallContext) Value(key any) any {
 	return nil
 }
 
-func (c *httpCallContext) AfterFunc(fn func()) func() bool {
+func (c *httpCallContext) AfterCancel(fn func()) func() bool {
 	if fn == nil {
 		return noopStopFalse
 	}

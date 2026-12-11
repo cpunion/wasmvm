@@ -131,11 +131,25 @@ type httpBodyContext struct {
 	body *httpBody
 }
 
-func (c *httpBodyContext) Deadline() (time.Time, bool)     { return time.Time{}, false }
-func (c *httpBodyContext) Value(any) any                   { return nil }
-func (c *httpBodyContext) Err() error                      { return c.body.contextErr() }
-func (c *httpBodyContext) Done() <-chan struct{}           { return c.body.standardContext().Done() }
-func (c *httpBodyContext) AfterFunc(fn func()) func() bool { return c.body.afterCancel(fn) }
+func (c *httpBodyContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *httpBodyContext) Value(any) any               { return nil }
+func (c *httpBodyContext) Err() error                  { return c.body.contextErr() }
+func (c *httpBodyContext) Done() <-chan struct{} {
+	b := c.body
+	b.mu.Lock()
+	b.unpooled = true
+	ch := b.ctxDone
+	if ch == nil {
+		ch = make(chan struct{})
+		if b.closed || b.cancelFired {
+			close(ch)
+		}
+		b.ctxDone = ch
+	}
+	b.mu.Unlock()
+	return ch
+}
+func (c *httpBodyContext) AfterCancel(fn func()) func() bool { return c.body.afterCancel(fn) }
 
 type httpBody struct {
 	mu                         sync.Mutex
@@ -143,8 +157,7 @@ type httpBody struct {
 	refs                       uint32
 	hooks                      *httpBodyHooks
 	bodyCtx                    httpBodyContext
-	ctx                        context.Context
-	cancel                     context.CancelFunc
+	ctxDone                    chan struct{}
 	ctxCanceled                atomic.Bool
 	cancelFired                bool
 	cancelSlot0, cancelSlot1   func()
@@ -246,12 +259,6 @@ func (b *httpBody) contextErr() error {
 	if b.ctxCanceled.Load() {
 		return context.Canceled
 	}
-	if b.owner != nil && b.owner.ctx != nil {
-		return b.owner.ctx.Err()
-	}
-	if b.ctx != nil {
-		return b.ctx.Err()
-	}
 	return nil
 }
 
@@ -282,7 +289,7 @@ func (b *httpBody) afterCancel(fn func()) func() bool {
 		return noopStopFalse
 	}
 	b.mu.Lock()
-	if b.closed || b.cancelFired || b.owner != nil && b.owner.ctx != nil && b.owner.ctx.Err() != nil {
+	if b.closed || b.cancelFired {
 		b.unpooled = true
 		b.mu.Unlock()
 		go fn()
@@ -311,25 +318,6 @@ func (b *httpBody) afterCancel(fn func()) func() bool {
 		b.mu.Unlock()
 		return false
 	}
-}
-
-func (b *httpBody) standardContext() context.Context {
-	b.mu.Lock()
-	ctx := b.ctx
-	if ctx == nil {
-		parent := context.Background()
-		if b.owner != nil && b.owner.ctx != nil {
-			parent = b.owner.ctx
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(parent)
-		if b.closed {
-			cancel()
-		}
-		b.ctx, b.cancel = ctx, cancel
-	}
-	b.mu.Unlock()
-	return ctx
 }
 
 func (b *httpBody) waitContext() context.Context {
@@ -539,7 +527,9 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 	b.closed = true
 	b.cancelFired = true
 	b.ctxCanceled.Store(true)
-	bodyCancel := b.cancel
+	if first && b.ctxDone != nil {
+		close(b.ctxDone)
+	}
 	cs0, cs1, cextra := b.cancelSlot0, b.cancelSlot1, b.cancelExtra
 	b.cancelSlot0, b.cancelSlot1, b.cancelExtra = nil, nil, nil
 	if cs0 != nil || cs1 != nil || len(cextra) != 0 {
@@ -564,9 +554,6 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 	if first {
 		if err != nil {
 			b.end(err)
-		}
-		if bodyCancel != nil {
-			bodyCancel()
 		}
 		if cs0 != nil {
 			go cs0()

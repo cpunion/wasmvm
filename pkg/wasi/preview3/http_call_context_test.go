@@ -68,9 +68,8 @@ func TestHTTPCallContextPreservesParentAndTimeoutCause(t *testing.T) {
 	type key struct{}
 	w := worldOwnerForTest(t, WorldConfig{HTTP: HTTPConfig{Timeout: 550 * time.Millisecond}})
 	parent := context.WithoutCancel(context.WithValue(context.Background(), key{}, "request"))
-	call, finish, stop := w.HTTP().startCallContext(parent)
-	defer finish()
-	defer stop()
+	call := w.HTTP().startCallCtx(parent)
+	defer call.finish()
 	if got := call.Value(key{}); got != "request" {
 		t.Fatalf("call context value = %v", got)
 	}
@@ -146,17 +145,17 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 	if d, ok := call.Deadline(); !ok || time.Until(d) > time.Second {
 		t.Fatalf("call deadline = %v, ok=%v", d, ok)
 	}
-	if stop := call.AfterFunc(nil); stop() {
+	if stop := call.AfterCancel(nil); stop() {
 		t.Fatal("nil callback stopped")
 	}
-	stop0 := call.AfterFunc(func() {})
+	stop0 := call.AfterCancel(func() {})
 	if !stop0() || stop0() {
 		t.Fatal("stop0 did not stop once")
 	}
 	fired := make(chan int, 3)
-	s0 := call.AfterFunc(func() { fired <- 0 })
-	s1 := call.AfterFunc(func() { fired <- 1 })
-	s2 := call.AfterFunc(func() { fired <- 2 })
+	s0 := call.AfterCancel(func() { fired <- 0 })
+	s1 := call.AfterCancel(func() { fired <- 1 })
+	s2 := call.AfterCancel(func() { fired <- 2 })
 	parentCancel()
 	for range 3 {
 		select {
@@ -169,7 +168,7 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 		t.Fatal("fired call watchers reported stopped")
 	}
 	late := make(chan struct{})
-	if call.AfterFunc(func() { close(late) })() {
+	if call.AfterCancel(func() { close(late) })() {
 		t.Fatal("late call watcher reported stopped")
 	}
 	<-late
@@ -197,7 +196,21 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 	bf0 := b.afterCancel(func() { bodyFired <- 0 })
 	bf1 := b.afterCancel(func() { bodyFired <- 1 })
 	bf2 := b.afterCancel(func() { bodyFired <- 2 })
+	bodyDone := bctx.Done()
+	select {
+	case <-bodyDone:
+		t.Fatal("body Done closed prematurely")
+	default:
+	}
 	b.dispose(nil, errConnectionTerminated)
+	select {
+	case <-bodyDone:
+	default:
+		t.Fatal("body Done not closed on dispose")
+	}
+	if bctx.Err() != context.Canceled {
+		t.Fatalf("body Err after dispose = %v", bctx.Err())
+	}
 	for range 3 {
 		select {
 		case <-bodyFired:

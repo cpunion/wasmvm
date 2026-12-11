@@ -197,18 +197,27 @@ func TestHTTPHandlerReadsExternalRequest(t *testing.T) {
 	}
 }
 func TestHTTPLateResponseAndRequestLimit(t *testing.T) {
+	p := httpOwner(t, HTTPConfig{MaxRequests: 1})
 	reply := &httpReply{done: make(chan struct{})}
 	reply.abandon()
 	done := make(chan struct{})
 	close(done)
-	ctx, cancel := context.WithCancel(context.Background())
-	closed := false
-	body := &httpCallBody{ReadCloser: http.NoBody, done: done, release: func() { closed = true }, cancel: cancel, stop: func() bool { return true }}
-	reply.set(&http.Response{Body: body}, nil)
-	if !closed || ctx.Err() == nil {
-		t.Fatal("late response leaked")
+	msgBody, err := p.newBody()
+	if err != nil {
+		t.Fatal(err)
 	}
-	p := httpOwner(t, HTTPConfig{MaxRequests: 1})
+	msgDone := msgBody.waitContext().Done()
+	callCtx := p.startCallCtx(context.Background())
+	body := &httpCallBody{ReadCloser: http.NoBody, body: msgBody, callCtx: callCtx, done: done}
+	reply.set(&http.Response{Body: body}, nil)
+	select {
+	case <-msgDone:
+	default:
+		t.Fatal("late response body leaked")
+	}
+	if callCtx.Err() == nil {
+		t.Fatal("late response context leaked")
+	}
 	if err := p.reserveRequest(); err != nil {
 		t.Fatal(err)
 	}

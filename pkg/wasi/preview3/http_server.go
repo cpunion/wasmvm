@@ -279,11 +279,9 @@ func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Functio
 			response.Body = &httpCallBody{
 				ReadCloser: stream,
 				body:       message.body,
+				callCtx:    callCtx,
 				done:       callDone,
 				interrupt:  afterCancel(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }),
-				release:    message.body.release,
-				cancel:     callCtx.finish,
-				stop:       noopStop,
 			}
 			owned = false
 			reply.set(response, nil)
@@ -319,10 +317,8 @@ func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Functio
 type httpCallBody struct {
 	io.ReadCloser
 	body      *httpBody
+	callCtx   *httpCallContext
 	once      sync.Once
-	release   func()
-	cancel    context.CancelFunc
-	stop      func() bool
 	done      <-chan struct{}
 	eof       atomic.Bool
 	interrupt func() bool
@@ -334,9 +330,12 @@ func (b *httpCallBody) discard() (err error) {
 			b.body.markUnpooled()
 		}
 		err = b.ReadCloser.Close()
-		b.release()
-		b.stop()
-		b.cancel()
+		if b.body != nil {
+			b.body.release()
+		}
+		if b.callCtx != nil {
+			b.callCtx.finish()
+		}
 	})
 	return err
 }

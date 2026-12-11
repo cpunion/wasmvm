@@ -164,7 +164,7 @@ func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
 	p.types["headers"], p.types["trailers"] = p.fieldsType, p.fieldsType
 	go p.reap()
 	p.mu.Lock()
-	p.stop = context.AfterFunc(network.ctx, p.Close)
+	p.stop = context.AfterFunc(p.ctx, p.Close)
 	p.mu.Unlock()
 	return p, nil
 }
@@ -340,7 +340,8 @@ func (p *HTTP) Close() {
 		return
 	}
 	p.closed = true
-	p.cancel()
+	stop := p.stop
+	p.stop = nil
 	entries := p.entries
 	p.entries = nil
 	bodies := make([]*httpBody, 0, len(p.bodies))
@@ -362,9 +363,10 @@ func (p *HTTP) Close() {
 	transports := p.transports
 	p.transports = nil
 	p.mu.Unlock()
-	if p.stop != nil {
-		p.stop()
+	if stop != nil {
+		stop()
 	}
+	p.cancel()
 	for c := calls; c != nil; {
 		next := c.nextCall
 		c.prevCall, c.nextCall = nil, nil

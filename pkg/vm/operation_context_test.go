@@ -12,7 +12,7 @@ func TestOperationContextLazyCancellationAndStandardPublication(t *testing.T) {
 	for _, parent := range []context.Context{context.Background(), context.TODO()} {
 		for _, early := range []bool{false, true} {
 			c := &operationContext{parent: parent}
-			if c.Err() != nil || c.child.Load() != nil {
+			if c.Err() != nil || c.done != nil {
 				t.Fatal("eager cancellation state")
 			}
 			if deadline, ok := c.Deadline(); ok || !deadline.IsZero() {
@@ -20,27 +20,27 @@ func TestOperationContextLazyCancellationAndStandardPublication(t *testing.T) {
 			}
 			if early {
 				c.cancel()
-				if c.Err() != context.Canceled || c.child.Load() != nil {
-					t.Fatal("cancel allocated an unobserved child")
+				if c.Err() != context.Canceled || c.done != nil {
+					t.Fatal("cancel allocated an unobserved channel")
 				}
 			}
-			standard := c.standard()
-			if c.standard() != standard || c.Done() != standard.Done() || c.Value(struct{}{}) != nil {
+			done := c.Done()
+			if c.Done() != done || c.Value(struct{}{}) != nil {
 				t.Fatal("unstable public context")
 			}
 			if !early {
-				if standard.Err() != nil || context.Cause(c) != nil {
+				if c.Err() != nil || context.Cause(c) != nil {
 					t.Fatal("premature cancellation")
 				}
 				c.cancel()
 			}
 			c.cancel()
 			select {
-			case <-standard.Done():
+			case <-done:
 			default:
 				t.Fatal("unpublished cancellation")
 			}
-			if c.Err() != context.Canceled || standard.Err() != context.Canceled || context.Cause(c) != context.Canceled || context.Cause(standard) != context.Canceled {
+			if c.Err() != context.Canceled || context.Cause(c) != context.Canceled {
 				t.Fatal("wrong cancellation cause")
 			}
 			child, stop := context.WithCancel(c)
@@ -56,15 +56,16 @@ func TestOperationContextConcurrentPublicationAndCancellation(t *testing.T) {
 	for range 64 {
 		c := &operationContext{parent: context.Background()}
 		start := make(chan struct{})
-		contexts := make(chan context.Context, 8)
+		chans := make(chan (<-chan struct{}), 8)
 		var workers sync.WaitGroup
 		for range 8 {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
 				<-start
-				contexts <- c.standard()
-				<-c.Done()
+				ch := c.Done()
+				chans <- ch
+				<-ch
 				if c.Err() != context.Canceled {
 					t.Error("lost concurrent cancellation")
 				}
@@ -73,14 +74,14 @@ func TestOperationContextConcurrentPublicationAndCancellation(t *testing.T) {
 		close(start)
 		c.cancel()
 		workers.Wait()
-		close(contexts)
-		var first context.Context
-		for ctx := range contexts {
+		close(chans)
+		var first <-chan struct{}
+		for ch := range chans {
 			if first == nil {
-				first = ctx
+				first = ch
 			}
-			if ctx != first || ctx.Err() != context.Canceled || context.Cause(ctx) != context.Canceled {
-				t.Fatal("different or live published context")
+			if ch != first || c.Err() != context.Canceled || context.Cause(c) != context.Canceled {
+				t.Fatal("different or live published channel")
 			}
 		}
 	}
@@ -111,11 +112,11 @@ func TestOperationContextParentSelectionAndUnobservedRetirement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if op.parentCancelable || op.ctx != &op.background || op.background.child.Load() != nil {
+			if op.parentCancelable || op.ctx != &op.background || op.background.done != nil {
 				t.Fatal("standard background was not lazy")
 			}
 			op.finish()
-			if op.ctx.Err() != context.Canceled || op.background.child.Load() != nil {
+			if op.ctx.Err() != context.Canceled || op.background.done != nil {
 				t.Fatal("unobserved operation allocated or survived")
 			}
 			late := op.publicContext()
@@ -147,7 +148,7 @@ type customAfterFuncParent struct {
 	fn func()
 }
 
-func (p *customAfterFuncParent) AfterFunc(fn func()) func() bool {
+func (p *customAfterFuncParent) AfterCancel(fn func()) func() bool {
 	p.fn = fn
 	return func() bool {
 		if p.fn != nil {
@@ -164,18 +165,18 @@ func TestOperationContextAfterFuncPaths(t *testing.T) {
 	}
 	parent := &customAfterFuncParent{Context: context.Background()}
 	c := &operationContext{parent: parent}
-	if stop := c.AfterFunc(nil); stop() {
+	if stop := c.AfterCancel(nil); stop() {
 		t.Fatal("nil callback returned active stop")
 	}
 	stopped := false
-	stop0 := c.AfterFunc(func() { stopped = true })
+	stop0 := c.AfterCancel(func() { stopped = true })
 	if !stop0() || stop0() {
 		t.Fatal("stop0 did not unregister once")
 	}
 	fired := make(chan int, 3)
-	s0 := c.AfterFunc(func() { fired <- 0 })
-	s1 := c.AfterFunc(func() { fired <- 1 })
-	s2 := c.AfterFunc(func() { fired <- 2 })
+	s0 := c.AfterCancel(func() { fired <- 0 })
+	s1 := c.AfterCancel(func() { fired <- 1 })
+	s2 := c.AfterCancel(func() { fired <- 2 })
 	if parent.fn == nil {
 		t.Fatal("parent AfterFunc was not registered")
 	}
@@ -191,7 +192,7 @@ func TestOperationContextAfterFuncPaths(t *testing.T) {
 		t.Fatal("fired watchers reported stopped")
 	}
 	late := make(chan struct{})
-	if stopLate := c.AfterFunc(func() { close(late) }); stopLate() {
+	if stopLate := c.AfterCancel(func() { close(late) }); stopLate() {
 		t.Fatal("already-canceled AfterFunc reported stopped")
 	}
 	select {

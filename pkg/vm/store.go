@@ -130,7 +130,7 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 			s.mu.Unlock()
 			return nil, err
 		}
-		watch = s.engine.config.Backend == "native"
+		watch = true
 	}
 	op := s.idleOperation
 	s.idleOperation = nil
@@ -146,6 +146,7 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 	op.parentCancelable = !isBackground
 	op.background.parent = ctx
 	op.background.hasParent = !isBackground
+	op.background.state.Store(0)
 	op.background.canceled.Store(false)
 	op.background.fired = false
 	op.ctx = &op.background
@@ -260,8 +261,8 @@ func (op *operation) finish() {
 	// No Caller, continuation, published context/channel or parent watcher may
 	// retain them. Their frames have synchronously left and quiesced already.
 	if !s.closing && !op.exposed.Load() && !op.parentCancelable &&
-		!op.background.observed.Load() && !op.background.parentWatched &&
-		op.background.child.Load() == nil && len(op.frames) == 0 && op.depth == 0 {
+		op.background.state.Load()&opStateObserved == 0 && !op.background.parentWatched &&
+		len(op.frames) == 0 && op.depth == 0 {
 		op.pending = nil
 		op.inlineFrames = [2]*execute.Execution{}
 		op.frames = op.inlineFrames[:0]
