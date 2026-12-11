@@ -35,6 +35,16 @@ type Codec struct {
 // reservations while asynchronous values remain live.
 func (c *Codec) Usage() (uint64, uint64) { return c.values, c.Transfer.used }
 
+// Reset clears retained references and call accounting so a pooled scratch
+// codec can be reused without bulk-zeroing non-pointer scratch storage.
+func (c *Codec) Reset() {
+	c.Transfer.Reset()
+	c.Layouts = nil
+	c.MaxValues = 0
+	c.values = 0
+	c.Resources = nil
+}
+
 // Validate checks a host value before calls or transfers cause guest effects.
 func (c *Codec) Validate(t *model.Type, v Value) error { return c.validate(t, v, 0) }
 
@@ -46,6 +56,16 @@ func (c *Codec) Clone(t *model.Type, v Value) (Value, error) {
 		return Value{}, err
 	}
 	return c.clone(t, v)
+}
+
+// Retain validates and charges transfer budgets for a freshly-constructed,
+// unaliased value tree without re-allocating its aggregate slices.
+func (c *Codec) Retain(t *model.Type, v Value) error {
+	if err := c.validate(t, v, 0); err != nil {
+		return err
+	}
+	_, err := c.copyValue(t, v, false, nil)
+	return err
 }
 
 func (c *Codec) clone(t *model.Type, v Value) (Value, error) {
@@ -119,7 +139,7 @@ func (c *Codec) copyValue(t *model.Type, v Value, owned bool, scratch *[]Value) 
 		case model.Record, model.Tuple:
 			child = t.Fields[i].Type
 		case model.Variant, model.Option, model.Result:
-			child = cases(t)[v.Case].Type
+			child = variantCaseType(t, v.Case)
 		case model.List, model.FixedList:
 			child = t.Element
 		case model.Map:
@@ -164,6 +184,23 @@ func (c *Codec) visit(depth uint32) error {
 }
 
 func scalarKind(k model.Kind) bool { return k >= model.Char && k <= model.Bool }
+
+func variantCaseCount(t *model.Type) uint32 {
+	if t.Kind == model.Option {
+		return 2
+	}
+	return uint32(len(t.Cases))
+}
+
+func variantCaseType(t *model.Type, index uint32) *model.Type {
+	if t.Kind == model.Option {
+		if index == 1 {
+			return t.Element
+		}
+		return nil
+	}
+	return t.Cases[index].Type
+}
 
 func cases(t *model.Type) []model.Field {
 	if t.Kind == model.Option {
@@ -248,21 +285,21 @@ func (c *Codec) load(t *model.Type, at uint64, depth uint32) (Value, error) {
 		}
 		return Value{Bits: bits}, nil
 	case model.Variant, model.Option, model.Result:
-		cs := cases(t)
-		size, _ := discriminant(len(cs))
+		count := variantCaseCount(t)
+		size, _ := discriminant(int(count))
 		index, err := c.loadInt(at, size)
 		if err != nil {
 			return Value{}, err
 		}
-		if index >= uint64(len(cs)) {
+		if index >= uint64(count) {
 			return Value{}, scalarTrap("invalid variant discriminant")
 		}
 		v := Value{Case: uint32(index)}
-		if cs[index].Type != nil {
+		if childType := variantCaseType(t, uint32(index)); childType != nil {
 			if err := c.Transfer.charge(64); err != nil {
 				return Value{}, err
 			}
-			child, err := c.load(cs[index].Type, at+l.PayloadOffset, depth+1)
+			child, err := c.load(childType, at+l.PayloadOffset, depth+1)
 			if err != nil {
 				return Value{}, err
 			}
@@ -423,11 +460,10 @@ func (c *Codec) validateLayout(t *model.Type, v Value, depth uint32, layout *Lay
 			return invalid("host enum discriminant")
 		}
 	case model.Variant, model.Option, model.Result:
-		cs := cases(t)
-		if uint64(v.Case) >= uint64(len(cs)) {
+		if uint64(v.Case) >= uint64(variantCaseCount(t)) {
 			return invalid("host variant discriminant")
 		}
-		child := cs[v.Case].Type
+		child := variantCaseType(t, v.Case)
 		if child == nil {
 			if len(v.Elements) != 0 {
 				return invalid("unexpected variant payload")
@@ -511,12 +547,11 @@ func (c *Codec) store(t *model.Type, at uint64, v Value, depth uint32) error {
 	case model.Flags, model.Enum:
 		return c.storeInt(at, l.Size, v.Bits)
 	case model.Variant, model.Option, model.Result:
-		cs := cases(t)
-		size, _ := discriminant(len(cs))
+		size, _ := discriminant(int(variantCaseCount(t)))
 		if err := c.storeInt(at, size, uint64(v.Case)); err != nil {
 			return err
 		}
-		if child := cs[v.Case].Type; child != nil {
+		if child := variantCaseType(t, v.Case); child != nil {
 			return c.store(child, at+l.PayloadOffset, v.Elements[0], depth+1)
 		}
 	default:

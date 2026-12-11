@@ -11,8 +11,10 @@ import (
 
 func (e *Execution) resetCalls() {
 	e.resumeToken, e.resumeDepth = 0, 0
-	clear(e.callFrames)
-	e.callFrames = e.callFrames[:0]
+	if len(e.callFrames) != 0 {
+		clear(e.callFrames)
+		e.callFrames = e.callFrames[:0]
+	}
 	e.callEnabled = false
 	if len(e.callWords) != 0 {
 		e.callWords[0] = 0
@@ -107,6 +109,21 @@ func (e *Execution) publishCallFrames(out *state.NativeFrames) error {
 		e.entryState.Depth != uint64(out.Depth)+top || changed > top || changed > uint64(out.Parents) ||
 		changed != 0 && changed >= uint64(len(e.callFrames)) {
 		return wasm.ErrInvalid
+	}
+	if changed == top && len(e.callFrames) != 0 && changed == uint64(out.Parents) && top == uint64(len(e.callFrames)-1) {
+		topFrame := &e.callFrames[top]
+		if e.entryState.Function == uint64(topFrame.Function.Index) && e.entryState.Used == uint64(topFrame.Base)*16 {
+			end := uint64(topFrame.Base) + uint64(len(topFrame.Function.Code.Slots))
+			if end > uint64(len(e.values)) || end > uint64(out.MaxSlots) {
+				return wasm.ErrInvalid
+			}
+			topFrame.PC = out.PC
+			out.Frames, out.Values = e.callFrames[top:], e.values[:int(end)]
+			out.Parents = 0
+			out.Function, out.Base = topFrame.Function, topFrame.Base
+			out.Depth += int(changed)
+			return nil
+		}
 	}
 	count := int(top) + 1
 	if cap(e.callFrames) < count {

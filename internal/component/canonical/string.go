@@ -32,6 +32,18 @@ type Transfer struct {
 	scratch  [16]byte
 }
 
+// Reset clears retained capabilities and accounting without zeroing the
+// non-pointer byte scratch array.
+func (c *Transfer) Reset() {
+	c.Context = nil
+	c.Memory = nil
+	c.Memory64 = false
+	c.Encoding = 0
+	c.MaxBytes = 0
+	c.Realloc = nil
+	c.used = 0
+}
+
 func (c *Transfer) check() error {
 	if c.Context != nil {
 		if err := c.Context.Err(); err != nil {

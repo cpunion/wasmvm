@@ -79,8 +79,8 @@ func (p *HTTP) reserveRequest() error {
 }
 func (p *HTTP) releaseRequest() { p.mu.Lock(); p.requests--; p.mu.Unlock() }
 func (p *HTTP) send(handler bool) component.AsyncHostFunction {
-	return func(c *component.Caller, args []component.Value) (completion *component.HostCompletion, err error) {
-		if err = p.begin(c.Context()); err != nil {
+	return func(c *component.Caller, args []component.Value) (*component.HostCompletion, error) {
+		if err := p.begin(c.Context()); err != nil {
 			return nil, err
 		}
 		defer p.active.Done()
@@ -120,7 +120,7 @@ func (p *HTTP) send(handler bool) component.AsyncHostFunction {
 		ctx, cancel := context.WithCancel(p.ctx)
 		callCtx := c.Context()
 		stop := context.AfterFunc(callCtx, cancel)
-		bodyStop := context.AfterFunc(body.ctx, cancel)
+		bodyStop := context.AfterFunc(body.waitContext(), cancel)
 
 		job := &httpSendJob{request: body, cancel: cancel, stop: stop}
 		startAccepted := false
@@ -142,7 +142,7 @@ func (p *HTTP) send(handler bool) component.AsyncHostFunction {
 		}
 		request.Body = pump
 		request = request.WithContext(ctx)
-		completion = component.NewHostCompletionWithCleanup(job.close)
+		completion := component.NewHostCompletionWithCleanup(job.close)
 		body.acquire()
 		if failed = p.worker(func() {
 			var response *http.Response

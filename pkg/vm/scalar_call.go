@@ -45,7 +45,7 @@ func (fn *ScalarFunc) Call(ctx context.Context, stack []uint64, options CallOpti
 		return 0, ErrBusy
 	}
 	defer fn.mu.Unlock()
-	op, err := fn.function.store.begin(ctx, options)
+	op, err := fn.function.store.beginCall(ctx, options)
 	if err != nil {
 		return 0, err
 	}

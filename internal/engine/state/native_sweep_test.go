@@ -29,11 +29,11 @@ func checkNativeInventory(t *testing.T, s *Store) {
 	}
 	wantEmpty := make([]bool, len(s.heapObjects))
 	for i, slot := range s.heap {
-		o := slot.Object
-		if o == nil {
+		if !slot.live() {
 			continue
 		}
-		ref := heapTag | uint64(slot.Generation)<<32 | uint64(i)
+		o := s.heapObjectAt(uint32(i))
+		ref := heapTag | uint64(slot.Generation&heapGenMask)<<32 | uint64(i)
 		address := uint64(0)
 		if int(s.objectSize(o)) == 0 {
 			if o.Data != nil || i/64 >= len(wantEmpty) || seen[ref] {
@@ -187,11 +187,11 @@ func TestNativeEmptyPayloadMaintenanceBoundsRollbackPages(t *testing.T) {
 		}
 	}
 	checkNative()
-	for _, slot := range s.heap {
-		o := slot.Object
-		if o == nil {
+	for i, slot := range s.heap {
+		if !slot.live() {
 			continue
 		}
+		o := s.heapObjectAt(uint32(i))
 		if s.heap[uint32(o.Ref)].Next&heapMarked == 0 || int(s.objectSize(o)) != 0 && s.getObject(o, 0).Lo != 42 {
 			t.Fatal("capacity maintenance altered live object")
 		}

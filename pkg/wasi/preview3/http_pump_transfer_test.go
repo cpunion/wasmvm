@@ -89,7 +89,6 @@ func TestHTTPPumpDirectTransferBufferLifecycle(t *testing.T) {
 				return nil, err
 			}
 			expected := uint64(10)
-			body.ctx = context.Background()
 			body.sizeFailure = "HTTP-response-body-size"
 			body.original = streamVal.Resource
 			pump, err := body.pump(c, http.Header{}, &expected)

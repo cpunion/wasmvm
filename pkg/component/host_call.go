@@ -16,8 +16,10 @@ type hostCall struct {
 	inlineReads   [1]*pendingHostRead
 	created       []*Resource
 	reads         []*pendingHostRead
+	baseCtx       context.Context
 	ctx           context.Context
-	cancel        context.CancelFunc
+	callCtx       *hostCallContext
+	canceled      bool
 	completion    *HostCompletion
 	closed        bool
 	prompt        bool
@@ -41,7 +43,7 @@ func (in *Instance) newHostCall(core *vm.Caller, f *Function, n *namespace, stor
 			storage = &resourceHostCall{}
 			h = &storage.hostCall
 		}
-		storage.resources = resourceCodec{in: in, n: n, core: core}
+		storage.resources.in, storage.resources.n, storage.resources.core = in, n, core
 		h.codec.Resources = &storage.resources
 	} else if h == nil {
 		h = &hostCall{}
@@ -88,7 +90,7 @@ func (f *Function) hostParameters(core *vm.Caller, args []Value, borrowed bool, 
 			return h, err
 		}
 	}
-	if h.codec.Resources != nil {
+	if h.codec.Resources != nil && plans.paramsAffine {
 		if err = h.codec.AcceptParameters(f.typ.Parameters, h.args); err != nil {
 			return h, err
 		}
@@ -97,57 +99,67 @@ func (f *Function) hostParameters(core *vm.Caller, args []Value, borrowed bool, 
 	return h, nil
 }
 func (h *hostCall) caller(core *vm.Caller) *Caller {
-	return newCallbackCaller(core, h.function.instance, h.function, h.prompt)
+	return newCallbackCallerForHost(core, h.function.instance, h.function, h.prompt, h)
 }
 func (h *hostCall) expire(c *Caller) {
 	c.mu.Lock()
 	c.active = false
 	c.function = nil
+	c.owner = nil
 	c.mu.Unlock()
-	if len(c.created) != 0 {
-		if len(h.created) == 0 && len(c.created) > len(h.inlineCreated) {
-			h.created = c.created
-		} else {
-			if h.created == nil {
-				h.created = h.inlineCreated[:0]
-			}
-			h.created = append(h.created, c.created...)
-		}
-		c.created = nil
-		c.inlineCreated = [3]*Resource{}
-	}
-	if len(c.reads) != 0 {
-		if len(h.reads) == 0 && len(c.reads) > len(h.inlineReads) {
-			h.reads = c.reads
-		} else {
-			if h.reads == nil {
-				h.reads = h.inlineReads[:0]
-			}
-			h.reads = append(h.reads, c.reads...)
-		}
-		c.reads = nil
-		c.inlineReads = [1]*pendingHostRead{}
-	}
 }
 func (h *hostCall) invoke(core *vm.Caller, fn func(*Caller) (*Value, error)) (*Value, error) {
 	c := h.caller(core)
 	defer h.expire(c)
 	return fn(c)
 }
+func (h *hostCall) invokeRead(core *vm.Caller, r *pendingHostRead) (*Value, error) {
+	c := h.caller(core)
+	defer h.expire(c)
+	return r.complete(c)
+}
 func (h *hostCall) invokeDone(core *vm.Caller, done func(*Caller, bool) error, cancelled bool) error {
 	c := h.caller(core)
 	defer h.expire(c)
 	return done(c, cancelled)
 }
+func (h *hostCall) ensureContext() context.Context {
+	if h.callCtx == nil {
+		c := newHostCallContext(h.baseCtx)
+		if h.canceled {
+			c.markCanceled()
+		}
+		h.callCtx = c
+		h.ctx = c
+	}
+	return h.ctx
+}
+func (h *hostCall) cancelOnly() {
+	h.canceled = true
+	if h.callCtx != nil {
+		h.callCtx.cancel()
+	}
+}
+func (h *hostCall) cancelHost() {
+	h.canceled = true
+	if h.callCtx != nil {
+		h.callCtx.cancel()
+	}
+	for _, r := range h.reads {
+		r.resolve()
+	}
+}
 func (h *hostCall) startWith(core *vm.Caller, fn func(*Caller) (*HostCompletion, error)) (*HostCompletion, error) {
 	c := h.caller(core)
 	c.ctx = h.ctx
+	c.taskCtx = true
 	defer h.expire(c)
 	return fn(c)
 }
 func (h *hostCall) start(core *vm.Caller) (p *HostCompletion, err error) {
 	c := h.caller(core)
 	c.ctx = h.ctx
+	c.taskCtx = true
 	defer h.expire(c)
 	return h.function.asyncHost(c, h.args)
 }
@@ -173,13 +185,14 @@ func (h *hostCall) acceptIntoScratch(result, accepted *Value, scratch *[]Value) 
 		h.account()
 		return nil
 	}
-	v, err := h.function.valuePlans().result.CloneScratch(&h.codec, *result, scratch)
+	plans := h.function.valuePlans()
+	v, err := plans.result.CloneScratch(&h.codec, *result, scratch)
 	if err != nil {
 		h.account()
 		return err
 	}
 	*accepted = v
-	if h.codec.Resources != nil {
+	if h.codec.Resources != nil && plans.resultAffine {
 		err = h.codec.AcceptResult(h.function.typ.Result, accepted)
 	}
 	h.account()
@@ -200,9 +213,40 @@ func (h *hostCall) releaseAccounting() {
 	in.heldValues -= h.values
 	in.heldBytes -= h.bytes
 	h.values, h.bytes = 0, 0
-	h.inlineCreated = [3]*Resource{}
-	h.inlineReads = [1]*pendingHostRead{}
 }
+
+func (s *resourceHostCall) reset() {
+	h := &s.hostCall
+	h.function = nil
+	h.codec.Reset()
+	h.args = nil
+	if h.created != nil {
+		if len(h.created) <= len(h.inlineCreated) {
+			clear(h.created)
+		} else {
+			clear(h.inlineCreated[:])
+		}
+		h.created = nil
+	}
+	if h.reads != nil {
+		if len(h.reads) <= len(h.inlineReads) {
+			clear(h.reads)
+		} else {
+			clear(h.inlineReads[:])
+		}
+		h.reads = nil
+	}
+	h.baseCtx, h.ctx, h.callCtx = nil, nil, nil
+	h.canceled = false
+	h.completion = nil
+	h.closed = false
+	h.prompt = false
+	h.values, h.bytes = 0, 0
+	if s.resources.in != nil {
+		s.resources.reset()
+	}
+}
+
 func (h *hostCall) finish(core *vm.Caller, complete bool, err error) error {
 	if h.closed {
 		return err
@@ -210,14 +254,19 @@ func (h *hostCall) finish(core *vm.Caller, complete bool, err error) error {
 	if complete && err == nil && len(h.reads) == 0 && h.completion == nil {
 		if r, ok := h.codec.Resources.(*resourceCodec); h.codec.Resources == nil || ok {
 			h.closed = true
-			if h.cancel != nil {
-				h.cancel()
-			}
+			h.cancelOnly()
 			created := h.created
 			h.created = nil
 			h.args = nil
 			for _, ref := range created {
 				h.function.instance.publishReference(ref)
+			}
+			if created != nil {
+				if len(created) <= len(h.inlineCreated) {
+					clear(created)
+				} else {
+					clear(h.inlineCreated[:])
+				}
 			}
 			if r != nil {
 				bindResourceCaller(&h.codec, core)
@@ -242,18 +291,24 @@ func (h *hostCall) finishRollbackAfterSuccess(r *resourceCodec, err error) error
 func (h *hostCall) finishSlow(core *vm.Caller, complete bool, err error) error {
 	h.closed = true
 	defer h.releaseAccounting()
-	if h.cancel != nil {
-		h.cancel()
-	}
+	h.cancelOnly()
 
 	created := h.created
 	h.created = nil
 	h.args = nil
+	reads := h.reads
+	h.reads = nil
 	guard := cleanupGuard{}
-	for _, read := range h.reads {
+	for _, read := range reads {
 		guard.run(func() { read.abort(core) })
 	}
-	h.reads = nil
+	if reads != nil {
+		if len(reads) <= len(h.inlineReads) {
+			clear(reads)
+		} else {
+			clear(h.inlineReads[:])
+		}
+	}
 	if h.completion != nil {
 		guard.run(h.completion.close)
 	}
@@ -271,6 +326,13 @@ func (h *hostCall) finishSlow(core *vm.Caller, complete bool, err error) error {
 	} else {
 		for _, ref := range created {
 			h.function.instance.publishReference(ref)
+		}
+	}
+	if created != nil {
+		if len(created) <= len(h.inlineCreated) {
+			clear(created)
+		} else {
+			clear(h.inlineCreated[:])
 		}
 	}
 	bindResourceCaller(&h.codec, core)

@@ -17,6 +17,7 @@ import (
 type functionEmitter struct {
 	a                                                            *assembler
 	f                                                            *slots.Function
+	config                                                       Config
 	exit, bad, zero, overflow                                    int
 	statusExit                                                   int // Encoded label + 1; zero means unused.
 	edgeCopies                                                   uint32
@@ -79,6 +80,7 @@ type functionEmitter struct {
 	callExits                                                    []nativeCallExit
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
+	loopDeadOnBackedge                                           map[slots.Slot]bool
 	heapAccesses                                                 map[uint32]heapAccess
 	heapPair                                                     uint32
 	heapCaches                                                   map[uint64]heapCache

@@ -98,7 +98,7 @@ func (in *Instance) lowerTask(c *vm.Caller, n *namespace, plan *validate.Canonic
 				s.state = 4
 			}
 		} else {
-			in.configureCodecMemory(s.codec, &s.codecState.memory, current, n, plan, true)
+			in.configureCodecState(s.codec, &s.codecState, current, n, plan, true)
 			bindResourceCaller(s.codec, current)
 			var err error
 			s.values, err = lowerResult(s.codec, plan, flat, value)

@@ -25,11 +25,22 @@ type httpTransferLease struct {
 	refs        atomic.Int32
 }
 
+var httpTransferLeasePool sync.Pool
+
 func newHTTPTransferLease(ioOwner *IO, owned []byte) *httpTransferLease {
-	l := &httpTransferLease{ioOwner: ioOwner, owned: owned}
+	var l *httpTransferLease
+	if raw := httpTransferLeasePool.Get(); raw != nil {
+		l = raw.(*httpTransferLease)
+	} else {
+		l = &httpTransferLease{}
+		l.releaseFn = l.release
+		l.releaseInl = l.releaseInline
+	}
+	l.ioOwner = ioOwner
+	l.owned = owned
+	l.inlineBatch = component.ByteLease{}
+	l.inlineUsed.Store(false)
 	l.refs.Store(1)
-	l.releaseFn = l.release
-	l.releaseInl = l.releaseInline
 	return l
 }
 
@@ -54,11 +65,13 @@ func (l *httpTransferLease) borrow(chunk []byte) *component.ByteLease {
 
 func (l *httpTransferLease) release() {
 	if l.refs.Add(-1) == 0 {
-		buf := l.owned
-		l.owned = nil
-		if l.ioOwner != nil && buf != nil {
-			l.ioOwner.releaseTransferBuffer(buf)
+		ioOwner, buf := l.ioOwner, l.owned
+		l.ioOwner, l.owned = nil, nil
+		l.inlineBatch = component.ByteLease{}
+		if ioOwner != nil && buf != nil {
+			ioOwner.releaseTransferBuffer(buf)
 		}
+		httpTransferLeasePool.Put(l)
 	}
 }
 

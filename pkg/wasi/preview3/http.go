@@ -34,29 +34,38 @@ type HTTPConfig struct {
 	TLSConfig                                                                                *tls.Config
 }
 type HTTP struct {
-	mu              sync.Mutex
-	config          HTTPConfig
-	network         *Sockets
-	fields          host.HTTPFieldLimits
-	emptyFields     *host.HTTPFields
-	ctx             context.Context
-	cancel          context.CancelFunc
-	stop            func() bool
-	closed          bool
-	done            chan struct{}
-	active, workers sync.WaitGroup
-	next            uint64
-	types           map[string]*component.HostResourceType
-	entries         map[uint32]*httpEntry
-	bodies          map[*httpBody]struct{}
-	freeBodies      []*httpBody
-	checkedHandler  atomic.Pointer[component.Function]
-	requests        uint32
-	cleanup         chan func()
-	cleanupDone     chan struct{}
-	cleanupStopping bool
-	transports      map[httpTimeouts]*http.Transport
-	transportOrder  []httpTimeouts
+	mu                 sync.Mutex
+	config             HTTPConfig
+	network            *Sockets
+	fields             host.HTTPFieldLimits
+	emptyFields        *host.HTTPFields
+	ctx                context.Context
+	cancel             context.CancelFunc
+	stop               func() bool
+	closed             bool
+	done               chan struct{}
+	active, workers    sync.WaitGroup
+	next               uint64
+	types              map[string]*component.HostResourceType
+	fieldsType         *component.HostResourceType
+	requestType        *component.HostResourceType
+	requestOptionsType *component.HostResourceType
+	responseType       *component.HostResourceType
+	entries            map[uint32]*httpEntry
+	bodies             map[*httpBody]struct{}
+	freeBodies         []*httpBody
+	freeCollectors     []*httpCollector
+	activeCalls        *httpCallContext
+	callCtxBlock       *[16]httpCallContext
+	callCtxNext        uint8
+	freeTimers         []*httpCallTimer
+	checkedHandler     atomic.Pointer[component.Function]
+	requests           uint32
+	cleanup            chan func()
+	cleanupDone        chan struct{}
+	cleanupStopping    bool
+	transports         map[httpTimeouts]*http.Transport
+	transportOrder     []httpTimeouts
 }
 type httpEntry struct {
 	id             uint32
@@ -82,14 +91,10 @@ type httpMessage struct {
 	body                    *httpBody
 }
 
-type httpMessageEntry struct {
-	entry   httpEntry
-	message httpMessage
-}
-
 type httpFieldsEntry struct {
 	entry  httpEntry
 	fields host.HTTPFields
+	val    component.Value
 }
 
 func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
@@ -152,10 +157,14 @@ func NewHTTP(network *Sockets, config HTTPConfig) (*HTTP, error) {
 	for _, name := range []string{"fields", "request", "request-options", "response"} {
 		p.types[name] = component.NewHostResourceType(func(c *component.Caller, id uint32) error { return p.drop(c, id) })
 	}
-	p.types["headers"], p.types["trailers"] = p.types["fields"], p.types["fields"]
+	p.fieldsType = p.types["fields"]
+	p.requestType = p.types["request"]
+	p.requestOptionsType = p.types["request-options"]
+	p.responseType = p.types["response"]
+	p.types["headers"], p.types["trailers"] = p.fieldsType, p.fieldsType
 	go p.reap()
 	p.mu.Lock()
-	p.stop = context.AfterFunc(network.ctx, p.Close)
+	p.stop = context.AfterFunc(p.ctx, p.Close)
 	p.mu.Unlock()
 	return p, nil
 }
@@ -181,7 +190,22 @@ func (p *HTTP) begin(ctx context.Context) error {
 	p.mu.Unlock()
 	return nil
 }
+func (p *HTTP) resourceType(kind string) *component.HostResourceType {
+	switch kind {
+	case "fields":
+		return p.fieldsType
+	case "request":
+		return p.requestType
+	case "request-options":
+		return p.requestOptionsType
+	case "response":
+		return p.responseType
+	default:
+		return p.types[kind]
+	}
+}
 func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, error) {
+	rt := p.resourceType(e.kind)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -193,7 +217,7 @@ func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, erro
 	}
 	id := uint32(p.next)
 	p.next++
-	v, err := c.NewResource(p.types[e.kind], id)
+	v, err := c.NewResource(rt, id)
 	if err != nil {
 		p.mu.Unlock()
 		return component.Value{}, err
@@ -209,8 +233,8 @@ func (p *HTTP) publish(c *component.Caller, e *httpEntry) (component.Value, erro
 	p.mu.Unlock()
 	return v, nil
 }
-func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*httpEntry, error) {
-	id, err := c.ResourceRep(p.types[kind], v.Resource)
+func (p *HTTP) entryWithType(c *component.Caller, v component.Value, kind string, rt *component.HostResourceType) (*httpEntry, error) {
+	id, err := c.ResourceRep(rt, v.Resource)
 	if err != nil {
 		return nil, err
 	}
@@ -227,12 +251,24 @@ func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*http
 	p.mu.Unlock()
 	return e, nil
 }
+func (p *HTTP) entry(c *component.Caller, v component.Value, kind string) (*httpEntry, error) {
+	return p.entryWithType(c, v, kind, p.resourceType(kind))
+}
 func (p *HTTP) take(c *component.Caller, v component.Value, kind string, detachChildren bool) (*httpEntry, error) {
-	e, err := p.entry(c, v, kind)
+	id, err := c.ResourceRep(p.resourceType(kind), v.Resource)
 	if err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, wasm.ErrClosed
+	}
+	e := p.entries[id]
+	if e == nil || e.dropped || e.kind != kind {
+		p.mu.Unlock()
+		return nil, vm.ErrReference
+	}
 	if e.children != 0 && !detachChildren {
 		p.mu.Unlock()
 		return nil, wasm.ErrTrap
@@ -304,7 +340,8 @@ func (p *HTTP) Close() {
 		return
 	}
 	p.closed = true
-	p.cancel()
+	stop := p.stop
+	p.stop = nil
 	entries := p.entries
 	p.entries = nil
 	bodies := make([]*httpBody, 0, len(p.bodies))
@@ -313,12 +350,28 @@ func (p *HTTP) Close() {
 	}
 	p.bodies = nil
 	p.freeBodies = nil
+	p.freeCollectors = nil
+	calls := p.activeCalls
+	p.activeCalls = nil
+	for c := calls; c != nil; c = c.nextCall {
+		c.linked = false
+	}
+	p.callCtxBlock = nil
+	p.callCtxNext = 0
+	p.freeTimers = nil
 	p.checkedHandler.Store(nil)
 	transports := p.transports
 	p.transports = nil
 	p.mu.Unlock()
-	if p.stop != nil {
-		p.stop()
+	if stop != nil {
+		stop()
+	}
+	p.cancel()
+	for c := calls; c != nil; {
+		next := c.nextCall
+		c.prevCall, c.nextCall = nil, nil
+		c.cancel(context.Canceled)
+		c = next
 	}
 	for _, b := range bodies {
 		b.dispose(nil, httpErr("connection-terminated"))

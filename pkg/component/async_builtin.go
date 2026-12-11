@@ -25,6 +25,26 @@ func (in *Instance) asyncValueBuiltin(caller *vm.Caller, n *namespace, p *valida
 			return uint64(r.id) | uint64(w.id)<<32, nil
 		})
 	}
+	if op == 0x14 {
+		// Writable drops never close a host AsyncSource (only readable ends can
+		// pair with a host source), so they never invoke user callbacks.
+		return n.addScalarLeaf(caller, p.Signature, func(id, _ uint64) (uint64, error) {
+			if n.failed || n.blocked {
+				return 0, wasm.ErrTrap
+			}
+			e, err := in.end(n, uint32(id), p.Type.Value, false)
+			if err != nil {
+				return 0, err
+			}
+			if e.state == endCopying || e.state == endCancelling || e.typ.Kind == model.Future && e.state != endDone {
+				return 0, wasm.ErrTrap
+			}
+			e.detach()
+			err = n.handles.RemoveOpaque(e.id)
+			e.markRetired()
+			return 0, err
+		})
+	}
 	fn, err := newScalarBuiltin(caller, p.Signature, !p.Async && op != 0x13 && op != 0x14 && op != 0x2e && op != 0x2f, func(c *vm.Caller, args scalarOperands) (scalarStep, error) {
 		if n.failed || n.blocked {
 			return scalarStep{}, wasm.ErrTrap
@@ -54,7 +74,9 @@ func (in *Instance) asyncValueBuiltin(caller *vm.Caller, n *namespace, p *valida
 				return scalarStep{}, wasm.ErrTrap
 			}
 			e.detach()
-			return scalarStep{}, n.handles.RemoveOpaque(e.id)
+			err := n.handles.RemoveOpaque(e.id)
+			e.markRetired()
+			return scalarStep{}, err
 		}
 		if !p.Async && e.waitable.set != nil {
 			return scalarStep{}, wasm.ErrTrap
@@ -146,15 +168,18 @@ func forwardEnds(c *vm.Caller, src, dst *asyncEnd) error {
 			if reader.buffer.remain() > writer.buffer.remain() {
 				smaller = writer
 			}
-			buffer := smaller.buffer
-			smaller.buffer = nil
-			if err := smaller.copy(c, buffer); err != nil {
+			buffer := *smaller.buffer
+			smaller.clearBuffer()
+			if err := smaller.copy(c, &buffer); err != nil {
 				return err
 			}
 		}
 		src.detach()
 		dst.detach()
 	}
-	src.n.handles.RemoveOpaque(src.id)
-	return dst.n.handles.RemoveOpaque(dst.id)
+	_ = src.n.handles.RemoveOpaque(src.id)
+	src.markRetired()
+	err := dst.n.handles.RemoveOpaque(dst.id)
+	dst.markRetired()
+	return err
 }

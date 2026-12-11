@@ -20,14 +20,14 @@ func freeHeapSlots(t *testing.T, s *Store) int {
 			t.Fatal("free chain contains an invalid index or cycle", index)
 		}
 		slot := s.heap[index]
-		if slot.Object != nil || slot.Generation == 0 || slot.Generation > 0x7fffffff {
+		if slot.live() || slot.Generation == 0 || slot.Generation > heapGenMask {
 			t.Fatal("free chain exposes a live object or invalid generation", index)
 		}
 		seen[index] = true
 		count++
 	}
 	for i, slot := range s.heap {
-		if slot.Object != nil && slot.Next != 0 {
+		if slot.live() && slot.Next != 0 {
 			t.Fatal("live slot retains a free-chain link", i)
 		}
 	}
@@ -81,7 +81,7 @@ func TestHeapFreeChainFailureReuseAndRetirement(t *testing.T) {
 			}
 		}
 		for _, ref := range []uint64{refs[0], refs[2]} {
-			s.heap[uint32(ref)].Generation = 0x7fffffff
+			s.heap[uint32(ref)].Generation = heapLive | heapGenMask
 			s.releaseObject(uint32(ref))
 		}
 		if freeHeapSlots(t, s) != 0 {

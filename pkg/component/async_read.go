@@ -91,14 +91,26 @@ func (c *Caller) WaitSignal(ctx context.Context, signal <-chan struct{}) error {
 	if c.prompt {
 		return vm.ErrType
 	}
-	parent := c.Context()
+	var parent context.Context
+	var parentHost *hostCall
+	if c.ctx != nil {
+		parent = c.ctx
+	} else if c.taskCtx && c.owner != nil {
+		parent = c.owner.baseCtx
+		parentHost = c.owner
+	} else {
+		parent = c.core.Context()
+	}
 	if ctx == nil {
 		ctx, parent = parent, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := c.instance.awaitTasksContexts(c.core, ctx, parent, func() bool {
+	if parentHost != nil && parentHost.canceled {
+		return context.Canceled
+	}
+	err := c.instance.awaitTasksContexts(c.core, ctx, parent, parentHost, func() bool {
 		select {
 		case <-signal:
 			return true
@@ -108,6 +120,9 @@ func (c *Caller) WaitSignal(ctx context.Context, signal <-chan struct{}) error {
 	}, signal)
 	if err == nil {
 		err = ctx.Err()
+	}
+	if err == nil && parentHost != nil && parentHost.canceled {
+		err = context.Canceled
 	}
 	if err == nil && parent != nil {
 		err = parent.Err()
@@ -136,15 +151,27 @@ func (c *Caller) readAsyncContext(ctx context.Context, ref *Resource, limit uint
 	if c.prompt {
 		return ReadResult{}, vm.ErrType
 	}
-	parent := c.Context()
+	var parent context.Context
+	var parentHost *hostCall
+	if c.ctx != nil {
+		parent = c.ctx
+	} else if c.taskCtx && c.owner != nil {
+		parent = c.owner.baseCtx
+		parentHost = c.owner
+	} else {
+		parent = c.core.Context()
+	}
 	if ctx == nil {
 		ctx, parent = parent, nil
 	}
-	result, batch, data, err := c.instance.readAsyncContexts(c.core, ref, limit, ctx, parent, into)
+	result, batch, data, err := c.instance.readAsyncContexts(c.core, ref, limit, ctx, parent, parentHost, into)
 	// Both contexts are checked synchronously at publication. No asynchronous
 	// cancellation bridge is needed: the scheduler waits on both Done channels.
 	if err == nil {
 		err = ctx.Err()
+	}
+	if err == nil && parentHost != nil && parentHost.canceled {
+		err = context.Canceled
 	}
 	if err == nil && parent != nil {
 		err = parent.Err()
@@ -165,10 +192,10 @@ func (c *Caller) readAsyncContext(ctx context.Context, ref *Resource, limit uint
 	return result, nil
 }
 func (in *Instance) readAsync(c *vm.Caller, ref *Resource, limit uint32, ctx context.Context, into ByteDestination) (result ReadResult, batch *model.Type, data Value, err error) {
-	return in.readAsyncContexts(c, ref, limit, ctx, nil, into)
+	return in.readAsyncContexts(c, ref, limit, ctx, nil, nil, into)
 }
 
-func (in *Instance) readAsyncContexts(c *vm.Caller, ref *Resource, limit uint32, ctx, parent context.Context, into ByteDestination) (result ReadResult, batch *model.Type, data Value, err error) {
+func (in *Instance) readAsyncContexts(c *vm.Caller, ref *Resource, limit uint32, ctx, parent context.Context, parentHost *hostCall, into ByteDestination) (result ReadResult, batch *model.Type, data Value, err error) {
 	e, err := in.readable(ref)
 	if err != nil {
 		return result, nil, Value{}, err
@@ -219,7 +246,7 @@ func (in *Instance) readAsyncContexts(c *vm.Caller, ref *Resource, limit uint32,
 	if err := e.copy(c, b); err != nil {
 		return result, nil, Value{}, err
 	}
-	if err := in.awaitTasksContexts(c, ctx, parent, func() bool { return e.waitable.pending }, nil); err != nil {
+	if err := in.awaitTasksContexts(c, ctx, parent, parentHost, func() bool { return e.waitable.pending }, nil); err != nil {
 		return result, nil, Value{}, err
 	}
 	event, err := e.waitable.poll(c)

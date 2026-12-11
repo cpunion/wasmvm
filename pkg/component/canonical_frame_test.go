@@ -34,7 +34,7 @@ func checkCanonicalFramesCleared(t *testing.T, in *Instance) int {
 		if frame.host != nil {
 			h := &frame.host.hostCall
 			r := &frame.host.resources
-			if h.function != nil || h.args != nil || h.ctx != nil || h.cancel != nil || h.completion != nil || h.created != nil || h.reads != nil || h.values != 0 || h.bytes != 0 || h.codec.Resources != nil || h.codec.Layouts != nil || h.codec.Transfer.Context != nil || r.in != nil || r.core != nil || r.n != nil || r.scope != nil || r.created != nil || r.escaped != nil || r.lowered != nil {
+			if h.function != nil || h.args != nil || h.ctx != nil || h.callCtx != nil || h.completion != nil || h.created != nil || h.reads != nil || h.values != 0 || h.bytes != 0 || h.codec.Resources != nil || h.codec.Layouts != nil || h.codec.Transfer.Context != nil || r.in != nil || r.core != nil || r.n != nil || r.scope != nil || r.created != nil || r.escaped != nil || r.lowered != nil {
 				t.Fatal("released synchronous host storage retains invocation state")
 			}
 		}

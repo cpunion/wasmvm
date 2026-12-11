@@ -137,7 +137,7 @@ func TestNativeHeapExactQuotasAndHandleRetirement(t *testing.T) {
 		t.Fatal("payload quota", err)
 	}
 	ref, _ := s.allocateObject(ids[0], 0)
-	s.heap[uint32(ref)].Generation = 0x7fffffff
+	s.heap[uint32(ref)].Generation = heapLive | heapGenMask
 	s.releaseObject(uint32(ref))
 	before := s.nativeHeap.used
 	if _, err := s.allocateObject(ids[0], 1); !errors.Is(err, wasm.ErrLimit) || s.nativeHeap.used != before {

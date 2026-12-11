@@ -112,10 +112,19 @@ func cloneRegisterPlan(p *registerPlan) *registerPlan {
 func setRegisterHome(p *registerPlan, s slots.Slot, kind, reg byte) {
 	switch kind {
 	case 1:
+		if p.homes == nil {
+			p.homes = map[slots.Slot]byte{}
+		}
 		p.homes[s] = reg
 	case 2:
+		if p.floats == nil {
+			p.floats = map[slots.Slot]byte{}
+		}
 		p.floats[s] = reg
 	case 3:
+		if p.vectors == nil {
+			p.vectors = map[slots.Slot]byte{}
+		}
 		p.vectors[s] = reg
 	}
 }
@@ -146,7 +155,7 @@ func (e *functionEmitter) coalescedRegisterSlots() map[slots.Slot]bool {
 // reads. Only proven nontrapping loop bodies have no intervening observation.
 // One version graph serves coalescing and invariant literal materialization.
 func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValues {
-	if !e.unmetered || r.loop == nil || start%256 == 0 {
+	if !e.unmetered || (r.loop == nil && r.unroll == nil) || start%256 == 0 {
 		return nil
 	}
 	v := loopValues{first: start, current: map[slots.Slot]int{}, bySlot: map[slots.Slot][]int{}, literals: map[loopLiteral]uint32{}}
@@ -156,7 +165,7 @@ func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValu
 		}
 		in := e.f.Code[pc]
 		guardedField := r.heap != nil && e.isLoopStructAccess(in, r.heap)
-		if !guardedField && (!plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc]) {
+		if !guardedField && !e.isLoopGlobal(in) && (!plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc]) {
 			return nil
 		}
 		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)

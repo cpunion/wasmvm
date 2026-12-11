@@ -22,11 +22,13 @@ type Execution struct {
 	metered         bool
 	owned           bool
 	stop            func() bool
+	cancelFlag      *atomic.Bool
 	interrupted     atomic.Bool
 	reusable        bool
 	values          []value.Value
 	runtimeData     *native.Memory
 	runtimeWords    []uint64
+	runtimeHeapBase int
 	allocationView  uint64
 	runtimeInstance *state.Instance
 	runtimeFunction *slots.Function
@@ -90,14 +92,18 @@ func (e *Execution) begin(ctx context.Context, metered, owned bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.entryState = native.State{}
 	e.ctx, e.metered, e.owned = ctx, metered, owned
+	e.cancelFlag = nil
 	e.reusable = false
 	if !owned {
 		e.stop = context.AfterFunc(ctx, e.native.Cancel)
 	}
 	return nil
 }
+
+// SetCancellationFlag binds an owner-controlled signal for fast pre-entry
+// polling when the bound context is a private background operation.
+func (e *Execution) SetCancellationFlag(flag *atomic.Bool) { e.cancelFlag = flag }
 
 // Interrupt is concurrent with Run. The owner serializes it with Close and
 // rebinding. Native cancellation is sticky, so interrupted storage is retired.
@@ -120,7 +126,7 @@ func (e *Execution) Suspend() bool {
 	if e.stop != nil {
 		stopped = e.stop() && stopped
 	}
-	e.stop, e.ctx, e.runtimeInstance = nil, nil, nil
+	e.stop, e.ctx, e.cancelFlag, e.runtimeInstance = nil, nil, nil, nil
 	owned := e.owned
 	e.owned = false
 	e.entryState = native.State{}
@@ -331,8 +337,10 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 	}
 	instance := fn.Instance
 	for {
-		if err := e.ctx.Err(); err != nil {
-			return 0, s.Fuel, err
+		if e.cancelFlag == nil || e.cancelFlag.Load() {
+			if err := e.ctx.Err(); err != nil {
+				return 0, s.Fuel, err
+			}
 		}
 		previousFuel := s.Fuel
 		var exit native.Exit
@@ -342,8 +350,11 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 		} else {
 			exit, err = e.native.RunState(module.code, entry, s)
 		}
+		var committed uint64
 		if e.allocationView != 0 {
-			if finishErr := fn.Instance.Owner.FinishNativeAllocations(fn.Instance.Types); finishErr != nil {
+			var finishErr error
+			committed, finishErr = fn.Instance.Owner.FinishNativeAllocationsCount(fn.Instance.Types)
+			if finishErr != nil {
 				return 0, s.Fuel, finishErr
 			}
 		}
@@ -411,6 +422,56 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 				exit == native.RuntimeHelper && (op >= 0xe0 && op <= 0xe6 || op>>16 == 0xfe || sharedMemoryBoundary(fn, fn.Code.Code[pc]) || op == 8 || op == 10 || op >= 0x23 && op <= 0x26 || op == 0xd2 || op == 0xd3 || op>>16 == 0xfb || op == slots.ControlBase+uint32(ir.IfCast) || op >= 0xfc0008 && op <= 0xfc0011 || op>>16 == 0xfd)
 			if !valid {
 				return 0, s.Fuel, wasm.ErrInvalid
+			}
+			if exit == native.RuntimeHelper && e.allocationView != 0 && committed != 0 && !e.metered && (op == 0xfb0000 || op == 0xfb0001) {
+				active, exists := module.function(fn)
+				if exists && active.allocationBatch != 0 && instance.Owner.CanRefillNativeAllocations() {
+					view, prepErr := instance.Owner.PrepareNativeAllocations(active.allocationBatch)
+					if prepErr != nil {
+						return 0, s.Fuel, prepErr
+					}
+					if view != 0 {
+						e.allocationView = view
+						e.runtimeWords[e.runtimeHeapBase], e.runtimeWords[e.runtimeHeapBase+1] = instance.Owner.NativeHeapView()
+						e.runtimeWords[e.runtimeHeapBase+2] = view
+						s.Continuation = pc
+						continue
+					}
+				}
+			}
+			if exit == native.GrowMemory && op == 0x40 && !e.metered && e.allocationView == 0 && instance.Owner != nil {
+				code := fn.Code
+				site := &code.Code[pc]
+				if uint64(site.Extra) < uint64(len(instance.Memories)) {
+					mem := instance.Memories[site.Extra]
+					values := e.values[base : base+len(code.Slots)]
+					delta := mem.Limits().Address(values[site.A].Lo)
+					old, ok := instance.Owner.GrowMemory(mem, delta)
+					result := old
+					if !ok {
+						result = mem.Limits().Failure()
+					}
+					if site.Dst != slots.NoSlot {
+						values[site.Dst] = value.Value{Lo: result}
+					}
+					if ok && delta != 0 && s.Payload[2] != 0 {
+						binding := fn.Code
+						activeGlobals := entries.globals
+						if module.linked {
+							binding = nil
+							if active, exists := module.function(fn); exists {
+								activeGlobals = active.globals
+							}
+						}
+						var bindErr error
+						s.Payload[2], bindErr = e.bindRuntimeGlobals(instance, binding, activeGlobals)
+						if bindErr != nil {
+							return 0, s.Fuel, bindErr
+						}
+					}
+					s.Continuation = pc + 1
+					continue
+				}
 			}
 			// Internal scalar leaves operate on host state only. They can finish
 			// in the current native frame without a public Caller or a frame

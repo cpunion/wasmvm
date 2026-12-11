@@ -15,8 +15,10 @@ type globalBinding struct {
 }
 
 func (e *Execution) resetRuntimeGlobals() {
-	clear(e.runtimeGlobals)
-	e.runtimeGlobals = e.runtimeGlobals[:0]
+	if len(e.runtimeGlobals) != 0 {
+		clear(e.runtimeGlobals)
+		e.runtimeGlobals = e.runtimeGlobals[:0]
+	}
 	e.runtimeFunction = nil
 }
 
@@ -144,6 +146,7 @@ func (e *Execution) bindRuntimeGlobals(in *state.Instance, f *slots.Function, in
 			e.runtimeWords[at], e.runtimeWords[at+1] = uint64(len(buffer)), base
 		}
 	}
+	e.runtimeHeapBase = int(heapBase)
 	if in.Owner != nil {
 		e.runtimeWords[heapBase], e.runtimeWords[heapBase+1] = in.Owner.NativeHeapView()
 	} else {

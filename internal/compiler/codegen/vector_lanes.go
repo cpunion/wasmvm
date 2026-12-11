@@ -15,16 +15,20 @@ func vectorLane(op uint32) (size uint32, replace, signed bool) {
 	}
 }
 
+func (e *functionEmitter) vectorExtractTo(src, dst byte, size, lane uint32, signed bool) {
+	ins := uint32(0x0e003c00)
+	if signed {
+		ins = 0x0e002c00
+	}
+	if size == 3 {
+		ins |= 1 << 30
+	}
+	e.a.word(ins | ((1<<size)|(lane<<(size+1)))<<16 | uint32(src)<<5 | uint32(dst))
+}
+
 func (e *functionEmitter) vectorExtract(src byte, size, lane uint32, signed bool) {
 	if e.a.arch == "arm64" {
-		ins := uint32(0x0e003c09)
-		if signed {
-			ins = 0x0e002c09
-		}
-		if size == 3 {
-			ins |= 1 << 30
-		}
-		e.a.word(ins | ((1<<size)|(lane<<(size+1)))<<16 | uint32(src)<<5)
+		e.vectorExtractTo(src, 9, size, lane, signed)
 		return
 	}
 	if size == 1 {
@@ -123,15 +127,26 @@ func (e *functionEmitter) vectorLaneInstruction(in slots.Instruction) {
 	lane := uint32(e.f.Sources[in.Source].Wasm.Lane)
 	l := e.vectorOperand(in.A, 0)
 	if !replace {
+		if e.a.arch == "arm64" && e.unmetered {
+			if dstReg, ok := e.registers[in.Dst]; ok {
+				e.vectorExtractTo(l, dstReg, size, lane, signed)
+				return
+			}
+		}
 		e.vectorExtract(l, size, lane, signed)
 		e.vectorScalarResult(in.Dst)
 		return
 	}
 	if e.a.arch == "arm64" {
 		d := e.vectorDestination(in.Dst)
-		e.slotLoad(in.B, 0, false, size == 3)
-		e.vectorMove(d, l)
-		e.a.word(0x4e001d20 | ((1<<size)|(lane<<(size+1)))<<16 | uint32(d))
+		if r, ok := e.registers[in.B]; ok {
+			e.vectorMove(d, l)
+			e.a.word(0x4e001c00 | ((1<<size)|(lane<<(size+1)))<<16 | uint32(r)<<5 | uint32(d))
+		} else {
+			e.slotLoad(in.B, 0, false, size == 3)
+			e.vectorMove(d, l)
+			e.a.word(0x4e001d20 | ((1<<size)|(lane<<(size+1)))<<16 | uint32(d))
+		}
 		e.vectorStore(in.Dst, d)
 		return
 	}

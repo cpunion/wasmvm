@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/engine/state"
 	"github.com/cpunion/wasmvm/internal/engine/value"
 	"github.com/cpunion/wasmvm/pkg/wasm"
@@ -13,6 +14,17 @@ import (
 // frame/result capacity for a Store-owned idle workspace. Results stay valid
 // until the next Start; drivers must encode them before starting another call.
 func (e *Execution) Quiesce() {
+	if e.status == Done && len(e.frames) == 0 && len(e.prompts) == 0 &&
+		e.transferring == nil && e.pending == nil && len(e.values) == 0 &&
+		len(e.tailArgs) == 0 && len(e.gcArgs) == 0 && len(e.hostArgs) == 0 &&
+		e.nativeResume == 0 {
+		e.err = nil
+		e.source = ir.Source{}
+		e.pendingDest = nil
+		e.context = context.Background()
+		e.cancelFlag = nil
+		return
+	}
 	e.Abort(nil)
 	e.context = context.Background()
 	e.cancelFlag = nil

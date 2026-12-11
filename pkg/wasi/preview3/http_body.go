@@ -90,17 +90,78 @@ func (b *httpBody) txRead(c *component.Caller, _ uint32) (*component.ReadComplet
 		b.release()
 	})
 	s.pending = completion
-	s.stop = context.AfterFunc(c.Context(), func() { _ = completion.Cancelled() })
+	if stop := afterCancel(c.Context(), func() { _ = completion.Cancelled() }); stop != nil {
+		s.stop = stop
+	} else {
+		s.stop = noopStop
+	}
 	s.mu.Unlock()
 	return completion, nil
 }
+
+type httpBodyHooks struct {
+	release              func()
+	stopCancel0          func() bool
+	stopCancel1          func() bool
+	txReadReady          func(*component.Caller, uint32) (component.ReadResult, bool, error)
+	txRead               func(*component.Caller, uint32) (*component.ReadCompletion, error)
+	watchTrailersWork    component.AsyncWork
+	watchTrailersConsume func(*component.Caller, component.ReadResult, error) (*component.Value, error)
+	consumeBodyWork      component.AsyncWork
+	byteSourceClose      func()
+	byteSourceReadBytes  func(uint32) (component.ReadResult, bool, error)
+	byteSourceRead       func(*component.Caller, uint32) (*component.ReadCompletion, error)
+	byteSourceReadOwned  func(*component.Caller, []*component.Resource, uint32) (*component.ReadCompletion, error)
+	byteSourceTransform  func(*component.Caller, component.ReadResult, error) (component.ReadResult, error)
+	trailerSourceClose   func()
+	trailerSourceReady   func(*component.Caller, uint32) (component.ReadResult, bool, error)
+	trailerSourceOwned   func(*component.Caller, []*component.Resource, uint32) (*component.ReadCompletion, error)
+	trailerResolve       func(*component.Caller) (component.ReadResult, error)
+}
+
+var closedHTTPReadResolve = func(*component.Caller) (component.ReadResult, error) {
+	return component.ReadResult{Closed: true}, nil
+}
+
+var errAnchorRead = func(*component.Caller, uint32) (*component.ReadCompletion, error) {
+	return nil, wasm.ErrTrap
+}
+
+type httpBodyContext struct {
+	body *httpBody
+}
+
+func (c *httpBodyContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *httpBodyContext) Value(any) any               { return nil }
+func (c *httpBodyContext) Err() error                  { return c.body.contextErr() }
+func (c *httpBodyContext) Done() <-chan struct{} {
+	b := c.body
+	b.mu.Lock()
+	b.unpooled = true
+	ch := b.ctxDone
+	if ch == nil {
+		ch = make(chan struct{})
+		if b.closed || b.cancelFired {
+			close(ch)
+		}
+		b.ctxDone = ch
+	}
+	b.mu.Unlock()
+	return ch
+}
+func (c *httpBodyContext) AfterFunc(fn func()) func() bool { return c.body.afterCancel(fn) }
 
 type httpBody struct {
 	mu                         sync.Mutex
 	owner                      *HTTP
 	refs                       uint32
-	ctx                        context.Context
-	cancel                     context.CancelFunc
+	hooks                      *httpBodyHooks
+	bodyCtx                    httpBodyContext
+	ctxDone                    chan struct{}
+	ctxCanceled                atomic.Bool
+	cancelFired                bool
+	cancelSlot0, cancelSlot1   func()
+	cancelExtra                []*callCancelEntry
 	closed, bodyDone, eof      bool
 	readerClosed, closeQueued  bool
 	transmitted, handlingDone  bool
@@ -121,6 +182,10 @@ type httpBody struct {
 	trailerResultBuf           [1]component.Value
 	pairBuf                    [2]component.Value
 	pairVal                    component.Value
+	msgEntry                   httpEntry
+	msg                        httpMessage
+	argBuf                     [1]component.Value
+	ownedBuf                   [2]*component.Resource
 	reader                     io.ReadCloser
 	requestBody                io.ReadCloser
 	readTimeout                time.Duration
@@ -150,19 +215,113 @@ func (p *HTTP) newBody() (*httpBody, error) {
 		p.mu.Unlock()
 		return nil, wasm.ErrLimit
 	}
-	ctx, cancel := context.WithCancel(p.ctx)
 	var b *httpBody
 	if n := len(p.freeBodies); n != 0 {
 		b = p.freeBodies[n-1]
 		p.freeBodies[n-1] = nil
 		p.freeBodies = p.freeBodies[:n-1]
-		*b = httpBody{owner: p, refs: 1, ctx: ctx, cancel: cancel}
+		b.owner = p
+		b.refs = 1
+		b.bodyCtx.body = b
 	} else {
-		b = &httpBody{owner: p, refs: 1, ctx: ctx, cancel: cancel}
+		b = &httpBody{owner: p, refs: 1}
+		b.bodyCtx.body = b
+		b.initHooks()
 	}
 	p.bodies[b] = struct{}{}
 	p.mu.Unlock()
 	return b, nil
+}
+
+func (b *httpBody) initHooks() {
+	b.hooks = &httpBodyHooks{
+		release:              b.release,
+		stopCancel0:          b.clearCancelSlot0,
+		stopCancel1:          b.clearCancelSlot1,
+		txReadReady:          b.tx.readReady,
+		txRead:               b.txRead,
+		watchTrailersWork:    component.AsyncWork{Prompt: true, Start: b.watchTrailersStart, Cleanup: b.watchTrailersCleanup},
+		watchTrailersConsume: b.watchTrailersConsume,
+		consumeBodyWork:      component.AsyncWork{Start: b.consumeBodyStart, Cleanup: b.consumeBodyCleanup},
+		byteSourceClose:      b.byteSourceClose,
+		byteSourceReadBytes:  b.byteSourceReadBytes,
+		byteSourceRead:       b.byteSourceRead,
+		byteSourceReadOwned:  b.byteSourceReadOwned,
+		byteSourceTransform:  b.byteSourceTransform,
+		trailerSourceClose:   b.trailerSourceClose,
+		trailerSourceReady:   b.trailerSourceReadReady,
+		trailerSourceOwned:   b.trailerSourceReadOwned,
+		trailerResolve:       b.resolveTrailerBuf,
+	}
+}
+
+func (b *httpBody) contextErr() error {
+	if b.ctxCanceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (b *httpBody) clearCancelSlot0() bool {
+	b.mu.Lock()
+	if b.cancelSlot0 != nil {
+		b.cancelSlot0 = nil
+		b.mu.Unlock()
+		return true
+	}
+	b.mu.Unlock()
+	return false
+}
+
+func (b *httpBody) clearCancelSlot1() bool {
+	b.mu.Lock()
+	if b.cancelSlot1 != nil {
+		b.cancelSlot1 = nil
+		b.mu.Unlock()
+		return true
+	}
+	b.mu.Unlock()
+	return false
+}
+
+func (b *httpBody) afterCancel(fn func()) func() bool {
+	if fn == nil {
+		return noopStopFalse
+	}
+	b.mu.Lock()
+	if b.closed || b.cancelFired {
+		b.unpooled = true
+		b.mu.Unlock()
+		go fn()
+		return noopStopFalse
+	}
+	if b.cancelSlot0 == nil {
+		b.cancelSlot0 = fn
+		b.mu.Unlock()
+		return b.hooks.stopCancel0
+	}
+	if b.cancelSlot1 == nil {
+		b.cancelSlot1 = fn
+		b.mu.Unlock()
+		return b.hooks.stopCancel1
+	}
+	entry := &callCancelEntry{fn: fn}
+	b.cancelExtra = append(b.cancelExtra, entry)
+	b.mu.Unlock()
+	return func() bool {
+		b.mu.Lock()
+		if !b.cancelFired && entry.fn != nil {
+			entry.fn = nil
+			b.mu.Unlock()
+			return true
+		}
+		b.mu.Unlock()
+		return false
+	}
+}
+
+func (b *httpBody) waitContext() context.Context {
+	return &b.bodyCtx
 }
 func (b *httpBody) markUnpooled() {
 	b.mu.Lock()
@@ -217,7 +376,8 @@ func (b *httpBody) release() {
 		owner.mu.Lock()
 		delete(owner.bodies, b)
 		if !owner.closed && netStop == nil && !unpooled && len(owner.freeBodies) < 8 {
-			*b = httpBody{}
+			hooks := b.hooks
+			*b = httpBody{hooks: hooks}
 			owner.freeBodies = append(owner.freeBodies, b)
 		}
 		owner.mu.Unlock()
@@ -365,6 +525,16 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 	b.mu.Lock()
 	first := !b.closed
 	b.closed = true
+	b.cancelFired = true
+	b.ctxCanceled.Store(true)
+	if first && b.ctxDone != nil {
+		close(b.ctxDone)
+	}
+	cs0, cs1, cextra := b.cancelSlot0, b.cancelSlot1, b.cancelExtra
+	b.cancelSlot0, b.cancelSlot1, b.cancelExtra = nil, nil, nil
+	if cs0 != nil || cs1 != nil || len(cextra) != 0 {
+		b.unpooled = true
+	}
 	original, trailers, anchor := b.original, b.trailers, b.anchor
 	if c != nil {
 		b.original, b.trailers, b.anchor = nil, nil, nil
@@ -385,7 +555,17 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 		if err != nil {
 			b.end(err)
 		}
-		b.cancel()
+		if cs0 != nil {
+			go cs0()
+		}
+		if cs1 != nil {
+			go cs1()
+		}
+		for _, e := range cextra {
+			if e.fn != nil {
+				go e.fn()
+			}
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -411,7 +591,7 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 }
 func (b *httpBody) txSource(c *component.Caller, t component.ValueType) (component.Value, error) {
 	b.acquire()
-	v, err := c.NewSource(t, component.AsyncSource{ReadReady: b.tx.readReady, Read: b.txRead, Close: b.release})
+	v, err := c.NewSource(t, component.AsyncSource{ReadReady: b.hooks.txReadReady, Read: b.hooks.txRead, Close: b.hooks.release})
 	if err != nil {
 		b.release()
 	}
@@ -449,12 +629,9 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 		return nil, err
 	}
 	headers.fields.Freeze()
-	entryAlloc := &httpMessageEntry{
-		entry:   httpEntry{kind: kind},
-		message: httpMessage{headers: headers.fields, method: "GET", status: 200, body: b},
-	}
-	entryAlloc.entry.message = &entryAlloc.message
-	message := &entryAlloc.message
+	b.msgEntry = httpEntry{kind: kind, message: &b.msg}
+	b.msg = httpMessage{headers: headers.fields, method: "GET", status: 200, body: b}
+	message := &b.msg
 	if kind == "request" {
 		b.sizeFailure = "HTTP-request-body-size"
 	} else {
@@ -469,14 +646,14 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 		message.options = &copy
 	}
 	_, futureType := c.FunctionInfo().Result().Field(1)
-	var ownedBuf [2]*component.Resource
-	owned := ownedBuf[:0]
+	owned := b.ownedBuf[:0]
 	if args[1].Case == 1 {
 		owned = append(owned, args[1].Elements[0].Resource)
 	}
 	owned = append(owned, args[2].Resource)
 	signal := &b.anchorCancel
-	anchor, refs, err := c.NewOwnedSource(futureType, component.AsyncSource{Owned: owned, Cancel: signal, Read: func(*component.Caller, uint32) (*component.ReadCompletion, error) { return nil, wasm.ErrTrap }})
+	anchor, refs, err := c.NewOwnedSource(futureType, component.AsyncSource{Owned: owned, Cancel: signal, Read: errAnchorRead})
+	b.ownedBuf = [2]*component.Resource{}
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +670,7 @@ func (p *HTTP) newMessage(c *component.Caller, kind string, args []component.Val
 	if err != nil {
 		return nil, err
 	}
-	value, err := p.publish(c, &entryAlloc.entry)
+	value, err := p.publish(c, &b.msgEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -532,36 +709,12 @@ func (p *HTTP) consumeBody(c *component.Caller, kind string, args []component.Va
 	}
 	b.acquire()
 	b.consumeHandled = false
-	owned := [1]*component.Resource{args[1].Resource}
-	if err := c.Schedule(component.AsyncWork{Owned: owned[:], Start: func(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
-		r, err := c.ReadAsyncContext(b.ctx, refs[0], 1)
-		completion := component.NewHostCompletion()
-		if err != nil {
-			b.dispose(nil, errConnectionTerminated)
-			if c.Context().Err() != nil {
-				completion.Cancelled()
-				return completion, nil
-			}
-			completion.Resolve(func(*component.Caller) (*component.Value, error) { return nil, nil })
-			return completion, nil
-		}
-		if len(r.Values) != 1 {
-			return nil, wasm.ErrTrap
-		}
-		if r.Values[0].Case == 1 {
-			b.dispose(nil, &httpError{value: r.Values[0].Elements[0]})
-		} else {
-			b.handled()
-		}
-		b.consumeHandled = true
-		completion.Resolve(func(*component.Caller) (*component.Value, error) { return nil, nil })
-		return completion, nil
-	}, Cleanup: func() {
-		if !b.consumeHandled {
-			b.dispose(nil, errConnectionTerminated)
-		}
-		b.release()
-	}}); err != nil {
+	b.ownedBuf[0] = args[1].Resource
+	work := b.hooks.consumeBodyWork
+	work.Owned = b.ownedBuf[:1]
+	err = c.Schedule(work)
+	b.ownedBuf[0] = nil
+	if err != nil {
 		b.release()
 		return nil, err
 	}
@@ -600,151 +753,193 @@ func resolveReadyHTTPResult(completion *component.ReadCompletion, result compone
 	})
 }
 
+func (b *httpBody) consumeBodyStart(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
+	r, err := c.ReadAsyncContext(b.waitContext(), refs[0], 1)
+	completion := component.NewHostCompletion()
+	if err != nil {
+		b.dispose(nil, errConnectionTerminated)
+		if c.Context().Err() != nil {
+			completion.Cancelled()
+			return completion, nil
+		}
+		completion.Resolve(noopHostResolve)
+		return completion, nil
+	}
+	if len(r.Values) != 1 {
+		return nil, wasm.ErrTrap
+	}
+	if r.Values[0].Case == 1 {
+		b.dispose(nil, &httpError{value: r.Values[0].Elements[0]})
+	} else {
+		b.handled()
+	}
+	b.consumeHandled = true
+	completion.Resolve(noopHostResolve)
+	return completion, nil
+}
+
+func (b *httpBody) consumeBodyCleanup() {
+	if !b.consumeHandled {
+		b.dispose(nil, errConnectionTerminated)
+	}
+	b.release()
+}
+
+func (b *httpBody) byteSourceClose() {
+	b.readBuf.close()
+	b.mu.Lock()
+	done := b.bodyDone
+	b.mu.Unlock()
+	if !done {
+		b.dispose(nil, errConnectionTerminated)
+	}
+	b.release()
+}
+
+func (b *httpBody) byteSourceTransform(c *component.Caller, r component.ReadResult, err error) (component.ReadResult, error) {
+	if err != nil {
+		if c.Context().Err() != nil {
+			return component.ReadResult{}, err
+		}
+		b.end(httpErr("connection-terminated"))
+		r = component.ReadResult{Closed: true}
+	}
+	if r.Closed {
+		b.end(nil)
+	}
+	return r, nil
+}
+
+func (b *httpBody) byteSourceReadOwned(c *component.Caller, refs []*component.Resource, limit uint32) (*component.ReadCompletion, error) {
+	return c.AwaitSourceRead(b.waitContext(), refs[0], limit, b.hooks.byteSourceTransform)
+}
+
+func (b *httpBody) byteSourceReadBytes(limit uint32) (component.ReadResult, bool, error) {
+	if result, ready := b.readBuf.take(limit); ready {
+		return result, true, nil
+	}
+	b.mu.Lock()
+	reader, failure := b.reader, b.failure
+	b.mu.Unlock()
+	if reader == nil || failure != nil {
+		b.end(failure)
+		return component.ReadResult{Closed: true}, true, nil
+	}
+	if limit != 0 && b.contextErr() == nil {
+		if data, failed, ready := b.readSnapshot(reader); ready {
+			return b.readBuf.deliver(data, failed != nil, limit), true, nil
+		}
+	}
+	return component.ReadResult{}, false, nil
+}
+
+func (b *httpBody) byteSourceRead(c *component.Caller, limit uint32) (*component.ReadCompletion, error) {
+	buffered := &b.readBuf
+	completion := component.NewReadCompletion()
+	if result, ready := buffered.take(limit); ready {
+		resolveReadyHTTPResult(completion, result)
+		return completion, nil
+	}
+	ctx := c.Context()
+	b.mu.Lock()
+	reader, failure := b.reader, b.failure
+	b.mu.Unlock()
+	if reader == nil || failure != nil {
+		b.end(failure)
+		completion.Resolve(closedHTTPReadResolve)
+		return completion, nil
+	}
+	if limit != 0 && ctx.Err() == nil && b.contextErr() == nil {
+		if data, failed, ready := b.readSnapshot(reader); ready {
+			completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
+				return buffered.deliver(data, failed != nil, limit), nil
+			})
+			return completion, nil
+		}
+	}
+	b.acquire()
+	err := b.owner.worker(func() {
+		defer b.release()
+		b.readerMu.Lock()
+		defer b.readerMu.Unlock()
+		var buffer []byte
+		var data string
+		var n int
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = httpErr("internal-error")
+				data = ""
+				n = 0
+			}
+			if n >= httpBorrowedMinBytes && buffer != nil {
+				resolveBorrowedHTTPRead(completion, buffered, b.owner.network.io, buffer, n, err != nil, limit)
+				return
+			}
+			if buffer != nil {
+				b.owner.network.io.releaseTransferBuffer(buffer)
+			}
+			if ctx.Err() != nil && len(data) == 0 {
+				completion.Cancelled()
+				return
+			}
+			closed := err != nil
+
+			completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
+				return buffered.deliver(data, closed, limit), nil
+			})
+		}()
+		if limit == 0 {
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		if err = b.contextErr(); err != nil {
+			return
+		}
+		buffer = b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
+		readN, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
+		if readN < 0 || readN > len(buffer) {
+			err = httpErr("internal-error")
+			return
+		}
+		n = readN
+		err = failed
+		if n == 0 && err == nil {
+			err = io.ErrNoProgress
+		}
+		if n > 0 && n < httpBorrowedMinBytes {
+			// Small batches keep the existing immutable string path without
+			// allocating lease state.
+			data = string(buffer[:n])
+		}
+	})
+	if err != nil {
+		b.release()
+		return nil, err
+	}
+	return completion, nil
+}
+
 func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (component.Value, error) {
 	b.mu.Lock()
 	original := b.original
 	b.mu.Unlock()
 	b.acquire()
 	signal := &b.byteCancel
-	buffered := &b.readBuf
-	source := component.AsyncSource{Cancel: signal, Close: func() {
-		buffered.close()
-		b.mu.Lock()
-		done := b.bodyDone
-		b.mu.Unlock()
-		if !done {
-			b.dispose(nil, errConnectionTerminated)
-		}
-		b.release()
-	}}
-	var ownedBuf [1]*component.Resource
+	source := component.AsyncSource{Cancel: signal, Close: b.hooks.byteSourceClose}
 	if original != nil {
-		ownedBuf[0] = original
-		source.Owned = ownedBuf[:]
-		source.ReadOwned = func(c *component.Caller, refs []*component.Resource, limit uint32) (*component.ReadCompletion, error) {
-			return c.AwaitSourceRead(b.ctx, refs[0], limit, func(c *component.Caller, r component.ReadResult, err error) (component.ReadResult, error) {
-				if err != nil {
-					if c.Context().Err() != nil {
-						return component.ReadResult{}, err
-					}
-					b.end(httpErr("connection-terminated"))
-					r = component.ReadResult{Closed: true}
-				}
-				if r.Closed {
-					b.end(nil)
-				}
-				return r, nil
-			})
-		}
+		b.ownedBuf[0] = original
+		source.Owned = b.ownedBuf[:1]
+		source.ReadOwned = b.hooks.byteSourceReadOwned
 	} else {
 		source.Prompt = true
-		source.ReadBytes = func(limit uint32) (component.ReadResult, bool, error) {
-			if result, ready := buffered.take(limit); ready {
-				return result, true, nil
-			}
-			b.mu.Lock()
-			reader, failure := b.reader, b.failure
-			b.mu.Unlock()
-			if reader == nil || failure != nil {
-				b.end(failure)
-				return component.ReadResult{Closed: true}, true, nil
-			}
-			if limit != 0 && b.ctx.Err() == nil {
-				if data, failed, ready := b.readSnapshot(reader); ready {
-					return buffered.deliver(data, failed != nil, limit), true, nil
-				}
-			}
-			return component.ReadResult{}, false, nil
-		}
-		source.Read = func(c *component.Caller, limit uint32) (*component.ReadCompletion, error) {
-			completion := component.NewReadCompletion()
-			if result, ready := buffered.take(limit); ready {
-				resolveReadyHTTPResult(completion, result)
-				return completion, nil
-			}
-			ctx := c.Context()
-			b.mu.Lock()
-			reader, failure := b.reader, b.failure
-			b.mu.Unlock()
-			if reader == nil || failure != nil {
-				b.end(failure)
-				completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return component.ReadResult{Closed: true}, nil })
-				return completion, nil
-			}
-			if limit != 0 && ctx.Err() == nil && b.ctx.Err() == nil {
-				if data, failed, ready := b.readSnapshot(reader); ready {
-					completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
-						return buffered.deliver(data, failed != nil, limit), nil
-					})
-					return completion, nil
-				}
-			}
-			b.acquire()
-			err := b.owner.worker(func() {
-				defer b.release()
-				b.readerMu.Lock()
-				defer b.readerMu.Unlock()
-				var buffer []byte
-				var data string
-				var n int
-				var err error
-				defer func() {
-					if recover() != nil {
-						err = httpErr("internal-error")
-						data = ""
-						n = 0
-					}
-					if n >= httpBorrowedMinBytes && buffer != nil {
-						resolveBorrowedHTTPRead(completion, buffered, b.owner.network.io, buffer, n, err != nil, limit)
-						return
-					}
-					if buffer != nil {
-						b.owner.network.io.releaseTransferBuffer(buffer)
-					}
-					if ctx.Err() != nil && len(data) == 0 {
-						completion.Cancelled()
-						return
-					}
-					closed := err != nil
-
-					completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
-						return buffered.deliver(data, closed, limit), nil
-					})
-				}()
-				if limit == 0 {
-					return
-				}
-				if err = ctx.Err(); err != nil {
-					return
-				}
-				if err = b.ctx.Err(); err != nil {
-					return
-				}
-				buffer = b.owner.network.io.acquireTransferBuffer(int(b.owner.network.io.config.MaxReadBytes))
-				readN, failed := b.readExternal(buffer[:len(buffer):len(buffer)])
-				if readN < 0 || readN > len(buffer) {
-					err = httpErr("internal-error")
-					return
-				}
-				n = readN
-				err = failed
-				if n == 0 && err == nil {
-					err = io.ErrNoProgress
-				}
-				if n > 0 && n < httpBorrowedMinBytes {
-					// Small batches keep the existing immutable string path without
-					// allocating lease state.
-					data = string(buffer[:n])
-				}
-			})
-			if err != nil {
-				b.release()
-				return nil, err
-			}
-			return completion, nil
-		}
+		source.ReadBytes = b.hooks.byteSourceReadBytes
+		source.Read = b.hooks.byteSourceRead
 	}
 	value, err := c.NewSource(t, source)
+	b.ownedBuf[0] = nil
 	if err != nil {
 		b.release()
 		return value, err
@@ -755,57 +950,68 @@ func (b *httpBody) byteSource(c *component.Caller, t component.ValueType) (compo
 	b.control(signal)
 	return value, nil
 }
-func (b *httpBody) trailerSource(c *component.Caller, t component.ValueType) (component.Value, error) {
-	b.acquire()
-	source := component.AsyncSource{Close: func() {
-		if !b.trailerResolved.Load() {
-			b.dispose(nil, errConnectionTerminated)
-		}
-		b.release()
-	}}
-	source.ReadReady = func(c *component.Caller, _ uint32) (component.ReadResult, bool, error) {
-		b.mu.Lock()
-		ready := b.bodyDone && (!b.hasTrailers || b.trailerReady)
-		b.mu.Unlock()
-		if !ready {
-			return component.ReadResult{}, false, nil
-		}
-		value, err := b.trailerResult(c, &b.trailerResolved)
-		if err != nil {
-			return component.ReadResult{}, true, err
-		}
-		b.trailerResultBuf[0] = value
-		return component.ReadResult{Values: b.trailerResultBuf[:1], Closed: true}, true, nil
+
+func (b *httpBody) resolveTrailerBuf(*component.Caller) (component.ReadResult, error) {
+	return component.ReadResult{Values: b.trailerResultBuf[:1], Closed: true}, nil
+}
+
+func (b *httpBody) trailerSourceClose() {
+	if !b.trailerResolved.Load() {
+		b.dispose(nil, errConnectionTerminated)
 	}
-	source.ReadOwned = func(c *component.Caller, refs []*component.Resource, _ uint32) (*component.ReadCompletion, error) {
-		completion := component.NewReadCompletion()
-		if doneChan, done := b.bodyDoneChan(); !done {
-			if err := c.WaitSignal(b.ctx, doneChan); err != nil {
-				if c.Context().Err() != nil {
-					completion.Cancelled()
-					return completion, nil
-				}
-				if b.ctx.Err() == nil {
-					return nil, err
-				}
-			}
-		}
-		if err := b.waitTrailers(c); err != nil {
+	b.release()
+}
+
+func (b *httpBody) trailerSourceReadReady(c *component.Caller, _ uint32) (component.ReadResult, bool, error) {
+	b.mu.Lock()
+	ready := b.bodyDone && (!b.hasTrailers || b.trailerReady)
+	b.mu.Unlock()
+	if !ready {
+		return component.ReadResult{}, false, nil
+	}
+	value, err := b.trailerResult(c, &b.trailerResolved)
+	if err != nil {
+		return component.ReadResult{}, true, err
+	}
+	b.trailerResultBuf[0] = value
+	return component.ReadResult{Values: b.trailerResultBuf[:1], Closed: true}, true, nil
+}
+
+func (b *httpBody) trailerSourceReadOwned(c *component.Caller, refs []*component.Resource, _ uint32) (*component.ReadCompletion, error) {
+	completion := component.NewReadCompletion()
+	if doneChan, done := b.bodyDoneChan(); !done {
+		if err := c.WaitSignal(b.waitContext(), doneChan); err != nil {
 			if c.Context().Err() != nil {
 				completion.Cancelled()
 				return completion, nil
 			}
-			return nil, err
+			if b.contextErr() == nil {
+				return nil, err
+			}
 		}
-		value, err := b.trailerResult(c, &b.trailerResolved)
-		if err != nil {
-			return nil, err
+	}
+	if err := b.waitTrailers(c); err != nil {
+		if c.Context().Err() != nil {
+			completion.Cancelled()
+			return completion, nil
 		}
-		b.trailerResultBuf[0] = value
-		completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
-			return component.ReadResult{Values: b.trailerResultBuf[:1], Closed: true}, nil
-		})
-		return completion, nil
+		return nil, err
+	}
+	value, err := b.trailerResult(c, &b.trailerResolved)
+	if err != nil {
+		return nil, err
+	}
+	b.trailerResultBuf[0] = value
+	completion.Resolve(b.hooks.trailerResolve)
+	return completion, nil
+}
+
+func (b *httpBody) trailerSource(c *component.Caller, t component.ValueType) (component.Value, error) {
+	b.acquire()
+	source := component.AsyncSource{
+		Close:     b.hooks.trailerSourceClose,
+		ReadReady: b.hooks.trailerSourceReady,
+		ReadOwned: b.hooks.trailerSourceOwned,
 	}
 	value, err := c.NewSource(t, source)
 	if err != nil {
@@ -825,7 +1031,7 @@ func (b *httpBody) trailerResult(c *component.Caller, resolved *atomic.Bool) (co
 	failure, fields := b.failure, b.trailersValue
 	// A parent context can cancel before the provider's close callback
 	// publishes the body failure. Cancellation cannot become a success.
-	if failure == nil && b.ctx.Err() != nil {
+	if failure == nil && b.contextErr() != nil {
 		failure = httpErr("connection-terminated")
 	}
 	b.mu.Unlock()
@@ -936,6 +1142,44 @@ func (b *httpBody) finishExternalRead(n, limit int, err error) (int, error) {
 	return n, err
 }
 
+func (b *httpBody) watchTrailersConsume(c *component.Caller, result component.ReadResult, err error) (*component.Value, error) {
+	var fields *host.HTTPFields
+	if err == nil {
+		if len(result.Values) != 1 {
+			err = wasm.ErrTrap
+		} else {
+			value := result.Values[0]
+			if value.Case == 1 {
+				err = &httpError{value: value.Elements[0]}
+			} else if value.Elements[0].Case == 1 {
+				var entry *httpEntry
+				entry, err = b.owner.take(c, value.Elements[0].Elements[0], "fields", false)
+				if err == nil {
+					entry.fields.Freeze()
+					fields = entry.fields
+				}
+			}
+		}
+	}
+	if err != nil {
+		err = httpTransportError(err, "connection-terminated")
+	}
+	b.finishTrailers(fields, err)
+	b.trailerObserved = true
+	return nil, nil
+}
+
+func (b *httpBody) watchTrailersStart(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
+	return c.AwaitRead(b.waitContext(), refs[0], 1, b.hooks.watchTrailersConsume)
+}
+
+func (b *httpBody) watchTrailersCleanup() {
+	if !b.trailerObserved {
+		b.finishTrailers(nil, errConnectionTerminated)
+	}
+	b.release()
+}
+
 // Observe trailers concurrently with the body. A producer can signal an error
 // before body EOF; that error must interrupt the transfer immediately.
 func (b *httpBody) watchTrailers(c *component.Caller) error {
@@ -947,40 +1191,11 @@ func (b *httpBody) watchTrailers(c *component.Caller) error {
 	}
 	b.acquire()
 	b.trailerObserved = false
-	owned := [1]*component.Resource{ref}
-	err := c.Schedule(component.AsyncWork{Prompt: true, Owned: owned[:], Start: func(c *component.Caller, refs []*component.Resource) (*component.HostCompletion, error) {
-		return c.AwaitRead(b.ctx, refs[0], 1, func(c *component.Caller, result component.ReadResult, err error) (*component.Value, error) {
-			var fields *host.HTTPFields
-			if err == nil {
-				if len(result.Values) != 1 {
-					err = wasm.ErrTrap
-				} else {
-					value := result.Values[0]
-					if value.Case == 1 {
-						err = &httpError{value: value.Elements[0]}
-					} else if value.Elements[0].Case == 1 {
-						var entry *httpEntry
-						entry, err = b.owner.take(c, value.Elements[0].Elements[0], "fields", false)
-						if err == nil {
-							entry.fields.Freeze()
-							fields = entry.fields
-						}
-					}
-				}
-			}
-			if err != nil {
-				err = httpTransportError(err, "connection-terminated")
-			}
-			b.finishTrailers(fields, err)
-			b.trailerObserved = true
-			return nil, nil
-		})
-	}, Cleanup: func() {
-		if !b.trailerObserved {
-			b.finishTrailers(nil, errConnectionTerminated)
-		}
-		b.release()
-	}})
+	b.ownedBuf[0] = ref
+	work := b.hooks.watchTrailersWork
+	work.Owned = b.ownedBuf[:1]
+	err := c.Schedule(work)
+	b.ownedBuf[0] = nil
 	if err != nil {
 		b.release()
 		return err
@@ -1023,8 +1238,8 @@ func (b *httpBody) waitTrailers(c *component.Caller) error {
 	if done == nil {
 		return nil
 	}
-	err := c.WaitSignal(b.ctx, done)
-	if c.Context().Err() == nil && b.ctx.Err() != nil {
+	err := c.WaitSignal(b.waitContext(), done)
+	if c.Context().Err() == nil && b.contextErr() != nil {
 		return nil
 	}
 	return err

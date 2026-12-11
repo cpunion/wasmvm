@@ -71,19 +71,27 @@ type AsyncSource struct {
 // Resolve's function runs inside the Store with a fresh Caller.
 type ReadCompletion struct {
 	completion *HostCompletion
+	inline     HostCompletion
 	lease      *ByteLease
+	result     Value
 	count      uint32
 	closed     bool
 	hasData    bool
 	unit       bool
 }
 
-func NewReadCompletion() *ReadCompletion { return &ReadCompletion{completion: NewHostCompletion()} }
+func NewReadCompletion() *ReadCompletion {
+	r := &ReadCompletion{}
+	r.completion = &r.inline
+	return r
+}
 
 // NewReadCompletionWithCleanup releases external batch leases after completion,
 // cancellation or abandonment, under the HostCompletion cleanup contract.
 func NewReadCompletionWithCleanup(cleanup func()) *ReadCompletion {
-	return &ReadCompletion{completion: NewHostCompletionWithCleanup(cleanup)}
+	r := &ReadCompletion{inline: HostCompletion{cleanup: cleanup}}
+	r.completion = &r.inline
+	return r
 }
 
 func (r *ReadCompletion) Resolve(fn func(*Caller) (ReadResult, error)) error {
@@ -127,7 +135,8 @@ func (r *ReadCompletion) encode(value ReadResult) (*Value, error) {
 	r.hasData = len(value.Values) != 0 || value.Bytes != "" || value.Lease != nil
 	if r.unit {
 		releaseByteLease(value.Lease)
-		return &Value{Bits: uint64(value.Count)}, nil
+		r.result = Value{Bits: uint64(value.Count)}
+		return &r.result, nil
 	}
 	kinds := 0
 	if value.Values != nil {
@@ -145,9 +154,11 @@ func (r *ReadCompletion) encode(value ReadResult) (*Value, error) {
 	}
 	if value.Lease != nil {
 		r.lease = value.Lease
-		return &Value{}, nil
+		r.result = Value{}
+		return &r.result, nil
 	}
-	return &Value{Elements: value.Values, Text: value.Bytes}, nil
+	r.result = Value{Elements: value.Values, Text: value.Bytes}
+	return &r.result, nil
 }
 func (r *ReadCompletion) Cancelled() error {
 	if r == nil || r.completion == nil {
@@ -184,21 +195,31 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 		return Value{}, err
 	}
 	source.Owned = nil
-	ends := new([2]asyncEnd)
+	ends := in.acquireEndPair()
 	var scope *namespace
 	if len(t.resources) == 0 {
 		if in.hostSourceScope == nil {
 			in.hostSourceScope = &namespace{handles: in.hostResources}
 		}
 		scope = in.hostSourceScope
+	} else if t.scope != nil {
+		if in.hostResourceScopes == nil {
+			in.hostResourceScopes = make(map[*namespace]*namespace, 4)
+		}
+		scope = in.hostResourceScopes[t.scope]
+		if scope == nil {
+			scope = &namespace{resources: t.resources, handles: in.hostResources}
+			in.hostResourceScopes[t.scope] = scope
+		}
 	} else {
 		scope = &namespace{resources: t.resources, handles: in.hostResources}
 	}
 	r, w, err := in.initEnds(ends, nil, scope, t.typ)
 	if err != nil {
+		in.releaseEndPair(ends)
 		return Value{}, err
 	}
-	state := &sourceState{source: source, in: in, values: n, bytes: bytes, writer: w, hasOwned: n != 0}
+	state := in.sourceStates.new(source, in, n, bytes, w)
 	if source.Cancel != nil {
 		if err := source.Cancel.attach(in.scheduler().wake); err != nil {
 			r.abort()
@@ -246,7 +267,7 @@ func (in *Instance) newSource(t ValueType, source AsyncSource) (Value, error) {
 		source.Cancel.mu.Lock()
 		requested := false
 		if !state.closed.Load() {
-			source.Cancel.cancel = func() { state.queue(true) }
+			source.Cancel.source = state
 			requested = source.Cancel.requested.Load()
 		}
 		source.Cancel.mu.Unlock()
@@ -290,7 +311,7 @@ func (c *Caller) newOwnedSource(t ValueType, source AsyncSource, returnOwned boo
 	if len(end.other.source.owned) == 0 {
 		return v, nil, nil
 	}
-	return v, append([]*Resource(nil), end.other.source.owned...), nil
+	return v, c.instance.refSlices.clone(end.other.source.owned), nil
 }
 func (in *Instance) NewSource(ctx context.Context, t ValueType, source AsyncSource) (v Value, err error) {
 	_, err = in.store.WithCallerCleanup(ctx, CallOptions{}, func(c *vm.Caller) (err error) {
@@ -319,8 +340,8 @@ func (w *asyncEnd) closeSource() {
 	if r := w.other; r != nil {
 		if job := r.sourceJob; job != nil {
 			job.cancelRequested = true
-			if job.host != nil && job.host.cancel != nil {
-				job.host.cancel()
+			if job.host != nil {
+				job.host.cancelHost()
 			}
 		}
 		r.other, w.other = nil, nil
@@ -329,8 +350,10 @@ func (w *asyncEnd) closeSource() {
 		}
 	}
 	if p := source.close(); p != nil {
+		w.markRetired()
 		panic(p)
 	}
+	w.markRetired()
 }
 
 func (in *Instance) tryImmediateSourceRead(c *vm.Caller, r, w *asyncEnd, b *guestBuffer, batch *model.Type) (bool, error) {
@@ -511,6 +534,34 @@ func (in *Instance) bufferType(element *model.Type) (*model.Type, error) {
 	return t, nil
 }
 
+type sourceStateAllocator struct {
+	block *[16]sourceState
+	next  uint8
+}
+
+func (a *sourceStateAllocator) new(source AsyncSource, in *Instance, values, bytes uint64, writer *asyncEnd) *sourceState {
+	var state *sourceState
+	if a.block == nil && a.next == 0 {
+		a.next = 16
+		state = &sourceState{}
+	} else {
+		if a.block == nil || a.next == uint8(len(a.block)) {
+			a.block = new([16]sourceState)
+			a.next = 0
+		}
+		state = &a.block[a.next]
+		a.next++
+	}
+	state.in = in
+	state.values, state.bytes = values, bytes
+	state.writer = writer
+	state.hasOwned = values != 0
+	state.source = source
+	return state
+}
+
+func (a *sourceStateAllocator) clear() { a.block, a.next = nil, 0 }
+
 type sourceState struct {
 	in                  *Instance
 	inlineOwned         [2]*Resource
@@ -569,7 +620,7 @@ func (s *sourceState) start(c *Caller, limit uint32) (*ReadCompletion, error) {
 	if s.source.ReadOwned != nil {
 		var owned []*Resource
 		if len(s.owned) != 0 {
-			owned = append([]*Resource(nil), s.owned...)
+			owned = s.in.refSlices.clone(s.owned)
 		}
 		return s.source.ReadOwned(c, owned, limit)
 	}

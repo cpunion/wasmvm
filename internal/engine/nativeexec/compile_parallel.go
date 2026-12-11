@@ -37,6 +37,13 @@ type compilationJob struct {
 	result  chan functionCompileResult
 }
 
+var compilerPool = sync.Pool{
+	New: func() any { return new(codegen.Compiler) },
+}
+
+const parallelInstructionThreshold = 512
+const parallelFunctionThreshold = 8
+
 // At most four bodies can be running or awaiting ordered publication. The ring
 // grants a new job only after the preceding result in that slot was consumed.
 // Persistent workers avoid per-function goroutines and all close paths join them.
@@ -50,7 +57,7 @@ type functionCompiler struct {
 	queued, taken int
 	jobs          chan compilationJob
 	results       []chan functionCompileResult
-	serial        codegen.Compiler
+	serial        *codegen.Compiler
 	joined        sync.WaitGroup
 	once          sync.Once
 }
@@ -65,13 +72,20 @@ func (p *functionCompiler) functionConfig(index int) codegen.Config {
 
 func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limits codegen.Limits, config codegen.Config, optional bool, wanted map[*slots.Function]bool) *functionCompiler {
 	p := &functionCompiler{ctx: ctx, functions: functions, limits: limits, config: config}
+	var totalInstrs int
 	for i, f := range functions {
 		if !optional || wanted[f] {
 			p.indices = append(p.indices, i)
+			if f != nil {
+				totalInstrs += len(f.Code)
+			}
 		}
 	}
 	workers := min(4, runtime.GOMAXPROCS(0), len(p.indices))
-	if workers <= 1 {
+	if workers <= 1 || (len(p.indices) < parallelFunctionThreshold && totalInstrs < parallelInstructionThreshold) {
+		if len(p.indices) != 0 {
+			p.serial = compilerPool.Get().(*codegen.Compiler)
+		}
 		return p
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
@@ -84,11 +98,12 @@ func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limit
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer p.joined.Done()
-			var compiler codegen.Compiler
+			compiler := compilerPool.Get().(*codegen.Compiler)
+			defer compilerPool.Put(compiler)
 			for job := range p.jobs {
 				bounded := p.limits
 				bounded.MaxCodeBytes = job.maximum
-				job.result <- compileFunction(p.ctx, &compiler, p.functions[job.index], bounded, p.functionConfig(job.index))
+				job.result <- compileFunction(p.ctx, compiler, p.functions[job.index], bounded, p.functionConfig(job.index))
 			}
 		}()
 	}
@@ -100,7 +115,7 @@ func (p *functionCompiler) next(maximum uint64) functionCompileResult {
 		p.taken++
 		bounded := p.limits
 		bounded.MaxCodeBytes = maximum
-		return compileFunction(p.ctx, &p.serial, p.functions[i], bounded, p.functionConfig(i))
+		return compileFunction(p.ctx, p.serial, p.functions[i], bounded, p.functionConfig(i))
 	}
 	for p.queued < len(p.indices) && p.queued-p.taken < len(p.results) {
 		slot := p.queued % len(p.results)
@@ -118,6 +133,10 @@ func (p *functionCompiler) close() {
 			p.cancel()
 			close(p.jobs)
 			p.joined.Wait()
+		}
+		if p.serial != nil {
+			compilerPool.Put(p.serial)
+			p.serial = nil
 		}
 	})
 }

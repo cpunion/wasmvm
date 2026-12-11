@@ -50,7 +50,9 @@ func integerModule(ctx context.Context, m *slots.Module) (bool, error) {
 				op >= 0x2c && op <= 0x37, op >= 0x3a && op <= 0x42,
 				op >= 0x45 && op <= 0x5a, op >= 0x67 && op <= 0x8a,
 				op == 0xa7 || op == 0xac || op == 0xad, op >= 0xc0 && op <= 0xc4,
-				op >= 0xd0 && op <= 0xd6, op >= 0xfc0008 && op <= 0xfc0011,
+				op >= 0xd0 && op <= 0xd6,
+				op >= 0xfb0000 && op <= 0xfb001e,
+				op >= 0xfc0008 && op <= 0xfc0011,
 				integerVectorOpcode(op),
 				op >= 0xfe0000 && op <= 0xfe0003, op >= 0xfe0010 && op <= 0xfe004e,
 				op >= slots.ControlBase && op <= slots.ControlBase+uint32(ir.IfNull):

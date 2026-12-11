@@ -7,12 +7,16 @@ import "github.com/cpunion/wasmvm/internal/component/model"
 // Binding stays lazy so unused types do not consume layout budgets or change
 // the ordering of cancellation, validation and resource effects.
 type ValuePlan struct {
-	typ     *model.Type
-	builder *Builder
-	layout  *Layout
+	typ          *model.Type
+	builder      *Builder
+	layout       *Layout
+	simpleScalar bool
 }
 
-func NewValuePlan(typ *model.Type) ValuePlan { return ValuePlan{typ: typ} }
+func NewValuePlan(typ *model.Type) ValuePlan {
+	simple := typ != nil && (scalarKind(typ.Kind) || typ.Kind == model.Flags || typ.Kind == model.Enum)
+	return ValuePlan{typ: typ, simpleScalar: simple}
+}
 
 func (p *ValuePlan) cached(c *Codec) *Layout {
 	if p.builder == c.Layouts {
@@ -49,8 +53,12 @@ func (p *ValuePlan) LiftFlat(c *Codec, slots []Slot) (Value, error) {
 }
 
 func (p *ValuePlan) validate(c *Codec, v Value) error {
-	if err := c.validateLayout(p.typ, v, 0, p.cached(c)); err != nil {
+	layout := p.cached(c)
+	if err := c.validateLayout(p.typ, v, 0, layout); err != nil {
 		return err
+	}
+	if layout != nil {
+		return nil
 	}
 	_, err := p.bind(c)
 	return err
@@ -62,6 +70,9 @@ func (p *ValuePlan) Clone(c *Codec, v Value) (Value, error) {
 	if err := p.validate(c, v); err != nil {
 		return Value{}, err
 	}
+	if p.simpleScalar {
+		return Value{Bits: v.Bits}, nil
+	}
 	return c.clone(p.typ, v)
 }
 
@@ -70,6 +81,9 @@ func (p *ValuePlan) Clone(c *Codec, v Value) (Value, error) {
 func (p *ValuePlan) CloneScratch(c *Codec, v Value, scratch *[]Value) (Value, error) {
 	if err := p.validate(c, v); err != nil {
 		return Value{}, err
+	}
+	if p.simpleScalar {
+		return Value{Bits: v.Bits}, nil
 	}
 	return c.copyValue(p.typ, v, true, scratch)
 }
@@ -80,6 +94,9 @@ func (p *ValuePlan) CloneScratch(c *Codec, v Value, scratch *[]Value) (Value, er
 func (p *ValuePlan) RetainBorrowed(c *Codec, v Value) error {
 	if err := p.validate(c, v); err != nil {
 		return err
+	}
+	if p.simpleScalar {
+		return nil
 	}
 	_, err := c.copyValue(p.typ, v, false, nil)
 	return err

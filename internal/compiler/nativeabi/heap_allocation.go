@@ -16,7 +16,7 @@ const (
 
 // Amortize host publication while retaining bounded reservation/rollback work.
 // Generated constructors still check their byte budget and every native poll.
-const HeapAllocationBatch = 256
+const HeapAllocationBatch = 2048
 
 // Acyclic, small constructor sequences avoid reserving the full loop batch.
 const HeapAllocationSmallBatch = 64

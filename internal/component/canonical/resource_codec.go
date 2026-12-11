@@ -88,7 +88,7 @@ func acceptResource(resources ResourceCodec, t *model.Type, v *Value, commit boo
 		}
 	case model.Variant, model.Option, model.Result:
 		if len(v.Elements) != 0 {
-			return acceptResource(resources, cases(t)[v.Case].Type, &v.Elements[0], commit)
+			return acceptResource(resources, variantCaseType(t, v.Case), &v.Elements[0], commit)
 		}
 	}
 	return nil
@@ -119,7 +119,7 @@ func VisitReferences(t *model.Type, v *Value, visit func(*Reference)) {
 		}
 	case model.Variant, model.Option, model.Result:
 		if len(v.Elements) != 0 {
-			VisitReferences(cases(t)[v.Case].Type, &v.Elements[0], visit)
+			VisitReferences(variantCaseType(t, v.Case), &v.Elements[0], visit)
 		}
 	}
 }

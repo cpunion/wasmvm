@@ -15,13 +15,14 @@ type AsyncHostFunction func(*Caller, []Value) (*HostCompletion, error)
 // Resolve and Cancelled may be called from another goroutine. Resource creation
 // and guest reentry belong in Resolve's function, where Caller is valid.
 type HostCompletion struct {
-	mu        sync.Mutex
-	state     uint8
-	published atomic.Bool
-	bound     bool
-	resolve   func(*Caller) (*Value, error)
-	wake      chan<- struct{}
-	cleanup   func()
+	mu          sync.Mutex
+	state       uint8
+	published   atomic.Bool
+	bound       bool
+	resolve     func(*Caller) (*Value, error)
+	pendingRead *pendingHostRead
+	wake        chan<- struct{}
+	cleanup     func()
 }
 
 func NewHostCompletion() *HostCompletion { return &HostCompletion{} }
@@ -74,6 +75,19 @@ func (p *HostCompletion) ResolveWithCleanup(fn func(*Caller) (*Value, error), cl
 	return nil
 }
 
+func (p *HostCompletion) resolveRead(r *pendingHostRead) error {
+	p.mu.Lock()
+	if p.state != 0 {
+		p.mu.Unlock()
+		return wasm.ErrClosed
+	}
+	p.pendingRead, p.state = r, 1
+	p.published.Store(true)
+	p.notify()
+	p.mu.Unlock()
+	return nil
+}
+
 // Cancelled acknowledges a cancellation request without publishing a result.
 func (p *HostCompletion) Cancelled() error {
 	if p == nil {
@@ -105,30 +119,38 @@ func (p *HostCompletion) ready() bool { return p.published.Load() }
 // admission it also subscribes before checking readiness, so a concurrent
 // producer either supplies the result here or sends the subscribed wake.
 func (p *HostCompletion) poll(wake chan<- struct{}, bind bool) (resolve func(*Caller) (*Value, error), cancelled, ready bool, err error) {
+	resolve, pendingRead, cancelled, ready, err := p.pollResult(wake, bind)
+	if resolve == nil && pendingRead != nil {
+		resolve = pendingRead.complete
+	}
+	return resolve, cancelled, ready, err
+}
+
+func (p *HostCompletion) pollResult(wake chan<- struct{}, bind bool) (resolve func(*Caller) (*Value, error), pendingRead *pendingHostRead, cancelled, ready bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if bind {
 		if p.bound || p.state == 3 {
-			return nil, false, false, vm.ErrType
+			return nil, nil, false, false, vm.ErrType
 		}
 		p.bound, p.wake = true, wake
 	}
 	if !p.bound {
-		return nil, false, false, vm.ErrType
+		return nil, nil, false, false, vm.ErrType
 	}
 	if p.state != 1 && p.state != 2 {
-		return nil, false, false, nil
+		return nil, nil, false, false, nil
 	}
-	resolve, cancelled = p.resolve, p.state == 2
-	p.resolve, p.state, p.wake = nil, 3, nil
+	resolve, pendingRead, cancelled = p.resolve, p.pendingRead, p.state == 2
+	p.resolve, p.pendingRead, p.state, p.wake = nil, nil, 3, nil
 	p.published.Store(false)
-	return resolve, cancelled, true, nil
+	return resolve, pendingRead, cancelled, true, nil
 }
 func (p *HostCompletion) close() {
 	p.mu.Lock()
 	cleanup := p.cleanup
 	p.cleanup = nil
-	p.resolve, p.state, p.wake = nil, 3, nil
+	p.resolve, p.pendingRead, p.state, p.wake = nil, nil, 3, nil
 	p.published.Store(false)
 	p.mu.Unlock()
 	if cleanup != nil {

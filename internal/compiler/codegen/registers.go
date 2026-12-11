@@ -18,15 +18,25 @@ func (e *functionEmitter) prepareRegisters(plans ...map[int]memoryRegion) {
 	e.allocateRegisters(Config{}, regions)
 }
 
+var (
+	amd64IntRegisterPool       = [...]byte{3, 12, 13, 14, 15, 9, 10, 11}
+	amd64IntMemoryRegisterPool = [...]byte{3, 12, 13, 14, 15, 9}
+	arm64IntRegisterPool       = [...]byte{19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 1, 2, 3, 4, 5, 6, 7, 8}
+)
+
 // Mutable slots and leaf expressions share the target inventory. Planned
 // immutable constants and runtime metadata reserve disjoint ARM caller registers.
 func (e *functionEmitter) integerRegisterPool() []byte {
-	pool := []byte{3, 12, 13, 14, 15, 9, 10, 11}
-	if e.usesMemory {
-		pool = pool[:6]
-	}
+	var base []byte
 	if e.a.arch == "arm64" {
-		pool = []byte{19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 1, 2, 3, 4, 5, 6, 7, 8}
+		base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+	} else if e.usesMemory {
+		base = amd64IntMemoryRegisterPool[:len(amd64IntMemoryRegisterPool):len(amd64IntMemoryRegisterPool)]
+	} else {
+		base = amd64IntRegisterPool[:len(amd64IntRegisterPool):len(amd64IntRegisterPool)]
+	}
+	if !e.frameRegisters && len(e.constantRegisters) == 0 && len(e.runtimeRegisters) == 0 && len(e.heapCaches) == 0 {
+		return base
 	}
 	var used [32]bool
 	if e.frameRegisters {
@@ -42,8 +52,8 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 	for _, cache := range e.heapCaches {
 		used[cache.key], used[cache.address] = true, true
 	}
-	free := pool[:0]
-	for _, r := range pool {
+	free := make([]byte, 0, len(base))
+	for _, r := range base {
 		if !used[r] {
 			free = append(free, r)
 		}

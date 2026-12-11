@@ -15,6 +15,9 @@ type callWorkspace struct {
 func (op *operation) acquireWorkspace(limits execute.Limits) (*callWorkspace, error) {
 	s := op.store
 	if op.depth == 1 {
+		if op.workspace != nil {
+			return op.workspace, nil
+		}
 		s.mu.Lock()
 		w := s.workspace
 		if w != nil {
@@ -27,13 +30,20 @@ func (op *operation) acquireWorkspace(limits execute.Limits) (*callWorkspace, er
 				err = w.execution.Rebind(op.ctx, limits, op.options.Metered, op.fuel)
 			}
 			if err == nil {
-				w.execution.SetCancellationFlag(op.cancellationFlag())
+				flag := op.cancellationFlag()
+				w.execution.SetCancellationFlag(flag)
+				if w.native != nil {
+					w.native.SetCancellationFlag(flag)
+				}
 				op.frames = append(op.frames, w.execution)
 			}
 			s.mu.Unlock()
 			if err != nil {
 				w.execution.Close()
 				return nil, err
+			}
+			if op.ownedWorkspace {
+				op.workspace = w
 			}
 			return w, nil
 		}
@@ -46,11 +56,15 @@ func (op *operation) acquireWorkspace(limits execute.Limits) (*callWorkspace, er
 		if err != nil {
 			return nil, err
 		}
+		backend.SetCancellationFlag(op.cancellationFlag())
 		w.native, config.Backend = backend, backend
 	}
 	w.execution = execute.New(s.state, op.ctx, config)
 	w.execution.SetCancellationFlag(op.cancellationFlag())
 	op.addFrame(w.execution)
+	if op.depth == 1 && op.ownedWorkspace {
+		op.workspace = w
+	}
 	return w, nil
 }
 

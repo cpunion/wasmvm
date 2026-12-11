@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"net/url"
 	"sort"
 	"strconv"
@@ -196,13 +197,27 @@ func (p *HTTP) fieldsFromHeader(header http.Header) (*host.HTTPFields, error) {
 	return host.NewHTTPFields(p.fields, fields, true)
 }
 func httpHeader(fields *host.HTTPFields) http.Header {
-	if fields == nil || fields.Len() == 0 {
+	if fields == nil {
 		return http.Header{}
 	}
-	out := make(http.Header, fields.Len())
-	fields.ForEach(func(field host.HTTPField) {
-		out.Add(field.Name, field.Value)
-	})
+	var stack [8]host.HTTPField
+	entries := fields.AppendEntries(stack[:0])
+	if len(entries) == 0 {
+		return http.Header{}
+	}
+	out := make(http.Header, len(entries))
+	vals := make([]string, len(entries))
+	i := 0
+	for _, field := range entries {
+		key := textproto.CanonicalMIMEHeaderKey(field.Name)
+		if existing, ok := out[key]; ok {
+			out[key] = append(existing, field.Value)
+			continue
+		}
+		vals[i] = field.Value
+		out[key] = vals[i : i+1 : i+1]
+		i++
+	}
 	return out
 }
 func httpContentLength(fields *host.HTTPFields) (*uint64, error) {

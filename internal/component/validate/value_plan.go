@@ -14,7 +14,7 @@ type comparisonKey struct {
 	budget      uint32
 }
 
-type comparisonNominal struct{ left, right uint64 }
+type comparisonNominal struct{ Left, Right uint64 }
 
 // ValueComparison is an immutable resource-aware comparison program. The
 // original comparator compiles the reachable ordered nominal obligations and
@@ -28,19 +28,27 @@ type ValueComparison struct {
 
 func (p *ValueComparison) HasResources() bool { return len(p.nominal) != 0 }
 
+// Nominals returns the ordered nominal resource-ID obligations to verify.
+func (p *ValueComparison) Nominals() []comparisonNominal { return p.nominal }
+
+// Outcome returns the structural comparison result after nominal checks pass.
+func (p *ValueComparison) Outcome() (bool, error) {
+	if p.limited {
+		return false, limit("type comparison")
+	}
+	return p.equal, nil
+}
+
 // Match checks every current nominal identity, including repeats before a
 // memoized graph edge. A missing resolver means unresolved identities. Only
 // immutable structural work is reused; no runtime identity result is cached.
 func (p *ValueComparison) Match(resources func(uint64, uint64) bool) (bool, error) {
 	for _, pair := range p.nominal {
-		if resources == nil || !resources(pair.left, pair.right) {
+		if resources == nil || !resources(pair.Left, pair.Right) {
 			return false, nil
 		}
 	}
-	if p.limited {
-		return false, limit("type comparison")
-	}
-	return p.equal, nil
+	return p.Outcome()
 }
 
 // ValueComparisons owns bounded programs for immutable resolved graphs. Its
@@ -49,6 +57,8 @@ func (p *ValueComparison) Match(resources func(uint64, uint64) bool) (bool, erro
 type ValueComparisons struct {
 	lastKey comparisonKey
 	last    *ValueComparison
+	prevKey comparisonKey
+	prev    *ValueComparison
 	entries map[comparisonKey]*ValueComparison
 	nominal uint32
 }
@@ -61,7 +71,13 @@ func (c *ValueComparisons) Get(a, b *model.Type, budget uint32) *ValueComparison
 	if c.last != nil && c.lastKey == key {
 		return c.last
 	}
+	if c.prev != nil && c.prevKey == key {
+		c.prevKey, c.lastKey = c.lastKey, c.prevKey
+		c.prev, c.last = c.last, c.prev
+		return c.last
+	}
 	if plan := c.entries[key]; plan != nil {
+		c.prevKey, c.prev = c.lastKey, c.last
 		c.lastKey, c.last = key, plan
 		return plan
 	}
@@ -85,6 +101,7 @@ func (c *ValueComparisons) compile(key comparisonKey) *ValueComparison {
 	}
 	c.entries[key] = plan
 	c.nominal += uint32(len(b.nominal))
+	c.prevKey, c.prev = c.lastKey, c.last
 	c.lastKey, c.last = key, plan
 	return plan
 }

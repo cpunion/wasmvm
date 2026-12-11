@@ -27,6 +27,7 @@ type memoryRegion struct {
 	predicate *loopPredicate
 	operands  map[int]memoryOperand
 	cache     *loopMemoryValue
+	globals   *loopGlobals
 	scales    map[int]byte
 	atomics   map[int]provenAtomic
 }
@@ -251,9 +252,9 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 		_, address := r.addresses[pc]
 		// Every remapped access must reach memoryAt; earlier copy/vector
 		// selection cannot consume it using the original address operand.
-		if guard || address || r.elided[pc] || e.isRegionAtomic(in) {
+		if guard || address || r.elided[pc] || e.isRegionAtomic(in) || in.Op == 0x23 || in.Op == 0x24 {
 			boundaries = append(boundaries, pc)
-			if e.isRegionAtomic(in) {
+			if e.isRegionAtomic(in) || in.Op == 0x23 || in.Op == 0x24 {
 				boundaries = append(boundaries, pc+1)
 			}
 		}
@@ -303,6 +304,10 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			e.memoryAt(in, true, address.offset, r.operands[pc])
 			continue
 		}
+		if end, ok := e.reassociateVectorAdd(pc, start, end, r, out); ok {
+			pc = end
+			continue
+		}
 		if end, ok := e.combinePlain(pc, start, out); ok {
 			pc = end
 			continue
@@ -319,6 +324,28 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 		if r.heap != nil && e.heapInstruction(in) {
 			out.NativeHeap++
 			continue
+		}
+		if in.Op == 0x23 || in.Op == 0x24 {
+			if offset, _, ok := globalCell(e.f, in, e.config); ok {
+				if g := r.globals.at(offset); g != nil {
+					if in.Op == 0x23 {
+						e.emitLoopGlobalGet(in, g)
+					} else {
+						e.emitLoopGlobalSet(in, g)
+					}
+					out.NativeGlobals++
+					continue
+				}
+				if e.globalInstruction(in, e.config) {
+					out.NativeGlobals++
+					continue
+				}
+			}
+		}
+		if r.globals != nil {
+			in.A = r.globals.forwardOperand(pc, in.A)
+			in.B = r.globals.forwardOperand(pc, in.B)
+			in.C = r.globals.forwardOperand(pc, in.C)
 		}
 		e.plain(in, r.proven[pc])
 	}

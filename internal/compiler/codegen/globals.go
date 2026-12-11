@@ -102,12 +102,16 @@ func (e *functionEmitter) globalInstruction(in slots.Instruction, config Config)
 		return true
 	}
 	base := e.runtimeBase(offset)
+	srcSlot := in.A
+	if in.Op == 0x24 {
+		srcSlot = e.frameRead(in.A)
+	}
 	if typ == wasm.V128 {
 		reg := byte(0)
 		if in.Op == 0x23 {
 			reg = e.vectorDestination(in.Dst)
 		} else {
-			reg = e.vectorOperand(in.A, 0)
+			reg = e.vectorOperand(srcSlot, 0)
 		}
 		if e.a.arch == "arm64" {
 			op := uint32(0x3dc00000) // ldr q, [cell]
@@ -134,7 +138,7 @@ func (e *functionEmitter) globalInstruction(in slots.Instruction, config Config)
 	if e.unmetered {
 		slot := in.Dst
 		if in.Op == 0x24 {
-			slot = in.A
+			slot = srcSlot
 		}
 		if r, ok := e.floatRegisters[slot]; ok {
 			e.globalRegisterMemory(r, base, in.Op == 0x24, typ)
@@ -154,10 +158,10 @@ func (e *functionEmitter) globalInstruction(in slots.Instruction, config Config)
 			e.slotStore(in.Dst, 0, true)
 		}
 	} else {
-		e.slotLoad(in.A, 0, false, true)
+		e.slotLoad(srcSlot, 0, false, true)
 		e.globalWordStore(0)
 		if !e.unmetered {
-			e.slotLoad(in.A, 0, true, true)
+			e.slotLoad(srcSlot, 0, true, true)
 			e.globalWordStore(8)
 		}
 	}

@@ -106,6 +106,11 @@ func CompileUnmeteredFunction(arch string, f *slots.Function, limits Limits) (*C
 type Config struct {
 	Unmetered          bool
 	MemoryMinimumPages uint32
+	// MemoryMaximumPages records a bounded declared maximum for memory 0 when
+	// MemoryHasMax is true (default 64-KiB memory32). Growth exceeding this
+	// declared limit is spec-guaranteed to fail without host side effects.
+	MemoryHasMax       bool
+	MemoryMaximumPages uint32
 	// MemoryPageSizes follows memory index order; nil means default 64-KiB pages.
 	MemoryPageSizes []uint64
 	X86Features     X86Features
@@ -291,7 +296,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		a.labels = make([]int, 1, len(f.Code)+8)
 		pcs = make([]int, len(f.Code))
 	}
-	e := functionEmitter{a: &a, f: f, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
+	e := functionEmitter{a: &a, f: f, config: config, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
 	e.frameRegisters = config.NativeFrameRegisters
 	e.nativeFunction = config.NativeFunction
 	e.nativeCallLimits = config.NativeCallLimits
@@ -472,6 +477,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				e.branchCondition(in.A, edge.header, edge.yes)
 			}
 			e.frameAliases = nil
+			if edge.exitLabel != 0 {
+				a.mark(edge.exitLabel)
+			}
 			e.materializeFrameSnapshot(edge.snapshot, true, !edge.yes)
 			restoreMemory := edge.restoreMemory || e.loopBorrowedMemoryLength()
 			savedCallRegs := edge.snapshot != nil && edge.snapshot.savedCallRegs
@@ -615,6 +623,36 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			out.NativeBulk++
 		case op == 0x40:
 			out.MemoryGrows++
+			if unmetered && config.MemoryHasMax && config.MemoryMaximumPages <= 65536 && !e.memoryViews && !e.sharedDefaultMemory && src.Wasm.A == 0 && pageSize == 65536 && int(in.A) < len(f.Slots) && f.Slots[in.A] == wasm.I32 {
+				// Any growth exceeding the module's declared maximum is guaranteed
+				// by the Wasm specification to fail and return -1 with no effect.
+				slow, done := a.label(), a.label()
+				e.slotLoad(in.A, 0, false, false) // x9/eax = zero-extended uint32 delta
+				if arch == "arm64" {
+					a.word(0xd350fc00 | 17<<5 | 10) // lsr x10, x17, #16
+					a.word(0x8b09014a)              // add x10, x10, x9
+					e.constant(0, uint64(config.MemoryMaximumPages)+1)
+					a.word(0xeb09015f) // cmp x10, x9
+					e.branch(slow, "lo")
+				} else {
+					a.bytes(0x4c, 0x89, 0xda)       // mov rdx, r11
+					a.bytes(0x48, 0xc1, 0xea, 0x10) // shr rdx, 16
+					a.bytes(0x48, 0x01, 0xc2)       // add rdx, rax
+					e.constant(1, uint64(config.MemoryMaximumPages)+1)
+					a.bytes(0x48, 0x39, 0xca) // cmp rdx, rcx
+					e.branch(slow, "lo")
+				}
+				if in.Dst != slots.NoSlot {
+					e.constant(0, 0xffffffff)
+					e.slotStore(in.Dst, 0, false)
+				}
+				a.branch(done, false, 0)
+				a.mark(slow)
+				e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+				e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
+				a.mark(done)
+				continue
+			}
 			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
 			e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 		case op == 0x12 || op == 0x13 || op == 0x15:
@@ -679,7 +717,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.interrupt(uint32(pc))
 			e.edge(f.Code[pc].Extra, pcs, -1)
 		} else {
-			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) {
+			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) && !((f.Code[pc].Op == 0x23 || f.Code[pc].Op == 0x24) && e.globalInstruction(f.Code[pc], config)) {
 				e.plain(f.Code[pc], false)
 			}
 			a.branch(e.targetPC(pcs, pc+1), false, 0)

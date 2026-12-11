@@ -52,17 +52,18 @@ type Continuation struct {
 }
 
 func (op *operation) newContinuation(work *callWorkspace, result []wasm.ValueType) *Continuation {
+	s := op.store
 	var call *Continuation
-	if op.contBlock == nil && op.nextCont == 0 {
+	if s.contBlock == nil && s.nextCont == 0 {
 		call = &Continuation{}
-		op.nextCont = 2
+		s.nextCont = 16
 	} else {
-		if op.contBlock == nil || op.nextCont == uint8(len(op.contBlock)) {
-			op.contBlock = new([2]Continuation)
-			op.nextCont = 0
+		if s.contBlock == nil || s.nextCont == uint8(len(s.contBlock)) {
+			s.contBlock = new([16]Continuation)
+			s.nextCont = 0
 		}
-		call = &op.contBlock[op.nextCont]
-		op.nextCont++
+		call = &s.contBlock[s.nextCont]
+		s.nextCont++
 	}
 	call.op = op
 	call.work = work
@@ -116,6 +117,9 @@ func (op *operation) addFrame(e *execute.Execution) {
 
 func (op *operation) executionLimits(except *execute.Execution) (execute.Limits, error) {
 	limits := op.store.config.Execution
+	if len(op.frames) == 1 && op.frames[0] == except {
+		return limits, nil
+	}
 	for _, frame := range op.frames {
 		if frame == except {
 			continue
@@ -150,9 +154,15 @@ func (c *Caller) Start(fn Extern, args []Value) (*Continuation, error) {
 		return nil, ErrReference
 	}
 	var rawBuf [16]value.Value
-	s.mu.Lock()
-	raw, err := s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
-	s.mu.Unlock()
+	var raw []value.Value
+	var err error
+	if typesHaveReference(f.Signature.Params) {
+		s.mu.Lock()
+		raw, err = s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
+		s.mu.Unlock()
+	} else {
+		raw, err = s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -303,9 +313,13 @@ func (c *Caller) Poll(call *Continuation) (result CallResult, done bool, err err
 		switch e.Run() {
 		case execute.Done:
 			op.fuel = e.Fuel()
-			s.mu.Lock()
-			result.Values, err = s.encodeValuesIntoLocked(e.Results(), call.result, call.resultBuf[:0])
-			s.mu.Unlock()
+			if typesHaveReference(call.result) {
+				s.mu.Lock()
+				result.Values, err = s.encodeValuesIntoLocked(e.Results(), call.result, call.resultBuf[:0])
+				s.mu.Unlock()
+			} else {
+				result.Values, err = s.encodeValuesIntoLocked(e.Results(), call.result, call.resultBuf[:0])
+			}
 			result.FuelRemaining = op.fuel
 			if err != nil {
 				return result, false, err
@@ -321,18 +335,18 @@ func (c *Caller) Poll(call *Continuation) (result CallResult, done bool, err err
 		case execute.HostRequest:
 			op.fuel = e.Fuel()
 			request := e.Host()
-			if host, ok := request.Function.Host.(BorrowedSuspendableScalarHostFunction); ok {
+			switch host := request.Function.Host.(type) {
+			case BorrowedScalarHostFunction:
+				var values []value.Value
+				values, err = op.hostBorrowedScalar(request, request.Caller, host)
+				e.SetFuel(op.fuel)
+				if err = e.ResumeHost(values, err); err != nil {
+					return result, false, op.guestError(err)
+				}
+			case BorrowedSuspendableScalarHostFunction:
 				var raw []value.Value
 				var step HostResult
-				step, err = call.resumeHost(nil, func(current *Caller) (HostResult, error) {
-					signature := FunctionType(request.Function.Signature)
-					words := borrowedScalarStack(request.Args, signature)
-					pending, failed := host(current, words)
-					if pending == nil && failed == nil {
-						raw = scalarResults(request.Args, words, signature.Results)
-					}
-					return HostResult{Pending: pending}, failed
-				})
+				step, raw, err = call.resumeBorrowedSuspendableScalar(request, host)
 				if step.Pending != nil && err == nil {
 					call.pending = step.Pending
 					complete = true
@@ -344,7 +358,7 @@ func (c *Caller) Poll(call *Continuation) (result CallResult, done bool, err err
 				if err = call.resumeRaw(raw, err); err != nil {
 					return result, false, err
 				}
-			} else if host, ok := request.Function.Host.(SuspendableHostFunction); ok {
+			case SuspendableHostFunction:
 				var step HostResult
 				step, err = call.resumeHost(request, func(current *Caller) (HostResult, error) { return host(current, call.args) })
 				if step.Pending != nil && err == nil {
@@ -355,7 +369,7 @@ func (c *Caller) Poll(call *Continuation) (result CallResult, done bool, err err
 				if err = call.resumeValues(step.Values, err); err != nil {
 					return result, false, err
 				}
-			} else {
+			default:
 				var values []value.Value
 				values, err = op.host(request, request.Caller)
 				e.SetFuel(op.fuel)
@@ -367,6 +381,45 @@ func (c *Caller) Poll(call *Continuation) (result CallResult, done bool, err err
 			return result, false, ErrType
 		}
 	}
+}
+
+func (call *Continuation) resumeBorrowedSuspendableScalar(request *execute.HostCall, host BorrowedSuspendableScalarHostFunction) (step HostResult, raw []value.Value, err error) {
+	op := call.op
+	caller := op.newCaller(request.Caller)
+	guard := caller.callerState
+	panicked := true
+	deactivated := false
+	defer func() {
+		if panicked {
+			op.cancel()
+		}
+		if !deactivated {
+			guard.mu.Lock()
+			guard.active = false
+			guard.mu.Unlock()
+		}
+		if len(guard.temporary) != 0 {
+			call.temporary = append(call.temporary, guard.temporary...)
+		}
+	}()
+	signature := FunctionType(request.Function.Signature)
+	words := borrowedScalarStack(request.Args, signature)
+	pending, failed := host(caller, words)
+	panicked = false
+	if pending != nil {
+		if pending.Ready == nil || pending.Resume == nil {
+			return HostResult{}, nil, ErrType
+		}
+		return HostResult{Pending: pending}, nil, failed
+	}
+	if failed == nil {
+		guard.mu.Lock()
+		guard.active = false
+		guard.mu.Unlock()
+		deactivated = true
+		raw = scalarResults(request.Args, words, signature.Results)
+	}
+	return HostResult{}, raw, failed
 }
 
 func (call *Continuation) resumeHost(request *execute.HostCall, fn func(*Caller) (HostResult, error)) (step HostResult, err error) {
@@ -390,7 +443,9 @@ func (call *Continuation) resumeHost(request *execute.HostCall, fn func(*Caller)
 		guard.mu.Lock()
 		guard.active = false
 		guard.mu.Unlock()
-		call.temporary = append(call.temporary, guard.temporary...)
+		if len(guard.temporary) != 0 {
+			call.temporary = append(call.temporary, guard.temporary...)
+		}
 	}()
 	step, err = fn(caller)
 	panicked = false
@@ -406,9 +461,14 @@ func (call *Continuation) resumeValues(values []Value, failed error) error {
 	var raw []value.Value
 	err := failed
 	if err == nil {
-		s.mu.Lock()
-		raw, err = s.decodeValuesIntoLocked(values, call.work.execution.Host().Function.Signature.Results, rawBuf[:0])
-		s.mu.Unlock()
+		results := call.work.execution.Host().Function.Signature.Results
+		if typesHaveReference(results) {
+			s.mu.Lock()
+			raw, err = s.decodeValuesIntoLocked(values, results, rawBuf[:0])
+			s.mu.Unlock()
+		} else {
+			raw, err = s.decodeValuesIntoLocked(values, results, rawBuf[:0])
+		}
 	} else {
 		err = op.hostError(err)
 	}
@@ -419,16 +479,18 @@ func (call *Continuation) resumeValues(values []Value, failed error) error {
 // resuming the same execution, fuel, cancellation and temporary-root protocol.
 func (call *Continuation) resumeRaw(raw []value.Value, err error) error {
 	op := call.op
-	defer func() {
-		for _, v := range call.args {
-			v.Release()
-		}
-		call.args = nil
-		for _, v := range call.temporary {
-			v.Release()
-		}
-		call.temporary = nil
-	}()
+	if len(call.args) != 0 || len(call.temporary) != 0 {
+		defer func() {
+			for _, v := range call.args {
+				v.Release()
+			}
+			call.args = nil
+			for _, v := range call.temporary {
+				v.Release()
+			}
+			call.temporary = nil
+		}()
+	}
 	if err == nil {
 		err = op.ctx.Err()
 	}

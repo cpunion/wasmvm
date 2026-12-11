@@ -1,7 +1,7 @@
 [
   {
     "name": "core",
-    "packages": "./internal/binary ./internal/core/constant ./internal/core/decode ./internal/core/module ./internal/core/validate ./internal/compiler/lower ./internal/compiler/slots ./internal/engine/execute ./pkg/wasm",
+    "packages": "./internal/engine/execute",
     "inputs": "core2 core3 core_extensions"
   },
   {
@@ -16,13 +16,13 @@
   },
   {
     "name": "legacy",
-    "packages": "./pkg/wasi/preview1 ./pkg/wasi/threads ./internal/bench/service",
+    "packages": "./pkg/wasi/preview1 ./pkg/wasi/threads ./internal/bench/service ./internal/binary ./internal/core/constant ./internal/core/module ./pkg/wasm",
     "inputs": "preview1 wasi_threads"
   },
   {
     "name": "threads",
-    "packages": "./internal/compat",
-    "inputs": ""
+    "packages": "./internal/compat ./internal/core/decode ./internal/core/validate ./internal/compiler/lower ./internal/compiler/slots",
+    "inputs": "core2 core3 core_extensions"
   },
   {
     "name": "http",

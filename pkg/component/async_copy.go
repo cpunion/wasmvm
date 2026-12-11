@@ -116,7 +116,7 @@ func copyGuestBuffers(c *vm.Caller, src, dst *guestBuffer, count uint32) (err er
 		var values Value
 		values, err = read.LoadBuffer(src.typ, src.ptr, uint64(count))
 		if err == nil {
-			write, err = dst.storeCodec(c, values, frame.aux())
+			write, err = dst.storeCodecOwned(c, values, frame.aux(), true)
 		}
 	}
 	if err != nil {
@@ -139,6 +139,10 @@ func (b *guestBuffer) store(c *vm.Caller, values Value) (*canonical.Codec, error
 }
 
 func (b *guestBuffer) storeCodec(c *vm.Caller, values Value, scratch *resourceCodecState) (*canonical.Codec, error) {
+	return b.storeCodecOwned(c, values, scratch, false)
+}
+
+func (b *guestBuffer) storeCodecOwned(c *vm.Caller, values Value, scratch *resourceCodecState, freshOwned bool) (*canonical.Codec, error) {
 	if b.hooks != nil && b.hooks.check != nil {
 		data := values.Text
 		if values.Elements != nil {
@@ -189,9 +193,17 @@ func (b *guestBuffer) storeCodec(c *vm.Caller, values Value, scratch *resourceCo
 				values.Elements = append(append([]Value(nil), b.data.Elements...), values.Elements...)
 			}
 		}
-		b.data, err = codec.Clone(b.batch, values)
-		if err == nil {
-			err = codec.AcceptResult(b.batch, &b.data)
+		if freshOwned {
+			err = codec.Retain(b.batch, values)
+			if err == nil {
+				b.data = values
+				err = codec.AcceptResult(b.batch, &b.data)
+			}
+		} else {
+			b.data, err = codec.Clone(b.batch, values)
+			if err == nil {
+				err = codec.AcceptResult(b.batch, &b.data)
+			}
 		}
 	}
 	return codec, err

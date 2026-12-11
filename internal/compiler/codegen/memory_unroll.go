@@ -170,6 +170,39 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 	return &memoryUnroll{current.local, bound.local, bound.bias, copies, exit, backYes, keepPredicate}
 }
 
+func (e *functionEmitter) emitMemoryUnrollCheck(u *memoryUnroll, target int, branchIfEnough bool) {
+	if u.bound == slots.NoSlot {
+		e.constant(0, uint64(u.constant))
+	} else {
+		e.slotLoad(u.bound, 0, false, false)
+	}
+	e.slotLoad(u.cursor, 1, false, false)
+	e.compare(false)
+	if branchIfEnough {
+		skip := e.a.label()
+		e.branch(skip, "lo")
+		if e.a.arch == "arm64" {
+			e.a.word(0x4b0a0129) // sub w9, bound, cursor
+		} else {
+			e.a.bytes(0x29, 0xc8) // sub eax, ecx
+		}
+		e.constant(1, uint64(u.copies))
+		e.compare(false)
+		e.branch(target, "hs")
+		e.a.mark(skip)
+		return
+	}
+	e.branch(target, "lo") // Reject unsigned wrap before subtracting the cursor.
+	if e.a.arch == "arm64" {
+		e.a.word(0x4b0a0129) // sub w9, bound, cursor
+	} else {
+		e.a.bytes(0x29, 0xc8) // sub eax, ecx
+	}
+	e.constant(1, uint64(u.copies))
+	e.compare(false)
+	e.branch(target, "lo")
+}
+
 func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int, out *CompiledFunction) {
 	u := r.unroll
 	cold := e.a.label()
@@ -178,33 +211,36 @@ func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int,
 	if start%256 != 0 {
 		e.interrupt(uint32(start))
 	}
-	if u.bound == slots.NoSlot {
-		e.constant(0, uint64(u.constant))
-	} else {
-		e.slotLoad(u.bound, 0, false, false)
-	}
-	e.slotLoad(u.cursor, 1, false, false)
-	e.compare(false)
-	e.branch(cold, "lo") // Reject unsigned wrap before subtracting the cursor.
-	if e.a.arch == "arm64" {
-		e.a.word(0x4b0a0129) // sub w9, bound, cursor
-	} else {
-		e.a.bytes(0x29, 0xc8) // sub eax, ecx
-	}
-	e.constant(1, uint64(u.copies))
-	e.compare(false)
-	e.branch(cold, "lo")
+	e.emitMemoryUnrollCheck(u, cold, false)
 	previous := e.currentRegisterPlan()
-	if plan := e.loopRegisterPlan(start, r); plan != nil {
+	plan := e.loopRegisterPlan(start, r)
+	savedCallRegs := e.usesLoopCallRegisters(plan)
+	if savedCallRegs {
+		e.saveLoopCallRegisters()
+	}
+	if plan != nil {
 		e.transitionRegisters(plan)
 		out.RegisterRegions++
 	}
+	restoreMemory := e.loopBorrowedMemoryLength()
+	warm := r
+	if values := e.loopValueVersions(start, r); values != nil {
+		if coalesced, entry, merges := e.coalesceLoopRegisters(values, (r.end-start+1)*128); coalesced != nil {
+			e.transitionRegisters(entry)
+			e.useRegisterPlan(coalesced)
+			out.CoalescedSlotGroups += merges
+		}
+		warm = e.hoistLoopLiterals(values, warm, out)
+	}
+	restoreMemory = restoreMemory || e.loopBorrowedMemoryLength()
+	unrollHeader := e.a.label()
+	e.a.mark(unrollHeader)
 	cmp := e.f.Code[r.end]
 	for i := 0; i < u.copies; i++ {
 		if i+1 == u.copies {
-			e.emitMemoryRegionRange(start, r.end, r, pcs, out)
+			e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 		} else {
-			e.emitMemoryRegionRange(start, r.end-1, r, pcs, out)
+			e.emitMemoryRegionRange(start, r.end-1, warm, pcs, out)
 			// The guard proves these comparisons continue the loop. A next
 			// iteration that can read the scalar still receives its exact value.
 			if u.keepPredicate {
@@ -217,8 +253,16 @@ func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int,
 			}
 		}
 	}
-	restoreMemory := e.loopBorrowedMemoryLength()
+	if savedCallRegs {
+		e.pollSnapshot = &frameSnapshot{savedCallRegs: true}
+	}
+	e.interrupt(uint32(r.end + 1))
+	e.pollSnapshot = nil
+	e.emitMemoryUnrollCheck(u, unrollHeader, true)
 	e.transitionRegisters(previous)
+	if savedCallRegs {
+		e.restoreLoopCallRegisters()
+	}
 	if restoreMemory {
 		e.prepareMemory()
 	}

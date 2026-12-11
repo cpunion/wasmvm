@@ -79,13 +79,15 @@ type scanBank struct {
 	pending  intervalQueue
 }
 
-func (b *scanBank) advance(block int, incoming []registerInterval) {
+func (b *scanBank) advance(block int, incoming []registerInterval) bool {
+	changed := false
 	if b.resident == nil {
 		b.resident = make([]registerResident, len(b.pool))
 	}
 	for i, r := range b.resident {
 		if r.valid && r.interval.last < block {
 			b.resident[i].valid = false
+			changed = true
 		}
 	}
 	for _, interval := range incoming {
@@ -118,12 +120,32 @@ func (b *scanBank) advance(block int, incoming []registerInterval) {
 			b.pending.push(b.resident[free].interval)
 		}
 		b.resident[free] = registerResident{candidate, true}
+		changed = true
 	}
+	return changed
 }
 
 func (e *functionEmitter) prepareSlotLinearScan(regions map[int]memoryRegion, maxCells int) {
 	if !e.unmetered {
 		return
+	}
+	// If every referenced slot already has a permanent register home in the
+	// baseline plan, installRegisterPlans can never find an unallocated slot
+	// (useful == false) and would discard the entire scan.
+	if len(e.registerPriorities) != 0 {
+		baseline := e.currentRegisterPlan()
+		unallocated := false
+		for s, w := range e.registerPriorities {
+			if w != 0 {
+				if kind, _ := registerLocation(baseline, slots.Slot(s)); kind == 0 {
+					unallocated = true
+					break
+				}
+			}
+		}
+		if !unallocated {
+			return
+		}
 	}
 	starts := make([]bool, len(e.f.Code))
 	starts[0] = true
@@ -271,8 +293,9 @@ func (e *functionEmitter) installRegisterPlans(order []registerInterval, blocks 
 	// Large hostile CFGs retain conservative allocation instead of amplifying
 	// the input into one map per register bank per instruction.
 	remainingCells := maxCells
+	var inInteger, inFloat []registerInterval
 	for block, start := range blocks {
-		var inInteger, inFloat []registerInterval
+		inInteger, inFloat = inInteger[:0], inFloat[:0]
 		for position < len(order) && order[position].first == start {
 			interval := order[position]
 			t := e.f.Slots[interval.slot]
@@ -283,21 +306,29 @@ func (e *functionEmitter) installRegisterPlans(order []registerInterval, blocks 
 			}
 			position++
 		}
-		integers.advance(start, inInteger)
-		floats.advance(start, inFloat)
-		plan := registerBankPlan(e.f, &integers, &floats, nil)
-		for _, slot := range plan.slots {
-			kind, _ := registerLocation(baseline, slot)
-			if kind == 0 {
-				useful = true
-			}
-		}
-		if equalRegisterPlans(previous, plan) {
+		intChanged := integers.advance(start, inInteger)
+		floatChanged := floats.advance(start, inFloat)
+		var plan *registerPlan
+		if previous != nil && !intChanged && !floatChanged {
 			plan = previous
 		} else {
-			remainingCells -= len(plan.slots) + 1
-			if remainingCells < 0 {
-				return
+			plan = registerBankPlan(e.f, &integers, &floats, nil)
+			if !useful {
+				for _, slot := range plan.slots {
+					kind, _ := registerLocation(baseline, slot)
+					if kind == 0 {
+						useful = true
+						break
+					}
+				}
+			}
+			if equalRegisterPlans(previous, plan) {
+				plan = previous
+			} else {
+				remainingCells -= len(plan.slots) + 1
+				if remainingCells < 0 {
+					return
+				}
 			}
 		}
 		end := len(plans)

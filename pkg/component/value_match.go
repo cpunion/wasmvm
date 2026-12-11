@@ -11,16 +11,15 @@ func (in *Instance) matchValue(a, b *model.Type, left, right *namespace) (bool, 
 		return in.matchValueUncached(a, b, left, right)
 	}
 	if !plan.HasResources() {
-		return plan.Match(nil)
+		return plan.Outcome()
 	}
-	return matchNominalPlan(plan, left, right)
-}
-
-func matchNominalPlan(plan *validate.ValueComparison, left, right *namespace) (bool, error) {
-	return plan.Match(func(a, b uint64) bool {
-		l, r := left.resources[a], right.resources[b]
-		return l != nil && r != nil && l.identity == r.identity
-	})
+	for _, pair := range plan.Nominals() {
+		l, r := left.resources[pair.Left], right.resources[pair.Right]
+		if l == nil || r == nil || l.identity != r.identity {
+			return false, nil
+		}
+	}
+	return plan.Outcome()
 }
 
 func (in *Instance) matchValueUncached(a, b *model.Type, left, right *namespace) (bool, error) {

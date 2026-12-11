@@ -4,9 +4,9 @@ package simd
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/cpunion/wasmvm/internal/core/module"
-	"github.com/cpunion/wasmvm/internal/engine/numeric"
 	"github.com/cpunion/wasmvm/internal/engine/value"
 )
 
@@ -48,6 +48,43 @@ func saturate(x int64, width uint, unsigned bool) uint64 {
 	return uint64(x)
 }
 
+func clampI8(x int32) uint64 {
+	if x < -128 {
+		return 0x80
+	}
+	if x > 127 {
+		return 0x7f
+	}
+	return uint64(uint8(x))
+}
+func clampU8(x int32) uint64 {
+	if x < 0 {
+		return 0
+	}
+	if x > 255 {
+		return 255
+	}
+	return uint64(x)
+}
+func clampI16(x int32) uint64 {
+	if x < -32768 {
+		return 0x8000
+	}
+	if x > 32767 {
+		return 0x7fff
+	}
+	return uint64(uint16(x))
+}
+func clampU16(x int32) uint64 {
+	if x < 0 {
+		return 0
+	}
+	if x > 65535 {
+		return 65535
+	}
+	return uint64(x)
+}
+
 // Eval executes a validated nonmemory SIMD instruction. Operands use Wasm
 // stack order, including scalar lane/shift inputs in Lo. Unknown and memory
 // opcodes panic as caller bugs; no pure SIMD instruction traps.
@@ -57,36 +94,19 @@ func Eval(in *module.Instr, a, b, c Value) (r Value) {
 	if in.Op>>16 != 0xfd || !pureOpcode(op) {
 		panic("simd: nonnumeric or unknown opcode")
 	}
-	if op >= 0x100 {
-		return relaxed(op, a, b, c)
-	}
 	switch {
 	case op == 12:
 		return Value{Lo: binary.LittleEndian.Uint64(in.Vector[:8]), Hi: binary.LittleEndian.Uint64(in.Vector[8:])}
 	case op == 13:
-		for i, n := range in.Vector {
-			v := a
-			if n >= 16 {
-				v = b
-				n -= 16
-			}
-			r = put(r, 8, uint(i), lane(v, 8, uint(n)))
+		src := [4]uint64{a.Lo, a.Hi, b.Lo, b.Hi}
+		var lo, hi uint64
+		for i := uint(0); i < 8; i++ {
+			n0 := in.Vector[i]
+			lo |= ((src[n0>>3] >> ((n0 & 7) * 8)) & 0xff) << (i * 8)
+			n1 := in.Vector[i+8]
+			hi |= ((src[n1>>3] >> ((n1 & 7) * 8)) & 0xff) << (i * 8)
 		}
-		return r
-	case op == 14:
-		for i := uint(0); i < 16; i++ {
-			n := lane(b, 8, i)
-			if n < 16 {
-				r = put(r, 8, i, lane(a, 8, uint(n)))
-			}
-		}
-		return r
-	case op >= 15 && op <= 20:
-		width := [6]uint{8, 16, 32, 64, 32, 64}[op-15]
-		for i := uint(0); i < 128/width; i++ {
-			r = put(r, width, i, a.Lo)
-		}
-		return r
+		return Value{Lo: lo, Hi: hi}
 	case op >= 21 && op <= 34:
 		var width uint
 		replace, signedExtract := false, false
@@ -113,257 +133,875 @@ func Eval(in *module.Instr, a, b, c Value) (r Value) {
 			replace = op == 34
 		}
 		if replace {
-			r = a
-			r = put(r, width, uint(in.Lane), b.Lo)
-			return r
+			return put(a, width, uint(in.Lane), b.Lo)
 		}
 		x := lane(a, width, uint(in.Lane))
 		if signedExtract {
 			x = uint64(uint32(signed(x, width)))
 		}
 		return Value{Lo: x}
-	case op >= 35 && op <= 76 || op >= 214 && op <= 219:
-		var width, kind uint
-		floating := false
-		switch {
-		case op < 65:
-			width = 8 << ((op - 35) / 10)
-			kind = uint((op - 35) % 10)
-		case op < 71:
-			width = 32
-			kind = uint(op - 65)
-			floating = true
-		case op < 77:
-			width = 64
-			kind = uint(op - 71)
-			floating = true
-		default:
-			width = 64
-			kind = [6]uint{0, 1, 2, 4, 6, 8}[op-214]
+	}
+	return evalPure(op, a, b, c)
+}
+
+// EvalPure executes a validated pure SIMD instruction that carries no static
+// immediate (neither v128.const, shuffle, lane index, nor memory operand).
+func EvalPure(fullOp uint32, a, b, c Value) (r Value) {
+	op := fullOp & 0xffff
+	if fullOp>>16 != 0xfd || !pureOpcode(op) {
+		panic("simd: nonnumeric or unknown opcode")
+	}
+	return evalPure(op, a, b, c)
+}
+
+func evalPure(op uint32, a, b, c Value) (r Value) {
+	switch op {
+	case 14: // i8x16.swizzle
+		src := [2]uint64{a.Lo, a.Hi}
+		var lo, hi uint64
+		for i := uint(0); i < 8; i++ {
+			s := i * 8
+			if n := (b.Lo >> s) & 0xff; n < 16 {
+				lo |= ((src[n>>3] >> ((n & 7) * 8)) & 0xff) << s
+			}
+			if n := (b.Hi >> s) & 0xff; n < 16 {
+				hi |= ((src[n>>3] >> ((n & 7) * 8)) & 0xff) << s
+			}
 		}
-		for i := uint(0); i < 128/width; i++ {
-			x, y := lane(a, width, i), lane(b, width, i)
-			yes := false
-			if floating {
-				base := uint32(0x5b)
-				if width == 64 {
-					base = 0x61
-				}
-				z, _ := numeric.Eval(base+uint32(kind), x, y)
-				yes = z != 0
-			} else {
-				switch kind {
-				case 0:
-					yes = x == y
-				case 1:
-					yes = x != y
-				case 2:
-					yes = signed(x, width) < signed(y, width)
-				case 3:
-					yes = x < y
-				case 4:
-					yes = signed(x, width) > signed(y, width)
-				case 5:
-					yes = x > y
-				case 6:
-					yes = signed(x, width) <= signed(y, width)
-				case 7:
-					yes = x <= y
-				case 8:
-					yes = signed(x, width) >= signed(y, width)
-				case 9:
-					yes = x >= y
-				}
-			}
-			if yes {
-				r = put(r, width, i, ^uint64(0))
-			}
+		return Value{Lo: lo, Hi: hi}
+	case 15:
+		x := uint64(byte(a.Lo)) * 0x0101010101010101
+		return Value{Lo: x, Hi: x}
+	case 16:
+		x := uint64(uint16(a.Lo)) * 0x0001000100010001
+		return Value{Lo: x, Hi: x}
+	case 17, 19:
+		x := uint64(uint32(a.Lo))
+		x |= x << 32
+		return Value{Lo: x, Hi: x}
+	case 18, 20:
+		return Value{Lo: a.Lo, Hi: a.Lo}
+	case 77:
+		return Value{Lo: ^a.Lo, Hi: ^a.Hi}
+	case 78:
+		return Value{Lo: a.Lo & b.Lo, Hi: a.Hi & b.Hi}
+	case 79:
+		return Value{Lo: a.Lo &^ b.Lo, Hi: a.Hi &^ b.Hi}
+	case 80:
+		return Value{Lo: a.Lo | b.Lo, Hi: a.Hi | b.Hi}
+	case 81:
+		return Value{Lo: a.Lo ^ b.Lo, Hi: a.Hi ^ b.Hi}
+	case 82:
+		return Value{Lo: a.Lo&c.Lo | b.Lo&^c.Lo, Hi: a.Hi&c.Hi | b.Hi&^c.Hi}
+	case 83:
+		if a.Lo|a.Hi != 0 {
+			return Value{Lo: 1}
 		}
 		return r
-	case op >= 77 && op <= 83:
-		switch op {
-		case 77:
-			return Value{Lo: ^a.Lo, Hi: ^a.Hi}
-		case 78:
-			return Value{Lo: a.Lo & b.Lo, Hi: a.Hi & b.Hi}
-		case 79:
-			return Value{Lo: a.Lo &^ b.Lo, Hi: a.Hi &^ b.Hi}
-		case 80:
-			return Value{Lo: a.Lo | b.Lo, Hi: a.Hi | b.Hi}
-		case 81:
-			return Value{Lo: a.Lo ^ b.Lo, Hi: a.Hi ^ b.Hi}
-		case 82:
-			return Value{Lo: a.Lo&c.Lo | b.Lo&^c.Lo, Hi: a.Hi&c.Hi | b.Hi&^c.Hi}
-		case 83:
-			if a.Lo|a.Hi != 0 {
+	case 94: // f32x4.demote_f64x2_zero
+		r0 := f32Canon(float32(math.Float64frombits(a.Lo)))
+		r1 := f32Canon(float32(math.Float64frombits(a.Hi)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32}
+	case 95: // f64x2.promote_low_f32x4
+		r0 := f64Canon(float64(math.Float32frombits(uint32(a.Lo))))
+		r1 := f64Canon(float64(math.Float32frombits(uint32(a.Lo >> 32))))
+		return Value{Lo: r0, Hi: r1}
+	case 98: // i8x16.popcnt
+		return Value{Lo: popcountBytes(a.Lo), Hi: popcountBytes(a.Hi)}
+	case 97: // i8x16.neg
+		return packedSub(Value{}, a, 0x8080808080808080)
+	case 101: // i8x16.narrow_i16x8_s
+		lo := clampI8(int32(int16(a.Lo))) | clampI8(int32(int16(a.Lo>>16)))<<8 | clampI8(int32(int16(a.Lo>>32)))<<16 | clampI8(int32(int16(a.Lo>>48)))<<24 |
+			clampI8(int32(int16(a.Hi)))<<32 | clampI8(int32(int16(a.Hi>>16)))<<40 | clampI8(int32(int16(a.Hi>>32)))<<48 | clampI8(int32(int16(a.Hi>>48)))<<56
+		hi := clampI8(int32(int16(b.Lo))) | clampI8(int32(int16(b.Lo>>16)))<<8 | clampI8(int32(int16(b.Lo>>32)))<<16 | clampI8(int32(int16(b.Lo>>48)))<<24 |
+			clampI8(int32(int16(b.Hi)))<<32 | clampI8(int32(int16(b.Hi>>16)))<<40 | clampI8(int32(int16(b.Hi>>32)))<<48 | clampI8(int32(int16(b.Hi>>48)))<<56
+		return Value{Lo: lo, Hi: hi}
+	case 102: // i8x16.narrow_i16x8_u
+		lo := clampU8(int32(int16(a.Lo))) | clampU8(int32(int16(a.Lo>>16)))<<8 | clampU8(int32(int16(a.Lo>>32)))<<16 | clampU8(int32(int16(a.Lo>>48)))<<24 |
+			clampU8(int32(int16(a.Hi)))<<32 | clampU8(int32(int16(a.Hi>>16)))<<40 | clampU8(int32(int16(a.Hi>>32)))<<48 | clampU8(int32(int16(a.Hi>>48)))<<56
+		hi := clampU8(int32(int16(b.Lo))) | clampU8(int32(int16(b.Lo>>16)))<<8 | clampU8(int32(int16(b.Lo>>32)))<<16 | clampU8(int32(int16(b.Lo>>48)))<<24 |
+			clampU8(int32(int16(b.Hi)))<<32 | clampU8(int32(int16(b.Hi>>16)))<<40 | clampU8(int32(int16(b.Hi>>32)))<<48 | clampU8(int32(int16(b.Hi>>48)))<<56
+		return Value{Lo: lo, Hi: hi}
+	case 103: // f32x4.ceil
+		r0 := f32Canon(float32(math.Ceil(float64(math.Float32frombits(uint32(a.Lo))))))
+		r1 := f32Canon(float32(math.Ceil(float64(math.Float32frombits(uint32(a.Lo >> 32))))))
+		r2 := f32Canon(float32(math.Ceil(float64(math.Float32frombits(uint32(a.Hi))))))
+		r3 := f32Canon(float32(math.Ceil(float64(math.Float32frombits(uint32(a.Hi >> 32))))))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 104: // f32x4.floor
+		r0 := f32Canon(float32(math.Floor(float64(math.Float32frombits(uint32(a.Lo))))))
+		r1 := f32Canon(float32(math.Floor(float64(math.Float32frombits(uint32(a.Lo >> 32))))))
+		r2 := f32Canon(float32(math.Floor(float64(math.Float32frombits(uint32(a.Hi))))))
+		r3 := f32Canon(float32(math.Floor(float64(math.Float32frombits(uint32(a.Hi >> 32))))))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 105: // f32x4.trunc
+		r0 := f32Canon(float32(math.Trunc(float64(math.Float32frombits(uint32(a.Lo))))))
+		r1 := f32Canon(float32(math.Trunc(float64(math.Float32frombits(uint32(a.Lo >> 32))))))
+		r2 := f32Canon(float32(math.Trunc(float64(math.Float32frombits(uint32(a.Hi))))))
+		r3 := f32Canon(float32(math.Trunc(float64(math.Float32frombits(uint32(a.Hi >> 32))))))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 106: // f32x4.nearest
+		r0 := f32Canon(float32(math.RoundToEven(float64(math.Float32frombits(uint32(a.Lo))))))
+		r1 := f32Canon(float32(math.RoundToEven(float64(math.Float32frombits(uint32(a.Lo >> 32))))))
+		r2 := f32Canon(float32(math.RoundToEven(float64(math.Float32frombits(uint32(a.Hi))))))
+		r3 := f32Canon(float32(math.RoundToEven(float64(math.Float32frombits(uint32(a.Hi >> 32))))))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 110: // i8x16.add
+		return packedAdd(a, b, 0x8080808080808080)
+	case 113: // i8x16.sub
+		return packedSub(a, b, 0x8080808080808080)
+	case 116: // f64x2.ceil
+		return Value{
+			Lo: f64Canon(math.Ceil(math.Float64frombits(a.Lo))),
+			Hi: f64Canon(math.Ceil(math.Float64frombits(a.Hi))),
+		}
+	case 117: // f64x2.floor
+		return Value{
+			Lo: f64Canon(math.Floor(math.Float64frombits(a.Lo))),
+			Hi: f64Canon(math.Floor(math.Float64frombits(a.Hi))),
+		}
+	case 122: // f64x2.trunc
+		return Value{
+			Lo: f64Canon(math.Trunc(math.Float64frombits(a.Lo))),
+			Hi: f64Canon(math.Trunc(math.Float64frombits(a.Hi))),
+		}
+	case 123: // i8x16.avgr_u
+		return packedAvgU(a, b, 0x0101010101010101)
+	case 124: // i16x8.extadd_pairwise_i8x16_s
+		return Value{Lo: extAddPairwiseI8SWord(a.Lo), Hi: extAddPairwiseI8SWord(a.Hi)}
+	case 125: // i16x8.extadd_pairwise_i8x16_u
+		return Value{Lo: extAddPairwiseI8UWord(a.Lo), Hi: extAddPairwiseI8UWord(a.Hi)}
+	case 126: // i32x4.extadd_pairwise_i16x8_s
+		r0 := uint64(uint32(int32(int16(a.Lo)) + int32(int16(a.Lo>>16))))
+		r1 := uint64(uint32(int32(int16(a.Lo>>32)) + int32(int16(a.Lo>>48))))
+		r2 := uint64(uint32(int32(int16(a.Hi)) + int32(int16(a.Hi>>16))))
+		r3 := uint64(uint32(int32(int16(a.Hi>>32)) + int32(int16(a.Hi>>48))))
+		return Value{Lo: r0 | r1<<32, Hi: r2 | r3<<32}
+	case 127: // i32x4.extadd_pairwise_i16x8_u
+		r0 := uint64(uint32(uint16(a.Lo)) + uint32(uint16(a.Lo>>16)))
+		r1 := uint64(uint32(uint16(a.Lo>>32)) + uint32(uint16(a.Lo>>48)))
+		r2 := uint64(uint32(uint16(a.Hi)) + uint32(uint16(a.Hi>>16)))
+		r3 := uint64(uint32(uint16(a.Hi>>32)) + uint32(uint16(a.Hi>>48)))
+		return Value{Lo: r0 | r1<<32, Hi: r2 | r3<<32}
+	case 129: // i16x8.neg
+		return packedSub(Value{}, a, 0x8000800080008000)
+	case 133: // i16x8.narrow_i32x4_s
+		lo := clampI16(int32(a.Lo)) | clampI16(int32(a.Lo>>32))<<16 | clampI16(int32(a.Hi))<<32 | clampI16(int32(a.Hi>>32))<<48
+		hi := clampI16(int32(b.Lo)) | clampI16(int32(b.Lo>>32))<<16 | clampI16(int32(b.Hi))<<32 | clampI16(int32(b.Hi>>32))<<48
+		return Value{Lo: lo, Hi: hi}
+	case 134: // i16x8.narrow_i32x4_u
+		lo := clampU16(int32(a.Lo)) | clampU16(int32(a.Lo>>32))<<16 | clampU16(int32(a.Hi))<<32 | clampU16(int32(a.Hi>>32))<<48
+		hi := clampU16(int32(b.Lo)) | clampU16(int32(b.Lo>>32))<<16 | clampU16(int32(b.Hi))<<32 | clampU16(int32(b.Hi>>32))<<48
+		return Value{Lo: lo, Hi: hi}
+	case 135: // i16x8.extend_low_i8x16_s
+		return Value{Lo: extendI8ToI16Word(uint32(a.Lo)), Hi: extendI8ToI16Word(uint32(a.Lo >> 32))}
+	case 136: // i16x8.extend_high_i8x16_s
+		return Value{Lo: extendI8ToI16Word(uint32(a.Hi)), Hi: extendI8ToI16Word(uint32(a.Hi >> 32))}
+	case 137: // i16x8.extend_low_i8x16_u
+		return Value{Lo: extendU8ToU16Word(uint32(a.Lo)), Hi: extendU8ToU16Word(uint32(a.Lo >> 32))}
+	case 138: // i16x8.extend_high_i8x16_u
+		return Value{Lo: extendU8ToU16Word(uint32(a.Hi)), Hi: extendU8ToU16Word(uint32(a.Hi >> 32))}
+	case 142: // i16x8.add
+		return packedAdd(a, b, 0x8000800080008000)
+	case 145: // i16x8.sub
+		return packedSub(a, b, 0x8000800080008000)
+	case 148: // f64x2.nearest
+		return Value{
+			Lo: f64Canon(math.RoundToEven(math.Float64frombits(a.Lo))),
+			Hi: f64Canon(math.RoundToEven(math.Float64frombits(a.Hi))),
+		}
+	case 155: // i16x8.avgr_u
+		return packedAvgU(a, b, 0x0001000100010001)
+	case 156: // i16x8.extmul_low_i8x16_s
+		return extmulI16S(a.Lo, b.Lo)
+	case 157: // i16x8.extmul_high_i8x16_s
+		return extmulI16S(a.Hi, b.Hi)
+	case 158: // i16x8.extmul_low_i8x16_u
+		return extmulI16U(a.Lo, b.Lo)
+	case 159: // i16x8.extmul_high_i8x16_u
+		return extmulI16U(a.Hi, b.Hi)
+	case 161: // i32x4.neg
+		return packedSub(Value{}, a, 0x8000000080000000)
+	case 167: // i32x4.extend_low_i16x8_s
+		return Value{
+			Lo: uint64(uint32(int32(int16(a.Lo)))) | uint64(uint32(int32(int16(a.Lo>>16))))<<32,
+			Hi: uint64(uint32(int32(int16(a.Lo>>32)))) | uint64(uint32(int32(int16(a.Lo>>48))))<<32,
+		}
+	case 168: // i32x4.extend_high_i16x8_s
+		return Value{
+			Lo: uint64(uint32(int32(int16(a.Hi)))) | uint64(uint32(int32(int16(a.Hi>>16))))<<32,
+			Hi: uint64(uint32(int32(int16(a.Hi>>32)))) | uint64(uint32(int32(int16(a.Hi>>48))))<<32,
+		}
+	case 169: // i32x4.extend_low_i16x8_u
+		return Value{
+			Lo: uint64(uint16(a.Lo)) | uint64(uint16(a.Lo>>16))<<32,
+			Hi: uint64(uint16(a.Lo>>32)) | uint64(uint16(a.Lo>>48))<<32,
+		}
+	case 170: // i32x4.extend_high_i16x8_u
+		return Value{
+			Lo: uint64(uint16(a.Hi)) | uint64(uint16(a.Hi>>16))<<32,
+			Hi: uint64(uint16(a.Hi>>32)) | uint64(uint16(a.Hi>>48))<<32,
+		}
+	case 174: // i32x4.add
+		return packedAdd(a, b, 0x8000000080000000)
+	case 177: // i32x4.sub
+		return packedSub(a, b, 0x8000000080000000)
+	case 181: // i32x4.mul
+		r0 := uint64(uint32(a.Lo) * uint32(b.Lo))
+		r1 := uint64(uint32(a.Lo>>32) * uint32(b.Lo>>32))
+		r2 := uint64(uint32(a.Hi) * uint32(b.Hi))
+		r3 := uint64(uint32(a.Hi>>32) * uint32(b.Hi>>32))
+		return Value{Lo: r0 | r1<<32, Hi: r2 | r3<<32}
+	case 186: // i32x4.dot_i16x8_s
+		d0 := uint64(uint32(int32(int16(a.Lo))*int32(int16(b.Lo)) + int32(int16(a.Lo>>16))*int32(int16(b.Lo>>16))))
+		d1 := uint64(uint32(int32(int16(a.Lo>>32))*int32(int16(b.Lo>>32)) + int32(int16(a.Lo>>48))*int32(int16(b.Lo>>48))))
+		d2 := uint64(uint32(int32(int16(a.Hi))*int32(int16(b.Hi)) + int32(int16(a.Hi>>16))*int32(int16(b.Hi>>16))))
+		d3 := uint64(uint32(int32(int16(a.Hi>>32))*int32(int16(b.Hi>>32)) + int32(int16(a.Hi>>48))*int32(int16(b.Hi>>48))))
+		return Value{Lo: d0 | d1<<32, Hi: d2 | d3<<32}
+	case 188: // i32x4.extmul_low_i16x8_s
+		return Value{
+			Lo: uint64(uint32(int32(int16(a.Lo))*int32(int16(b.Lo)))) | uint64(uint32(int32(int16(a.Lo>>16))*int32(int16(b.Lo>>16))))<<32,
+			Hi: uint64(uint32(int32(int16(a.Lo>>32))*int32(int16(b.Lo>>32)))) | uint64(uint32(int32(int16(a.Lo>>48))*int32(int16(b.Lo>>48))))<<32,
+		}
+	case 189: // i32x4.extmul_high_i16x8_s
+		return Value{
+			Lo: uint64(uint32(int32(int16(a.Hi))*int32(int16(b.Hi)))) | uint64(uint32(int32(int16(a.Hi>>16))*int32(int16(b.Hi>>16))))<<32,
+			Hi: uint64(uint32(int32(int16(a.Hi>>32))*int32(int16(b.Hi>>32)))) | uint64(uint32(int32(int16(a.Hi>>48))*int32(int16(b.Hi>>48))))<<32,
+		}
+	case 190: // i32x4.extmul_low_i16x8_u
+		return Value{
+			Lo: uint64(uint32(uint16(a.Lo))*uint32(uint16(b.Lo))) | uint64(uint32(uint16(a.Lo>>16))*uint32(uint16(b.Lo>>16)))<<32,
+			Hi: uint64(uint32(uint16(a.Lo>>32))*uint32(uint16(b.Lo>>32))) | uint64(uint32(uint16(a.Lo>>48))*uint32(uint16(b.Lo>>48)))<<32,
+		}
+	case 191: // i32x4.extmul_high_i16x8_u
+		return Value{
+			Lo: uint64(uint32(uint16(a.Hi))*uint32(uint16(b.Hi))) | uint64(uint32(uint16(a.Hi>>16))*uint32(uint16(b.Hi>>16)))<<32,
+			Hi: uint64(uint32(uint16(a.Hi>>32))*uint32(uint16(b.Hi>>32))) | uint64(uint32(uint16(a.Hi>>48))*uint32(uint16(b.Hi>>48)))<<32,
+		}
+	case 193: // i64x2.neg
+		return Value{Lo: -a.Lo, Hi: -a.Hi}
+	case 199: // i64x2.extend_low_i32x4_s
+		return Value{Lo: uint64(int64(int32(a.Lo))), Hi: uint64(int64(int32(a.Lo >> 32)))}
+	case 200: // i64x2.extend_high_i32x4_s
+		return Value{Lo: uint64(int64(int32(a.Hi))), Hi: uint64(int64(int32(a.Hi >> 32)))}
+	case 201: // i64x2.extend_low_i32x4_u
+		return Value{Lo: uint64(uint32(a.Lo)), Hi: uint64(uint32(a.Lo >> 32))}
+	case 202: // i64x2.extend_high_i32x4_u
+		return Value{Lo: uint64(uint32(a.Hi)), Hi: uint64(uint32(a.Hi >> 32))}
+	case 206: // i64x2.add
+		return Value{Lo: a.Lo + b.Lo, Hi: a.Hi + b.Hi}
+	case 209: // i64x2.sub
+		return Value{Lo: a.Lo - b.Lo, Hi: a.Hi - b.Hi}
+	case 213: // i64x2.mul
+		return Value{Lo: a.Lo * b.Lo, Hi: a.Hi * b.Hi}
+	case 220: // i64x2.extmul_low_i32x4_s
+		return Value{Lo: uint64(int64(int32(a.Lo)) * int64(int32(b.Lo))), Hi: uint64(int64(int32(a.Lo>>32)) * int64(int32(b.Lo>>32)))}
+	case 221: // i64x2.extmul_high_i32x4_s
+		return Value{Lo: uint64(int64(int32(a.Hi)) * int64(int32(b.Hi))), Hi: uint64(int64(int32(a.Hi>>32)) * int64(int32(b.Hi>>32)))}
+	case 222: // i64x2.extmul_low_i32x4_u
+		return Value{Lo: uint64(uint32(a.Lo)) * uint64(uint32(b.Lo)), Hi: uint64(uint32(a.Lo>>32)) * uint64(uint32(b.Lo>>32))}
+	case 223: // i64x2.extmul_high_i32x4_u
+		return Value{Lo: uint64(uint32(a.Hi)) * uint64(uint32(b.Hi)), Hi: uint64(uint32(a.Hi>>32)) * uint64(uint32(b.Hi>>32))}
+	case 248: // i32x4.trunc_sat_f32x4_s
+		r0 := uint64(truncSatF32S(uint32(a.Lo)))
+		r1 := uint64(truncSatF32S(uint32(a.Lo >> 32)))
+		r2 := uint64(truncSatF32S(uint32(a.Hi)))
+		r3 := uint64(truncSatF32S(uint32(a.Hi >> 32)))
+		return Value{Lo: r0 | r1<<32, Hi: r2 | r3<<32}
+	case 249: // i32x4.trunc_sat_f32x4_u
+		r0 := uint64(truncSatF32U(uint32(a.Lo)))
+		r1 := uint64(truncSatF32U(uint32(a.Lo >> 32)))
+		r2 := uint64(truncSatF32U(uint32(a.Hi)))
+		r3 := uint64(truncSatF32U(uint32(a.Hi >> 32)))
+		return Value{Lo: r0 | r1<<32, Hi: r2 | r3<<32}
+	case 250: // f32x4.convert_i32x4_s
+		r0 := math.Float32bits(float32(int32(a.Lo)))
+		r1 := math.Float32bits(float32(int32(a.Lo >> 32)))
+		r2 := math.Float32bits(float32(int32(a.Hi)))
+		r3 := math.Float32bits(float32(int32(a.Hi >> 32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 251: // f32x4.convert_i32x4_u
+		r0 := math.Float32bits(float32(uint32(a.Lo)))
+		r1 := math.Float32bits(float32(uint32(a.Lo >> 32)))
+		r2 := math.Float32bits(float32(uint32(a.Hi)))
+		r3 := math.Float32bits(float32(uint32(a.Hi >> 32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 252: // i32x4.trunc_sat_f64x2_s_zero
+		return Value{Lo: uint64(truncSatF64S(a.Lo)) | uint64(truncSatF64S(a.Hi))<<32}
+	case 253: // i32x4.trunc_sat_f64x2_u_zero
+		return Value{Lo: uint64(truncSatF64U(a.Lo)) | uint64(truncSatF64U(a.Hi))<<32}
+	case 254: // f64x2.convert_low_i32x4_s
+		return Value{Lo: math.Float64bits(float64(int32(a.Lo))), Hi: math.Float64bits(float64(int32(a.Lo >> 32)))}
+	case 255: // f64x2.convert_low_i32x4_u
+		return Value{Lo: math.Float64bits(float64(uint32(a.Lo))), Hi: math.Float64bits(float64(uint32(a.Lo >> 32)))}
+	case 224: // f32x4.abs
+		return Value{Lo: a.Lo & 0x7fffffff7fffffff, Hi: a.Hi & 0x7fffffff7fffffff}
+	case 225: // f32x4.neg
+		return Value{Lo: a.Lo ^ 0x8000000080000000, Hi: a.Hi ^ 0x8000000080000000}
+	case 227: // f32x4.sqrt
+		r0 := f32Canon(float32(math.Sqrt(float64(math.Float32frombits(uint32(a.Lo))))))
+		r1 := f32Canon(float32(math.Sqrt(float64(math.Float32frombits(uint32(a.Lo >> 32))))))
+		r2 := f32Canon(float32(math.Sqrt(float64(math.Float32frombits(uint32(a.Hi))))))
+		r3 := f32Canon(float32(math.Sqrt(float64(math.Float32frombits(uint32(a.Hi >> 32))))))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 228: // f32x4.add
+		r0 := f32Canon(math.Float32frombits(uint32(a.Lo)) + math.Float32frombits(uint32(b.Lo)))
+		r1 := f32Canon(math.Float32frombits(uint32(a.Lo>>32)) + math.Float32frombits(uint32(b.Lo>>32)))
+		r2 := f32Canon(math.Float32frombits(uint32(a.Hi)) + math.Float32frombits(uint32(b.Hi)))
+		r3 := f32Canon(math.Float32frombits(uint32(a.Hi>>32)) + math.Float32frombits(uint32(b.Hi>>32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 229: // f32x4.sub
+		r0 := f32Canon(math.Float32frombits(uint32(a.Lo)) - math.Float32frombits(uint32(b.Lo)))
+		r1 := f32Canon(math.Float32frombits(uint32(a.Lo>>32)) - math.Float32frombits(uint32(b.Lo>>32)))
+		r2 := f32Canon(math.Float32frombits(uint32(a.Hi)) - math.Float32frombits(uint32(b.Hi)))
+		r3 := f32Canon(math.Float32frombits(uint32(a.Hi>>32)) - math.Float32frombits(uint32(b.Hi>>32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 230: // f32x4.mul
+		r0 := f32Canon(math.Float32frombits(uint32(a.Lo)) * math.Float32frombits(uint32(b.Lo)))
+		r1 := f32Canon(math.Float32frombits(uint32(a.Lo>>32)) * math.Float32frombits(uint32(b.Lo>>32)))
+		r2 := f32Canon(math.Float32frombits(uint32(a.Hi)) * math.Float32frombits(uint32(b.Hi)))
+		r3 := f32Canon(math.Float32frombits(uint32(a.Hi>>32)) * math.Float32frombits(uint32(b.Hi>>32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 231: // f32x4.div
+		r0 := f32Canon(math.Float32frombits(uint32(a.Lo)) / math.Float32frombits(uint32(b.Lo)))
+		r1 := f32Canon(math.Float32frombits(uint32(a.Lo>>32)) / math.Float32frombits(uint32(b.Lo>>32)))
+		r2 := f32Canon(math.Float32frombits(uint32(a.Hi)) / math.Float32frombits(uint32(b.Hi)))
+		r3 := f32Canon(math.Float32frombits(uint32(a.Hi>>32)) / math.Float32frombits(uint32(b.Hi>>32)))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 232: // f32x4.min
+		r0 := f32Min(uint32(a.Lo), uint32(b.Lo))
+		r1 := f32Min(uint32(a.Lo>>32), uint32(b.Lo>>32))
+		r2 := f32Min(uint32(a.Hi), uint32(b.Hi))
+		r3 := f32Min(uint32(a.Hi>>32), uint32(b.Hi>>32))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 233: // f32x4.max
+		r0 := f32Max(uint32(a.Lo), uint32(b.Lo))
+		r1 := f32Max(uint32(a.Lo>>32), uint32(b.Lo>>32))
+		r2 := f32Max(uint32(a.Hi), uint32(b.Hi))
+		r3 := f32Max(uint32(a.Hi>>32), uint32(b.Hi>>32))
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 234: // f32x4.pmin
+		r0, r1, r2, r3 := uint32(a.Lo), uint32(a.Lo>>32), uint32(a.Hi), uint32(a.Hi>>32)
+		b0, b1, b2, b3 := uint32(b.Lo), uint32(b.Lo>>32), uint32(b.Hi), uint32(b.Hi>>32)
+		if math.Float32frombits(b0) < math.Float32frombits(r0) {
+			r0 = b0
+		}
+		if math.Float32frombits(b1) < math.Float32frombits(r1) {
+			r1 = b1
+		}
+		if math.Float32frombits(b2) < math.Float32frombits(r2) {
+			r2 = b2
+		}
+		if math.Float32frombits(b3) < math.Float32frombits(r3) {
+			r3 = b3
+		}
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 235: // f32x4.pmax
+		r0, r1, r2, r3 := uint32(a.Lo), uint32(a.Lo>>32), uint32(a.Hi), uint32(a.Hi>>32)
+		b0, b1, b2, b3 := uint32(b.Lo), uint32(b.Lo>>32), uint32(b.Hi), uint32(b.Hi>>32)
+		if math.Float32frombits(r0) < math.Float32frombits(b0) {
+			r0 = b0
+		}
+		if math.Float32frombits(r1) < math.Float32frombits(b1) {
+			r1 = b1
+		}
+		if math.Float32frombits(r2) < math.Float32frombits(b2) {
+			r2 = b2
+		}
+		if math.Float32frombits(r3) < math.Float32frombits(b3) {
+			r3 = b3
+		}
+		return Value{Lo: uint64(r0) | uint64(r1)<<32, Hi: uint64(r2) | uint64(r3)<<32}
+	case 236: // f64x2.abs
+		return Value{Lo: a.Lo & 0x7fffffffffffffff, Hi: a.Hi & 0x7fffffffffffffff}
+	case 237: // f64x2.neg
+		return Value{Lo: a.Lo ^ 0x8000000000000000, Hi: a.Hi ^ 0x8000000000000000}
+	case 239: // f64x2.sqrt
+		return Value{
+			Lo: f64Canon(math.Sqrt(math.Float64frombits(a.Lo))),
+			Hi: f64Canon(math.Sqrt(math.Float64frombits(a.Hi))),
+		}
+	case 240: // f64x2.add
+		return Value{
+			Lo: f64Canon(math.Float64frombits(a.Lo) + math.Float64frombits(b.Lo)),
+			Hi: f64Canon(math.Float64frombits(a.Hi) + math.Float64frombits(b.Hi)),
+		}
+	case 241: // f64x2.sub
+		return Value{
+			Lo: f64Canon(math.Float64frombits(a.Lo) - math.Float64frombits(b.Lo)),
+			Hi: f64Canon(math.Float64frombits(a.Hi) - math.Float64frombits(b.Hi)),
+		}
+	case 242: // f64x2.mul
+		return Value{
+			Lo: f64Canon(math.Float64frombits(a.Lo) * math.Float64frombits(b.Lo)),
+			Hi: f64Canon(math.Float64frombits(a.Hi) * math.Float64frombits(b.Hi)),
+		}
+	case 243: // f64x2.div
+		return Value{
+			Lo: f64Canon(math.Float64frombits(a.Lo) / math.Float64frombits(b.Lo)),
+			Hi: f64Canon(math.Float64frombits(a.Hi) / math.Float64frombits(b.Hi)),
+		}
+	case 244: // f64x2.min
+		return Value{Lo: f64Min(a.Lo, b.Lo), Hi: f64Min(a.Hi, b.Hi)}
+	case 245: // f64x2.max
+		return Value{Lo: f64Max(a.Lo, b.Lo), Hi: f64Max(a.Hi, b.Hi)}
+	case 246: // f64x2.pmin
+		r0, r1 := a.Lo, a.Hi
+		if math.Float64frombits(b.Lo) < math.Float64frombits(r0) {
+			r0 = b.Lo
+		}
+		if math.Float64frombits(b.Hi) < math.Float64frombits(r1) {
+			r1 = b.Hi
+		}
+		return Value{Lo: r0, Hi: r1}
+	case 247: // f64x2.pmax
+		r0, r1 := a.Lo, a.Hi
+		if math.Float64frombits(r0) < math.Float64frombits(b.Lo) {
+			r0 = b.Lo
+		}
+		if math.Float64frombits(r1) < math.Float64frombits(b.Hi) {
+			r1 = b.Hi
+		}
+		return Value{Lo: r0, Hi: r1}
+	}
+	if op >= 0x100 {
+		return relaxed(op, a, b, c)
+	}
+	switch {
+	case op >= 65 && op <= 76:
+		return floatCompare(op, a, b)
+	case op >= 35 && op <= 64 || op >= 214 && op <= 219:
+		return intCompare(op, a, b)
+	case op >= 96 && op <= 223:
+		return integerOp(op, a, b)
+	}
+	panic("simd: nonnumeric or unknown opcode")
+}
+
+func floatCompare(op uint32, a, b Value) Value {
+	if op < 71 {
+		kind := op - 65
+		a0, a1 := math.Float32frombits(uint32(a.Lo)), math.Float32frombits(uint32(a.Lo>>32))
+		a2, a3 := math.Float32frombits(uint32(a.Hi)), math.Float32frombits(uint32(a.Hi>>32))
+		b0, b1 := math.Float32frombits(uint32(b.Lo)), math.Float32frombits(uint32(b.Lo>>32))
+		b2, b3 := math.Float32frombits(uint32(b.Hi)), math.Float32frombits(uint32(b.Hi>>32))
+		var m0, m1, m2, m3 bool
+		switch kind {
+		case 0:
+			m0, m1, m2, m3 = a0 == b0, a1 == b1, a2 == b2, a3 == b3
+		case 1:
+			m0, m1, m2, m3 = a0 != b0, a1 != b1, a2 != b2, a3 != b3
+		case 2:
+			m0, m1, m2, m3 = a0 < b0, a1 < b1, a2 < b2, a3 < b3
+		case 3:
+			m0, m1, m2, m3 = a0 > b0, a1 > b1, a2 > b2, a3 > b3
+		case 4:
+			m0, m1, m2, m3 = a0 <= b0, a1 <= b1, a2 <= b2, a3 <= b3
+		case 5:
+			m0, m1, m2, m3 = a0 >= b0, a1 >= b1, a2 >= b2, a3 >= b3
+		}
+		var lo, hi uint64
+		if m0 {
+			lo |= 0xffffffff
+		}
+		if m1 {
+			lo |= 0xffffffff00000000
+		}
+		if m2 {
+			hi |= 0xffffffff
+		}
+		if m3 {
+			hi |= 0xffffffff00000000
+		}
+		return Value{Lo: lo, Hi: hi}
+	}
+	kind := op - 71
+	a0, a1 := math.Float64frombits(a.Lo), math.Float64frombits(a.Hi)
+	b0, b1 := math.Float64frombits(b.Lo), math.Float64frombits(b.Hi)
+	var m0, m1 bool
+	switch kind {
+	case 0:
+		m0, m1 = a0 == b0, a1 == b1
+	case 1:
+		m0, m1 = a0 != b0, a1 != b1
+	case 2:
+		m0, m1 = a0 < b0, a1 < b1
+	case 3:
+		m0, m1 = a0 > b0, a1 > b1
+	case 4:
+		m0, m1 = a0 <= b0, a1 <= b1
+	case 5:
+		m0, m1 = a0 >= b0, a1 >= b1
+	}
+	var lo, hi uint64
+	if m0 {
+		lo = ^uint64(0)
+	}
+	if m1 {
+		hi = ^uint64(0)
+	}
+	return Value{Lo: lo, Hi: hi}
+}
+
+func intCompare(op uint32, a, b Value) Value {
+	if op >= 214 {
+		kind := op - 214
+		var m0, m1 bool
+		switch kind {
+		case 0:
+			m0, m1 = a.Lo == b.Lo, a.Hi == b.Hi
+		case 1:
+			m0, m1 = a.Lo != b.Lo, a.Hi != b.Hi
+		case 2:
+			m0, m1 = int64(a.Lo) < int64(b.Lo), int64(a.Hi) < int64(b.Hi)
+		case 3:
+			m0, m1 = int64(a.Lo) > int64(b.Lo), int64(a.Hi) > int64(b.Hi)
+		case 4:
+			m0, m1 = int64(a.Lo) <= int64(b.Lo), int64(a.Hi) <= int64(b.Hi)
+		case 5:
+			m0, m1 = int64(a.Lo) >= int64(b.Lo), int64(a.Hi) >= int64(b.Hi)
+		}
+		var lo, hi uint64
+		if m0 {
+			lo = ^uint64(0)
+		}
+		if m1 {
+			hi = ^uint64(0)
+		}
+		return Value{Lo: lo, Hi: hi}
+	}
+	width := uint(8) << ((op - 35) / 10)
+	kind := (op - 35) % 10
+	var lo, hi uint64
+	switch width {
+	case 32:
+		a0, a1, a2, a3 := uint32(a.Lo), uint32(a.Lo>>32), uint32(a.Hi), uint32(a.Hi>>32)
+		b0, b1, b2, b3 := uint32(b.Lo), uint32(b.Lo>>32), uint32(b.Hi), uint32(b.Hi>>32)
+		var m0, m1, m2, m3 bool
+		switch kind {
+		case 0:
+			m0, m1, m2, m3 = a0 == b0, a1 == b1, a2 == b2, a3 == b3
+		case 1:
+			m0, m1, m2, m3 = a0 != b0, a1 != b1, a2 != b2, a3 != b3
+		case 2:
+			m0, m1, m2, m3 = int32(a0) < int32(b0), int32(a1) < int32(b1), int32(a2) < int32(b2), int32(a3) < int32(b3)
+		case 3:
+			m0, m1, m2, m3 = a0 < b0, a1 < b1, a2 < b2, a3 < b3
+		case 4:
+			m0, m1, m2, m3 = int32(a0) > int32(b0), int32(a1) > int32(b1), int32(a2) > int32(b2), int32(a3) > int32(b3)
+		case 5:
+			m0, m1, m2, m3 = a0 > b0, a1 > b1, a2 > b2, a3 > b3
+		case 6:
+			m0, m1, m2, m3 = int32(a0) <= int32(b0), int32(a1) <= int32(b1), int32(a2) <= int32(b2), int32(a3) <= int32(b3)
+		case 7:
+			m0, m1, m2, m3 = a0 <= b0, a1 <= b1, a2 <= b2, a3 <= b3
+		case 8:
+			m0, m1, m2, m3 = int32(a0) >= int32(b0), int32(a1) >= int32(b1), int32(a2) >= int32(b2), int32(a3) >= int32(b3)
+		case 9:
+			m0, m1, m2, m3 = a0 >= b0, a1 >= b1, a2 >= b2, a3 >= b3
+		}
+		if m0 {
+			lo |= 0xffffffff
+		}
+		if m1 {
+			lo |= 0xffffffff00000000
+		}
+		if m2 {
+			hi |= 0xffffffff
+		}
+		if m3 {
+			hi |= 0xffffffff00000000
+		}
+		return Value{Lo: lo, Hi: hi}
+	case 16:
+		const sign16 = uint64(0x8000800080008000)
+		switch kind {
+		case 0:
+			return Value{Lo: packedEqMask16(a.Lo, b.Lo), Hi: packedEqMask16(a.Hi, b.Hi)}
+		case 1:
+			return Value{Lo: ^packedEqMask16(a.Lo, b.Lo), Hi: ^packedEqMask16(a.Hi, b.Hi)}
+		case 2:
+			return Value{Lo: packedLtMask16(a.Lo^sign16, b.Lo^sign16), Hi: packedLtMask16(a.Hi^sign16, b.Hi^sign16)}
+		case 3:
+			return Value{Lo: packedLtMask16(a.Lo, b.Lo), Hi: packedLtMask16(a.Hi, b.Hi)}
+		case 4:
+			return Value{Lo: packedLtMask16(b.Lo^sign16, a.Lo^sign16), Hi: packedLtMask16(b.Hi^sign16, a.Hi^sign16)}
+		case 5:
+			return Value{Lo: packedLtMask16(b.Lo, a.Lo), Hi: packedLtMask16(b.Hi, a.Hi)}
+		case 6:
+			return Value{Lo: ^packedLtMask16(b.Lo^sign16, a.Lo^sign16), Hi: ^packedLtMask16(b.Hi^sign16, a.Hi^sign16)}
+		case 7:
+			return Value{Lo: ^packedLtMask16(b.Lo, a.Lo), Hi: ^packedLtMask16(b.Hi, a.Hi)}
+		case 8:
+			return Value{Lo: ^packedLtMask16(a.Lo^sign16, b.Lo^sign16), Hi: ^packedLtMask16(a.Hi^sign16, b.Hi^sign16)}
+		default:
+			return Value{Lo: ^packedLtMask16(a.Lo, b.Lo), Hi: ^packedLtMask16(a.Hi, b.Hi)}
+		}
+	default:
+		const sign8 = uint64(0x8080808080808080)
+		switch kind {
+		case 0:
+			return Value{Lo: packedEqMask8(a.Lo, b.Lo), Hi: packedEqMask8(a.Hi, b.Hi)}
+		case 1:
+			return Value{Lo: ^packedEqMask8(a.Lo, b.Lo), Hi: ^packedEqMask8(a.Hi, b.Hi)}
+		case 2:
+			return Value{Lo: packedLtMask8(a.Lo^sign8, b.Lo^sign8), Hi: packedLtMask8(a.Hi^sign8, b.Hi^sign8)}
+		case 3:
+			return Value{Lo: packedLtMask8(a.Lo, b.Lo), Hi: packedLtMask8(a.Hi, b.Hi)}
+		case 4:
+			return Value{Lo: packedLtMask8(b.Lo^sign8, a.Lo^sign8), Hi: packedLtMask8(b.Hi^sign8, a.Hi^sign8)}
+		case 5:
+			return Value{Lo: packedLtMask8(b.Lo, a.Lo), Hi: packedLtMask8(b.Hi, a.Hi)}
+		case 6:
+			return Value{Lo: ^packedLtMask8(b.Lo^sign8, a.Lo^sign8), Hi: ^packedLtMask8(b.Hi^sign8, a.Hi^sign8)}
+		case 7:
+			return Value{Lo: ^packedLtMask8(b.Lo, a.Lo), Hi: ^packedLtMask8(b.Hi, a.Hi)}
+		case 8:
+			return Value{Lo: ^packedLtMask8(a.Lo^sign8, b.Lo^sign8), Hi: ^packedLtMask8(a.Hi^sign8, b.Hi^sign8)}
+		default:
+			return Value{Lo: ^packedLtMask8(a.Lo, b.Lo), Hi: ^packedLtMask8(a.Hi, b.Hi)}
+		}
+	}
+}
+
+func extmulI16S(av, bv uint64) Value {
+	lo := uint64(uint16(int16(int8(av))*int16(int8(bv)))) |
+		uint64(uint16(int16(int8(av>>8))*int16(int8(bv>>8))))<<16 |
+		uint64(uint16(int16(int8(av>>16))*int16(int8(bv>>16))))<<32 |
+		uint64(uint16(int16(int8(av>>24))*int16(int8(bv>>24))))<<48
+	hi := uint64(uint16(int16(int8(av>>32))*int16(int8(bv>>32)))) |
+		uint64(uint16(int16(int8(av>>40))*int16(int8(bv>>40))))<<16 |
+		uint64(uint16(int16(int8(av>>48))*int16(int8(bv>>48))))<<32 |
+		uint64(uint16(int16(int8(av>>56))*int16(int8(bv>>56))))<<48
+	return Value{Lo: lo, Hi: hi}
+}
+
+func extmulI16U(av, bv uint64) Value {
+	lo := uint64(uint16(uint8(av))*uint16(uint8(bv))) |
+		uint64(uint16(uint8(av>>8))*uint16(uint8(bv>>8)))<<16 |
+		uint64(uint16(uint8(av>>16))*uint16(uint8(bv>>16)))<<32 |
+		uint64(uint16(uint8(av>>24))*uint16(uint8(bv>>24)))<<48
+	hi := uint64(uint16(uint8(av>>32))*uint16(uint8(bv>>32))) |
+		uint64(uint16(uint8(av>>40))*uint16(uint8(bv>>40)))<<16 |
+		uint64(uint16(uint8(av>>48))*uint16(uint8(bv>>48)))<<32 |
+		uint64(uint16(uint8(av>>56))*uint16(uint8(bv>>56)))<<48
+	return Value{Lo: lo, Hi: hi}
+}
+
+func integerOp(op uint32, a, b Value) (r Value) {
+	width := uint(8) << ((op - 96) / 32)
+	kind := (op - 96) % 32
+	switch kind {
+	case 11:
+		return packedShl(a, width, uint(b.Lo&(uint64(width)-1)))
+	case 12:
+		return packedShrS(a, width, uint(b.Lo&(uint64(width)-1)))
+	case 13:
+		return packedShrU(a, width, uint(b.Lo&(uint64(width)-1)))
+	case 21: // i16x8.mul
+		if width != 16 {
+			panic("simd: invalid integer opcode")
+		}
+		lo := uint64(uint16(a.Lo)*uint16(b.Lo)) |
+			uint64(uint16(a.Lo>>16)*uint16(b.Lo>>16))<<16 |
+			uint64(uint16(a.Lo>>32)*uint16(b.Lo>>32))<<32 |
+			uint64(uint16(a.Lo>>48)*uint16(b.Lo>>48))<<48
+		hi := uint64(uint16(a.Hi)*uint16(b.Hi)) |
+			uint64(uint16(a.Hi>>16)*uint16(b.Hi>>16))<<16 |
+			uint64(uint16(a.Hi>>32)*uint16(b.Hi>>32))<<32 |
+			uint64(uint16(a.Hi>>48)*uint16(b.Hi>>48))<<48
+		return Value{Lo: lo, Hi: hi}
+	case 3:
+		switch width {
+		case 64:
+			if a.Lo != 0 && a.Hi != 0 {
 				return Value{Lo: 1}
 			}
 			return r
-		}
-	case op == 94 || op == 95 || op >= 248 && op <= 255:
-		var from, to, n uint
-		var scalar uint32
-		switch op {
-		case 94:
-			from, to, n, scalar = 64, 32, 2, 0xb6
-		case 95:
-			from, to, n, scalar = 32, 64, 2, 0xbb
-		case 248, 249:
-			from, to, n, scalar = 32, 32, 4, 0xfc0000+op-248
-		case 250, 251:
-			from, to, n, scalar = 32, 32, 4, 0xb2+op-250
-		case 252, 253:
-			from, to, n, scalar = 64, 32, 2, 0xfc0002+op-252
-		case 254, 255:
-			from, to, n, scalar = 32, 64, 2, 0xb7+op-254
-		}
-		for i := uint(0); i < n; i++ {
-			x, _ := numeric.Eval(scalar, lane(a, from, i), 0)
-			r = put(r, to, i, x)
-		}
-		return r
-	case op >= 103 && op <= 106 || op == 116 || op == 117 || op == 122 || op == 148 || op >= 224 && op <= 247:
-		return floating(op, a, b)
-	case op >= 124 && op <= 127:
-		width := uint(8)
-		if op >= 126 {
-			width = 16
-		}
-		unsigned := op%2 != 0
-		for i := uint(0); i < 64/width; i++ {
-			x, y := lane(a, width, 2*i), lane(a, width, 2*i+1)
-			if !unsigned {
-				x, y = uint64(signed(x, width)), uint64(signed(y, width))
-			}
-			r = put(r, width*2, i, x+y)
-		}
-		return r
-	case op == 98:
-		return Value{Lo: popcountBytes(a.Lo), Hi: popcountBytes(a.Hi)}
-	case op >= 96 && op <= 223 && (op&31 == 14 || op&31 == 17):
-		return packedAddSub(a, b, uint(8)<<((op-96)/32), op&31 == 17)
-	case op >= 96 && op <= 223:
-		width := uint(8) << ((op - 96) / 32)
-		kind := (op - 96) % 32
-		switch kind {
-		case 3, 4:
-			all := true
-			for i := uint(0); i < 128/width; i++ {
-				x := lane(a, width, i)
-				all = all && x != 0
-				if kind == 4 {
-					r.Lo |= (x >> (width - 1)) << i
-				}
-			}
-			if kind == 3 && all {
-				r.Lo = 1
+		case 32:
+			if uint32(a.Lo) != 0 && uint32(a.Lo>>32) != 0 && uint32(a.Hi) != 0 && uint32(a.Hi>>32) != 0 {
+				return Value{Lo: 1}
 			}
 			return r
-		case 5, 6:
-			if width > 16 {
-				panic("simd: invalid narrow opcode")
+		case 16:
+			if ((a.Lo-0x0001000100010001) & ^a.Lo & 0x8000800080008000) != 0 ||
+				((a.Hi-0x0001000100010001) & ^a.Hi & 0x8000800080008000) != 0 {
+				return r
 			}
-			n := 64 / width
-			for i := uint(0); i < n; i++ {
-				r = put(r, width, i, saturate(signed(lane(a, 2*width, i), 2*width), width, kind == 6))
-				r = put(r, width, i+n, saturate(signed(lane(b, 2*width, i), 2*width), width, kind == 6))
+			return Value{Lo: 1}
+		default:
+			if ((a.Lo-0x0101010101010101) & ^a.Lo & 0x8080808080808080) != 0 ||
+				((a.Hi-0x0101010101010101) & ^a.Hi & 0x8080808080808080) != 0 {
+				return r
 			}
-			return r
-		case 7, 8, 9, 10, 28, 29, 30, 31:
-			if width == 8 {
-				panic("simd: invalid extend opcode")
-			}
-			kindBase := uint32(7)
-			multiply := kind >= 28
-			if multiply {
-				kindBase = 28
-			}
-			high, unsigned := (kind-kindBase)%2 == 1, (kind-kindBase) >= 2
-			start := uint(0)
-			if high {
-				start = 128 / width
-			}
-			for i := uint(0); i < 128/width; i++ {
-				x, y := lane(a, width/2, start+i), lane(b, width/2, start+i)
-				if !unsigned {
-					x, y = uint64(signed(x, width/2)), uint64(signed(y, width/2))
-				}
-				if multiply {
-					x *= y
-				}
-				r = put(r, width, i, x)
-			}
-			return r
-		case 26:
-			if width != 32 {
-				panic("simd: invalid dot opcode")
-			}
-			for i := uint(0); i < 4; i++ {
-				x := signed(lane(a, 16, 2*i), 16)*signed(lane(b, 16, 2*i), 16) + signed(lane(a, 16, 2*i+1), 16)*signed(lane(b, 16, 2*i+1), 16)
-				r = put(r, 32, i, uint64(x))
-			}
-			return r
+			return Value{Lo: 1}
 		}
-		for i := uint(0); i < 128/width; i++ {
-			x, y := lane(a, width, i), lane(b, width, i)
-			sx, sy := signed(x, width), signed(y, width)
-			var z uint64
+	case 4:
+		var m uint64
+		switch width {
+		case 64:
+			m = (a.Lo >> 63) | ((a.Hi >> 63) << 1)
+		case 32:
+			m = ((a.Lo >> 31) & 1) | (((a.Lo >> 63) & 1) << 1) | (((a.Hi >> 31) & 1) << 2) | (((a.Hi >> 63) & 1) << 3)
+		case 16:
+			m = (((a.Lo & 0x8000800080008000) * 0x0000200040008001) >> 60) |
+				((((a.Hi & 0x8000800080008000) * 0x0000200040008001) >> 60) << 4)
+		default:
+			m = (((a.Lo & 0x8080808080808080) * 0x0002040810204081) >> 56) |
+				((((a.Hi & 0x8080808080808080) * 0x0002040810204081) >> 56) << 8)
+		}
+		return Value{Lo: m}
+	case 0: // abs
+		switch width {
+		case 64:
+			lo, hi := int64(a.Lo), int64(a.Hi)
+			if lo < 0 {
+				lo = -lo
+			}
+			if hi < 0 {
+				hi = -hi
+			}
+			return Value{Lo: uint64(lo), Hi: uint64(hi)}
+		case 32:
+			a0, a1, a2, a3 := int32(a.Lo), int32(a.Lo>>32), int32(a.Hi), int32(a.Hi>>32)
+			if a0 < 0 {
+				a0 = -a0
+			}
+			if a1 < 0 {
+				a1 = -a1
+			}
+			if a2 < 0 {
+				a2 = -a2
+			}
+			if a3 < 0 {
+				a3 = -a3
+			}
+			return Value{Lo: uint64(uint32(a0)) | uint64(uint32(a1))<<32, Hi: uint64(uint32(a2)) | uint64(uint32(a3))<<32}
+		case 16:
+			sLo := (a.Lo >> 15) & 0x0001000100010001
+			sHi := (a.Hi >> 15) & 0x0001000100010001
+			return Value{Lo: (a.Lo ^ (sLo * 0xffff)) + sLo, Hi: (a.Hi ^ (sHi * 0xffff)) + sHi}
+		default:
+			sLo := (a.Lo >> 7) & 0x0101010101010101
+			sHi := (a.Hi >> 7) & 0x0101010101010101
+			return Value{Lo: (a.Lo ^ (sLo * 0xff)) + sLo, Hi: (a.Hi ^ (sHi * 0xff)) + sHi}
+		}
+	case 2: // i16x8.q15mulr_sat_s
+		var lo, hi uint64
+		for s := uint(0); s < 64; s += 16 {
+			lo |= clampI16((int32(int16(a.Lo>>s))*int32(int16(b.Lo>>s))+0x4000)>>15) << s
+			hi |= clampI16((int32(int16(a.Hi>>s))*int32(int16(b.Hi>>s))+0x4000)>>15) << s
+		}
+		return Value{Lo: lo, Hi: hi}
+	case 15, 16, 18, 19: // saturating add/sub (i8x16 / i16x8)
+		var lo, hi uint64
+		if width == 8 {
 			switch kind {
-			case 0:
-				if sx < 0 {
-					x = uint64(-sx)
-				}
-				z = x
-			case 1:
-				z = 0 - x
-			case 2:
-				z = saturate((sx*sy+0x4000)>>15, 16, false)
-			case 11:
-				z = x << (b.Lo & (uint64(width) - 1))
-			case 12:
-				z = uint64(sx >> (b.Lo & (uint64(width) - 1)))
-			case 13:
-				z = x >> (b.Lo & (uint64(width) - 1))
 			case 15:
-				z = saturate(sx+sy, width, false)
+				for s := uint(0); s < 64; s += 8 {
+					lo |= clampI8(int32(int8(a.Lo>>s))+int32(int8(b.Lo>>s))) << s
+					hi |= clampI8(int32(int8(a.Hi>>s))+int32(int8(b.Hi>>s))) << s
+				}
 			case 16:
-				z = saturate(int64(x+y), width, true)
+				for s := uint(0); s < 64; s += 8 {
+					lo |= clampU8(int32(uint8(a.Lo>>s))+int32(uint8(b.Lo>>s))) << s
+					hi |= clampU8(int32(uint8(a.Hi>>s))+int32(uint8(b.Hi>>s))) << s
+				}
 			case 18:
-				z = saturate(sx-sy, width, false)
+				for s := uint(0); s < 64; s += 8 {
+					lo |= clampI8(int32(int8(a.Lo>>s))-int32(int8(b.Lo>>s))) << s
+					hi |= clampI8(int32(int8(a.Hi>>s))-int32(int8(b.Hi>>s))) << s
+				}
 			case 19:
-				z = saturate(int64(x)-int64(y), width, true)
-			case 21:
-				z = x * y
-			case 22:
-				z = x
-				if sx > sy {
-					z = y
+				for s := uint(0); s < 64; s += 8 {
+					lo |= clampU8(int32(uint8(a.Lo>>s))-int32(uint8(b.Lo>>s))) << s
+					hi |= clampU8(int32(uint8(a.Hi>>s))-int32(uint8(b.Hi>>s))) << s
 				}
-			case 23:
-				z = x
-				if x > y {
-					z = y
-				}
-			case 24:
-				z = x
-				if sx < sy {
-					z = y
-				}
-			case 25:
-				z = x
-				if x < y {
-					z = y
-				}
-			case 27:
-				z = (x + y + 1) >> 1
-			default:
-				panic("simd: invalid integer opcode")
 			}
-			r = put(r, width, i, z)
+			return Value{Lo: lo, Hi: hi}
 		}
-		return r
+		switch kind {
+		case 15:
+			for s := uint(0); s < 64; s += 16 {
+				lo |= clampI16(int32(int16(a.Lo>>s))+int32(int16(b.Lo>>s))) << s
+				hi |= clampI16(int32(int16(a.Hi>>s))+int32(int16(b.Hi>>s))) << s
+			}
+		case 16:
+			for s := uint(0); s < 64; s += 16 {
+				lo |= clampU16(int32(uint16(a.Lo>>s))+int32(uint16(b.Lo>>s))) << s
+				hi |= clampU16(int32(uint16(a.Hi>>s))+int32(uint16(b.Hi>>s))) << s
+			}
+		case 18:
+			for s := uint(0); s < 64; s += 16 {
+				lo |= clampI16(int32(int16(a.Lo>>s))-int32(int16(b.Lo>>s))) << s
+				hi |= clampI16(int32(int16(a.Hi>>s))-int32(int16(b.Hi>>s))) << s
+			}
+		case 19:
+			for s := uint(0); s < 64; s += 16 {
+				lo |= clampU16(int32(uint16(a.Lo>>s))-int32(uint16(b.Lo>>s))) << s
+				hi |= clampU16(int32(uint16(a.Hi>>s))-int32(uint16(b.Hi>>s))) << s
+			}
+		}
+		return Value{Lo: lo, Hi: hi}
+	case 22, 23, 24, 25: // min_s, min_u, max_s, max_u
+		switch width {
+		case 32:
+			a0, a1, a2, a3 := uint32(a.Lo), uint32(a.Lo>>32), uint32(a.Hi), uint32(a.Hi>>32)
+			b0, b1, b2, b3 := uint32(b.Lo), uint32(b.Lo>>32), uint32(b.Hi), uint32(b.Hi>>32)
+			switch kind {
+			case 22:
+				a0, a1, a2, a3 = uint32(min(int32(a0), int32(b0))), uint32(min(int32(a1), int32(b1))), uint32(min(int32(a2), int32(b2))), uint32(min(int32(a3), int32(b3)))
+			case 23:
+				a0, a1, a2, a3 = min(a0, b0), min(a1, b1), min(a2, b2), min(a3, b3)
+			case 24:
+				a0, a1, a2, a3 = uint32(max(int32(a0), int32(b0))), uint32(max(int32(a1), int32(b1))), uint32(max(int32(a2), int32(b2))), uint32(max(int32(a3), int32(b3)))
+			case 25:
+				a0, a1, a2, a3 = max(a0, b0), max(a1, b1), max(a2, b2), max(a3, b3)
+			}
+			return Value{Lo: uint64(a0) | uint64(a1)<<32, Hi: uint64(a2) | uint64(a3)<<32}
+		case 16:
+			const sign16 = uint64(0x8000800080008000)
+			switch kind {
+			case 22:
+				mLo := packedLtMask16(a.Lo^sign16, b.Lo^sign16)
+				mHi := packedLtMask16(a.Hi^sign16, b.Hi^sign16)
+				return Value{Lo: a.Lo&mLo | b.Lo&^mLo, Hi: a.Hi&mHi | b.Hi&^mHi}
+			case 23:
+				mLo := packedLtMask16(a.Lo, b.Lo)
+				mHi := packedLtMask16(a.Hi, b.Hi)
+				return Value{Lo: a.Lo&mLo | b.Lo&^mLo, Hi: a.Hi&mHi | b.Hi&^mHi}
+			case 24:
+				mLo := packedLtMask16(a.Lo^sign16, b.Lo^sign16)
+				mHi := packedLtMask16(a.Hi^sign16, b.Hi^sign16)
+				return Value{Lo: b.Lo&mLo | a.Lo&^mLo, Hi: b.Hi&mHi | a.Hi&^mHi}
+			default:
+				mLo := packedLtMask16(a.Lo, b.Lo)
+				mHi := packedLtMask16(a.Hi, b.Hi)
+				return Value{Lo: b.Lo&mLo | a.Lo&^mLo, Hi: b.Hi&mHi | a.Hi&^mHi}
+			}
+		default:
+			const sign8 = uint64(0x8080808080808080)
+			switch kind {
+			case 22:
+				mLo := packedLtMask8(a.Lo^sign8, b.Lo^sign8)
+				mHi := packedLtMask8(a.Hi^sign8, b.Hi^sign8)
+				return Value{Lo: a.Lo&mLo | b.Lo&^mLo, Hi: a.Hi&mHi | b.Hi&^mHi}
+			case 23:
+				mLo := packedLtMask8(a.Lo, b.Lo)
+				mHi := packedLtMask8(a.Hi, b.Hi)
+				return Value{Lo: a.Lo&mLo | b.Lo&^mLo, Hi: a.Hi&mHi | b.Hi&^mHi}
+			case 24:
+				mLo := packedLtMask8(a.Lo^sign8, b.Lo^sign8)
+				mHi := packedLtMask8(a.Hi^sign8, b.Hi^sign8)
+				return Value{Lo: b.Lo&mLo | a.Lo&^mLo, Hi: b.Hi&mHi | a.Hi&^mHi}
+			default:
+				mLo := packedLtMask8(a.Lo, b.Lo)
+				mHi := packedLtMask8(a.Hi, b.Hi)
+				return Value{Lo: b.Lo&mLo | a.Lo&^mLo, Hi: b.Hi&mHi | a.Hi&^mHi}
+			}
+		}
 	}
-	panic("simd: nonnumeric or unknown opcode")
+	panic("simd: invalid integer opcode")
 }
 
 func pureOpcode(op uint32) bool {
@@ -383,64 +1021,4 @@ func pureOpcode(op uint32) bool {
 		mask = 0xffffbffbffe27f9b
 	}
 	return mask&(uint64(1)<<(op%64)) != 0
-}
-
-func floating(op uint32, a, b Value) (r Value) {
-	width := uint(32)
-	var scalar uint32
-	switch op {
-	case 103, 104, 105, 106:
-		scalar = 0x8d + op - 103
-	case 116:
-		width, scalar = 64, 0x9b
-	case 117:
-		width, scalar = 64, 0x9c
-	case 122:
-		width, scalar = 64, 0x9d
-	case 148:
-		width, scalar = 64, 0x9e
-	case 224, 225:
-		scalar = 0x8b + op - 224
-	case 227:
-		scalar = 0x91
-	case 228, 229, 230, 231, 232, 233:
-		scalar = 0x92 + op - 228
-	case 234, 235:
-		scalar = 0
-	case 236, 237:
-		width, scalar = 64, 0x99+op-236
-	case 239:
-		width, scalar = 64, 0x9f
-	case 240, 241, 242, 243, 244, 245:
-		width, scalar = 64, 0xa0+op-240
-	case 246, 247:
-		width, scalar = 64, 0
-	default:
-		panic("simd: invalid float opcode")
-	}
-	for i := uint(0); i < 128/width; i++ {
-		x, y := lane(a, width, i), lane(b, width, i)
-		var z uint64
-		if scalar != 0 {
-			z, _ = numeric.Eval(scalar, x, y)
-		} else {
-			// Pseudo-min/max are ordered selections, preserving the selected operand's
-			// raw NaN/zero bits. For pmin use y<x ? y:x; for pmax use x<y ? y:x.
-			cmp := uint32(0x5d)
-			if width == 64 {
-				cmp = 0x63
-			}
-			left, right := y, x
-			if op%2 == 1 {
-				left, right = x, y
-			}
-			yes, _ := numeric.Eval(cmp, left, right)
-			z = x
-			if yes != 0 {
-				z = y
-			}
-		}
-		r = put(r, width, i, z)
-	}
-	return r
 }

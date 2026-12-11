@@ -111,16 +111,15 @@ func (c *Codec) liftFlat(t *model.Type, slots []Slot, at *int, depth uint32) (Va
 		}
 		return Value{Bits: bits}, nil
 	case model.Variant, model.Option, model.Result:
-		cs := cases(t)
 		index := slots[*at].Bits
 		*at++
-		if index >= uint64(len(cs)) {
+		if index >= uint64(variantCaseCount(t)) {
 			return Value{}, scalarTrap("invalid variant discriminant")
 		}
 		layout, _ := c.Layouts.Build(t)
 		payload := int(layout.FlatCount) - 1
 		v := Value{Case: uint32(index)}
-		if child := cs[index].Type; child != nil {
+		if child := variantCaseType(t, uint32(index)); child != nil {
 			cl, _ := c.Layouts.Build(child)
 			var converted [MaxFlatParams]Slot
 			for i, want := range cl.Flat {
@@ -147,6 +146,10 @@ func (c *Codec) liftFlat(t *model.Type, slots []Slot, at *int, depth uint32) (Va
 }
 
 func (c *Codec) LowerFlat(t *model.Type, v Value) ([]Slot, error) {
+	return c.LowerFlatInto(t, v, nil)
+}
+
+func (c *Codec) LowerFlatInto(t *model.Type, v Value, dst []Slot) ([]Slot, error) {
 	if err := c.validate(t, v, 0); err != nil {
 		return nil, err
 	}
@@ -154,8 +157,12 @@ func (c *Codec) LowerFlat(t *model.Type, v Value) ([]Slot, error) {
 	if l.FlatCount > MaxFlatParams {
 		return nil, invalid("flat value requires memory")
 	}
-	result := make([]Slot, 0, l.FlatCount)
-	return c.lowerFlat(t, v, result, 0)
+	if cap(dst)-len(dst) < int(l.FlatCount) {
+		grown := make([]Slot, len(dst), len(dst)+int(l.FlatCount))
+		copy(grown, dst)
+		dst = grown
+	}
+	return c.lowerFlat(t, v, dst, 0)
 }
 
 func (c *Codec) lowerFlat(t *model.Type, v Value, out []Slot, depth uint32) ([]Slot, error) {
@@ -237,7 +244,7 @@ func (c *Codec) lowerFlat(t *model.Type, v Value, out []Slot, depth uint32) ([]S
 		l, _ := c.Layouts.Build(t)
 		start := len(out)
 		out = append(out, Slot{wasm.I32, uint64(v.Case)})
-		if child := cases(t)[v.Case].Type; child != nil {
+		if child := variantCaseType(t, v.Case); child != nil {
 			var err error
 			out, err = c.lowerFlat(child, v.Elements[0], out, depth+1)
 			if err != nil {

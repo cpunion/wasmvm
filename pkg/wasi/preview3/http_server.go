@@ -100,12 +100,11 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		return nil, err
 	}
 	defer body.release()
-	callCtx, cancel, stop := p.startCallContext(ctx)
+	callCtx := p.startCallCtx(ctx)
 	accepted := false
 	defer func() {
 		if !accepted {
-			stop()
-			cancel()
+			callCtx.finish()
 			body.dispose(nil, httpErr("connection-terminated"))
 		}
 	}()
@@ -117,7 +116,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	body.mu.Lock()
 	body.reader = reader
 	if collector == nil || !isSnapshot {
-		body.networkStop = context.AfterFunc(callCtx, func() { body.dispose(nil, callCtx.Err()) })
+		body.networkStop = afterCancel(callCtx, func() { body.dispose(nil, callCtx.Err()) })
 	}
 	body.sizeFailure = "HTTP-request-body-size"
 	if !isSnapshot || len(request.Trailer) != 0 {
@@ -167,11 +166,11 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		reply = &collector.reply
 	}
 	if collector != nil {
-		p.runIncoming(callCtx, cancel, stop, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, collector)
+		p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, collector)
 	} else {
 		body.acquire()
 		if err = p.worker(func() {
-			p.runIncoming(callCtx, cancel, stop, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, nil)
+			p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, nil)
 		}); err != nil {
 			body.release()
 			return nil, err
@@ -180,8 +179,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	reserved = false
 	accepted = true
 	if collector != nil {
-		defer cancel()
-		defer stop()
+		defer callCtx.finish()
 		defer collector.releaseBody()
 		if collector.failure != nil {
 			return nil, collector.failure
@@ -196,8 +194,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		response, failure := reply.response, reply.failure
 		reply.mu.Unlock()
 		if failure != nil {
-			stop()
-			cancel()
+			callCtx.finish()
 			return nil, failure
 		}
 		return response, nil
@@ -205,8 +202,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		// Worker failure publishes before cancelling, so both cases can be
 		// ready. Preserve that failure while atomically abandoning the reply.
 		failure := reply.abandon()
-		stop()
-		cancel()
+		callCtx.finish()
 		if failure != nil {
 			return nil, failure
 		}
@@ -214,7 +210,7 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	}
 }
 
-func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, stop func() bool, function *component.Function, options component.CallOptions, fields *host.HTTPFields, body *httpBody, method, path, scheme, authority string, reply *httpReply, callDone chan struct{}, collector *httpCollector) {
+func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Function, options component.CallOptions, fields *host.HTTPFields, body *httpBody, method, path, scheme, authority string, reply *httpReply, callDone chan struct{}, collector *httpCollector) {
 	if callDone != nil {
 		defer close(callDone)
 		defer body.release()
@@ -226,28 +222,26 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 			if collector != nil {
 				collector.failure = httpErr("internal-error")
 			}
-			cancel()
+			callCtx.finish()
 		}
 	}()
 	defer p.releaseRequest()
 	fuel, failed := function.CallWithResultPrepared(callCtx, options, func(c *component.Caller) ([]component.Value, error) {
-		alloc := &httpMessageEntry{
-			entry: httpEntry{kind: "request"},
-			message: httpMessage{
-				headers:      fields,
-				method:       method,
-				pathVal:      path,
-				schemeVal:    scheme,
-				authorityVal: authority,
-				body:         body,
-			},
+		body.msg = httpMessage{
+			headers:      fields,
+			method:       method,
+			pathVal:      path,
+			schemeVal:    scheme,
+			authorityVal: authority,
+			body:         body,
 		}
-		alloc.message.path = &alloc.message.pathVal
-		alloc.message.scheme = &alloc.message.schemeVal
-		alloc.message.authority = &alloc.message.authorityVal
-		alloc.entry.message = &alloc.message
-		input, failed := p.publish(c, &alloc.entry)
-		return []component.Value{input}, failed
+		body.msg.path = &body.msg.pathVal
+		body.msg.scheme = &body.msg.schemeVal
+		body.msg.authority = &body.msg.authorityVal
+		body.msgEntry = httpEntry{kind: "request", message: &body.msg}
+		input, failed := p.publish(c, &body.msgEntry)
+		body.argBuf[0] = input
+		return body.argBuf[:1], failed
 	}, func(c *component.Caller, v *component.Value) error {
 		if v == nil {
 			return vm.ErrType
@@ -285,11 +279,9 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 			response.Body = &httpCallBody{
 				ReadCloser: stream,
 				body:       message.body,
+				callCtx:    callCtx,
 				done:       callDone,
-				interrupt:  context.AfterFunc(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }),
-				release:    message.body.release,
-				cancel:     cancel,
-				stop:       stop,
+				interrupt:  afterCancel(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }),
 			}
 			owned = false
 			reply.set(response, nil)
@@ -316,7 +308,7 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 	if failed != nil {
 		body.dispose(nil, failed)
 		reply.set(nil, failed)
-		cancel()
+		callCtx.finish()
 	} else if !reply.isReady() {
 		reply.set(nil, errResponseIncomplete)
 	}
@@ -325,10 +317,8 @@ func (p *HTTP) runIncoming(callCtx context.Context, cancel context.CancelFunc, s
 type httpCallBody struct {
 	io.ReadCloser
 	body      *httpBody
+	callCtx   *httpCallContext
 	once      sync.Once
-	release   func()
-	cancel    context.CancelFunc
-	stop      func() bool
 	done      <-chan struct{}
 	eof       atomic.Bool
 	interrupt func() bool
@@ -340,9 +330,12 @@ func (b *httpCallBody) discard() (err error) {
 			b.body.markUnpooled()
 		}
 		err = b.ReadCloser.Close()
-		b.release()
-		b.stop()
-		b.cancel()
+		if b.body != nil {
+			b.body.release()
+		}
+		if b.callCtx != nil {
+			b.callCtx.finish()
+		}
 	})
 	return err
 }

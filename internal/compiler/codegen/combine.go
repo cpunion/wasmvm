@@ -161,7 +161,8 @@ func (e *functionEmitter) overwrittenBeforeExit(pc int, slot slots.Slot) bool {
 		}
 		in := e.f.Code[pc]
 		op := in.Op
-		if !plainOpcode(op) || scalarCanTrap(op) || isMemoryAccess(op) && !e.provenPCs[pc] {
+		guardedField := e.structLoop != nil && e.isLoopStructAccess(in, e.structLoop)
+		if !guardedField && (!plainOpcode(op) || scalarCanTrap(op) || isMemoryAccess(op) && !e.provenPCs[pc]) {
 			return false
 		}
 		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
@@ -181,6 +182,9 @@ func (e *functionEmitter) overwrittenBeforeExit(pc int, slot slots.Slot) bool {
 		if write {
 			return true
 		}
+	}
+	if e.loopDeadOnBackedge != nil && pc == e.regionEnd && e.regionEnd != 0 {
+		return e.loopDeadOnBackedge[slot]
 	}
 	return false
 }

@@ -68,9 +68,8 @@ func TestHTTPCallContextPreservesParentAndTimeoutCause(t *testing.T) {
 	type key struct{}
 	w := worldOwnerForTest(t, WorldConfig{HTTP: HTTPConfig{Timeout: 550 * time.Millisecond}})
 	parent := context.WithoutCancel(context.WithValue(context.Background(), key{}, "request"))
-	call, finish, stop := w.HTTP().startCallContext(parent)
-	defer finish()
-	defer stop()
+	call := w.HTTP().startCallCtx(parent)
+	defer call.finish()
 	if got := call.Value(key{}); got != "request" {
 		t.Fatalf("call context value = %v", got)
 	}
@@ -135,4 +134,102 @@ func TestHTTPStreamingBodyPoolingAndBestFitTransferBuffer(t *testing.T) {
 	if &gotSmall[0] != &small[0] {
 		t.Fatal("acquireTransferBuffer did not reuse remaining 16 B buffer")
 	}
+}
+
+func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
+	w := worldOwnerForTest(t, WorldConfig{HTTP: HTTPConfig{Timeout: 5 * time.Second}})
+	p := w.HTTP()
+	parent, parentCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer parentCancel()
+	call := p.startCallCtx(parent)
+	if d, ok := call.Deadline(); !ok || time.Until(d) > time.Second {
+		t.Fatalf("call deadline = %v, ok=%v", d, ok)
+	}
+	if stop := call.AfterFunc(nil); stop() {
+		t.Fatal("nil callback stopped")
+	}
+	stop0 := call.AfterFunc(func() {})
+	if !stop0() || stop0() {
+		t.Fatal("stop0 did not stop once")
+	}
+	fired := make(chan int, 3)
+	s0 := call.AfterFunc(func() { fired <- 0 })
+	s1 := call.AfterFunc(func() { fired <- 1 })
+	s2 := call.AfterFunc(func() { fired <- 2 })
+	parentCancel()
+	for range 3 {
+		select {
+		case <-fired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("call watcher did not fire on parent cancel")
+		}
+	}
+	if s0() || s1() || s2() {
+		t.Fatal("fired call watchers reported stopped")
+	}
+	late := make(chan struct{})
+	if call.AfterFunc(func() { close(late) })() {
+		t.Fatal("late call watcher reported stopped")
+	}
+	if _, ok := any(call).(interface{ AfterFunc(func()) func() bool }); !ok {
+		t.Fatal("httpCallContext must implement AfterFunc")
+	}
+	<-late
+	call.finish()
+
+	b, err := p.newBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.release()
+	bctx := b.waitContext()
+	if _, ok := any(bctx).(interface{ AfterFunc(func()) func() bool }); !ok {
+		t.Fatal("httpBodyContext must implement AfterFunc")
+	}
+	if _, ok := bctx.Deadline(); ok || bctx.Value(struct{}{}) != nil {
+		t.Fatal("unexpected body context metadata")
+	}
+	if b.afterCancel(nil)() {
+		t.Fatal("nil body watcher reported stopped")
+	}
+	bs0 := b.afterCancel(func() {})
+	bs1 := b.afterCancel(func() {})
+	bs2 := b.afterCancel(func() {})
+	if !bs0() || bs0() || !bs1() || bs1() || !bs2() || bs2() {
+		t.Fatal("body watchers did not unregister once")
+	}
+	bodyFired := make(chan int, 3)
+	bf0 := b.afterCancel(func() { bodyFired <- 0 })
+	bf1 := b.afterCancel(func() { bodyFired <- 1 })
+	bf2 := b.afterCancel(func() { bodyFired <- 2 })
+	bodyDone := bctx.Done()
+	select {
+	case <-bodyDone:
+		t.Fatal("body Done closed prematurely")
+	default:
+	}
+	b.dispose(nil, errConnectionTerminated)
+	select {
+	case <-bodyDone:
+	default:
+		t.Fatal("body Done not closed on dispose")
+	}
+	if bctx.Err() != context.Canceled {
+		t.Fatalf("body Err after dispose = %v", bctx.Err())
+	}
+	for range 3 {
+		select {
+		case <-bodyFired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("body watcher did not fire on dispose")
+		}
+	}
+	if bf0() || bf1() || bf2() {
+		t.Fatal("fired body watchers reported stopped")
+	}
+	bodyLate := make(chan struct{})
+	if b.afterCancel(func() { close(bodyLate) })() {
+		t.Fatal("late body watcher reported stopped")
+	}
+	<-bodyLate
 }

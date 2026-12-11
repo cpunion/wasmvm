@@ -34,19 +34,20 @@ type callerAllocation struct {
 
 func (op *operation) newCaller(instance *state.Instance) *Caller {
 	op.exposed.Store(true)
+	s := op.store
 	var allocation *callerAllocation
-	if op.callerBlock == nil && op.nextCaller == 0 {
-		// Most leases need only their initial capability. Allocate a batch only
-		// after a callback actually creates another Caller in the same lease.
+	if s.callerBlock == nil && s.nextCaller == 0 {
+		// Most stores need only a single capability for one call. Allocate a
+		// batch only once a store actually creates multiple callbacks.
 		allocation = &callerAllocation{}
-		op.nextCaller = 5
+		s.nextCaller = 32
 	} else {
-		if op.callerBlock == nil || op.nextCaller == uint8(len(op.callerBlock)) {
-			op.callerBlock = new([5]callerAllocation)
-			op.nextCaller = 0
+		if s.callerBlock == nil || s.nextCaller == uint8(len(s.callerBlock)) {
+			s.callerBlock = new([32]callerAllocation)
+			s.nextCaller = 0
 		}
-		allocation = &op.callerBlock[op.nextCaller]
-		op.nextCaller++
+		allocation = &s.callerBlock[s.nextCaller]
+		s.nextCaller++
 	}
 	// Slots are consumed once, never reset or rebound. Retained header copies
 	// keep their own guard alive, including across collection and block growth.
@@ -153,7 +154,7 @@ func (c *Caller) WriteMemory(index uint32, offset uint64, src []byte) error {
 	return nil
 }
 func (s *Store) Call(ctx context.Context, fn Extern, args []Value, options CallOptions) (CallResult, error) {
-	op, err := s.begin(ctx, options)
+	op, err := s.beginCall(ctx, options)
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -161,7 +162,7 @@ func (s *Store) Call(ctx context.Context, fn Extern, args []Value, options CallO
 	return op.callPublic(fn, args)
 }
 func (s *Store) CallRef(ctx context.Context, fn Value, args []Value, options CallOptions) (CallResult, error) {
-	op, err := s.begin(ctx, options)
+	op, err := s.beginCall(ctx, options)
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -195,7 +196,7 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	if !ok {
 		return CallResult{}, ErrReference
 	}
-	var rawBuf [16]value.Value
+	var rawBuf [4]value.Value
 	var raw []value.Value
 	var err error
 	if typesHaveReference(f.Signature.Params) {
@@ -217,8 +218,21 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 		s.mu.Lock()
 		out, err = s.encodeValuesLocked(result, f.Signature.Results)
 		s.mu.Unlock()
-	} else {
-		out, err = s.encodeValuesLocked(result, f.Signature.Results)
+	} else if n := len(result); n != 0 {
+		if n <= 4 {
+			if s.resultBlock == nil || int(s.nextResult)+n > len(s.resultBlock) {
+				s.resultBlock = new([32]Value)
+				s.nextResult = 0
+			}
+			start := int(s.nextResult)
+			s.nextResult += uint8(n)
+			out = s.resultBlock[start : start+n : start+n]
+			for i, v := range result {
+				out[i] = Value{kind: f.Signature.Results[i], bits: v}
+			}
+		} else {
+			out, err = s.encodeValuesLocked(result, f.Signature.Results)
+		}
 	}
 	return CallResult{Values: out, FuelRemaining: op.fuel}, err
 }
@@ -275,30 +289,46 @@ func (s *Store) encodeValuesIntoLocked(values []value.Value, types []wasm.ValueT
 	return out, nil
 }
 func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error) {
-	if err := op.ctx.Err(); err != nil {
-		return nil, err
+	if op.parentCancelable || op.background.canceled.Load() {
+		if err := op.ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if op.depth > op.store.config.MaxReentry {
 		return nil, resourceLimit("host reentry depth")
 	}
 	op.depth++
-	limits := op.store.config.Execution
-	if len(op.frames) != 0 {
+	var w *callWorkspace
+	if op.depth == 1 && op.workspace != nil {
+		w = op.workspace
+	} else {
+		limits := op.store.config.Execution
+		if len(op.frames) != 0 {
+			var err error
+			limits, err = op.executionLimits(nil)
+			if err != nil {
+				op.depth--
+				return nil, err
+			}
+		}
 		var err error
-		limits, err = op.executionLimits(nil)
+		w, err = op.acquireWorkspace(limits)
 		if err != nil {
 			op.depth--
 			return nil, err
 		}
 	}
-	w, err := op.acquireWorkspace(limits)
-	if err != nil {
-		op.depth--
-		return nil, err
+	owned := op.depth == 1 && op.ownedWorkspace && w == op.workspace
+	if owned {
+		op.workspaceDone = false
 	}
 	e := w.execution
 	if err := e.Start(ref, args); err != nil {
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return nil, err
 	}
@@ -307,47 +337,70 @@ func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error)
 	switch status {
 	case execute.Done:
 		res := e.Results()
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return res, nil
 	case execute.Failed:
 		err := op.guestError(e.Err())
-		op.releaseWorkspace(w)
+		if owned {
+			op.workspaceDone = true
+		} else {
+			op.releaseWorkspace(w)
+		}
 		op.depth--
 		return nil, err
 	default:
-		return op.callHostLoop(w, e, status)
+		return op.callHostLoop(w, e, status, owned)
 	}
 }
 
-func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status execute.Status) ([]value.Value, error) {
+func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status execute.Status, owned bool) ([]value.Value, error) {
 	defer op.leaveCall()
-	defer op.releaseWorkspace(w)
+	completed := false
+	defer func() {
+		if owned {
+			op.workspaceDone = completed
+		} else {
+			op.releaseWorkspace(w)
+		}
+	}()
 	for {
 		switch status {
 		case execute.Done:
+			completed = true
 			return e.Results(), nil
 		case execute.Failed:
+			completed = true
 			return nil, op.guestError(e.Err())
 		case execute.HostRequest:
-			if err := op.ctx.Err(); err != nil {
-				return nil, err
+			if op.parentCancelable || op.background.canceled.Load() {
+				if err := op.ctx.Err(); err != nil {
+					completed = true
+					return nil, err
+				}
 			}
 			request := e.Host()
 			results, err := op.host(request, request.Caller)
-			if err == nil {
+			if err == nil && (op.parentCancelable || op.background.canceled.Load()) {
 				err = op.ctx.Err()
 			}
 			e.SetFuel(op.fuel)
 			if err = e.ResumeHost(results, err); err != nil {
+				completed = true
 				return nil, op.guestError(err)
 			}
 		}
 		limits, err := op.executionLimits(e)
 		if err != nil {
+			completed = true
 			return nil, err
 		}
 		if err := e.SetLimits(limits); err != nil {
+			completed = true
 			return nil, err
 		}
 		status = e.Run()
@@ -357,7 +410,8 @@ func (op *operation) callHostLoop(w *callWorkspace, e *execute.Execution, status
 func (op *operation) leaveCall() { op.depth-- }
 
 func (op *operation) host(request *execute.HostCall, in *state.Instance) ([]value.Value, error) {
-	if leaf, ok := request.Function.Host.(*state.ScalarLeaf); ok {
+	switch host := request.Function.Host.(type) {
+	case *state.ScalarLeaf:
 		var a, b uint64
 		if len(request.Args) > 0 {
 			a = request.Args[0].Lo
@@ -365,53 +419,54 @@ func (op *operation) host(request *execute.HostCall, in *state.Instance) ([]valu
 		if len(request.Args) > 1 {
 			b = request.Args[1].Lo
 		}
-		v, err := leaf.Call(request.Function.Signature, a, b)
+		v, err := host.Call(request.Function.Signature, a, b)
 		if err != nil || len(request.Function.Signature.Results) == 0 {
 			return nil, err
 		}
 		results := request.Args[:1]
 		results[0] = v
 		return results, nil
-	}
-	if access, ok := request.Function.Host.(*state.ScalarAccess); ok {
+	case *state.ScalarAccess:
 		var bits uint64
-		if access.Write {
+		if host.Write {
 			bits = request.Args[0].Lo
 		}
-		bits, err := access.Access(bits)
-		if err != nil || access.Write {
+		bits, err := host.Access(bits)
+		if err != nil || host.Write {
 			return nil, err
 		}
 		results := request.Args[:1]
 		results[0] = value.Value{Lo: bits}
 		return results, nil
+	case BorrowedScalarHostFunction:
+		return op.hostBorrowedScalar(request, in, host)
+	case ScalarHostFunction:
+		return op.hostScalar(request, in, host)
+	case BorrowedSuspendableScalarHostFunction:
+		return op.hostSuspendableScalar(request, in, host)
 	}
 	s := op.store
-	scalar, isScalar := request.Function.Host.(ScalarHostFunction)
-	borrowed, isBorrowed := request.Function.Host.(BorrowedScalarHostFunction)
-	suspendable, isSuspendableScalar := request.Function.Host.(BorrowedSuspendableScalarHostFunction)
-	var args []Value
-	var err error
-	if !isScalar && !isBorrowed && !isSuspendableScalar {
-		s.mu.Lock()
-		args, err = s.encodeValuesLocked(request.Args, request.Function.Signature.Params)
-		s.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
+	s.mu.Lock()
+	args, err := s.encodeValuesLocked(request.Args, request.Function.Signature.Params)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	caller := op.newCaller(in)
 	guard := caller.callerState
 	panicked := true
+	deactivated := false
 	// Invalidate the capability and drain an in-flight capability operation
 	// before touching the suspended continuation, including on host panic.
 	defer func() {
 		if panicked {
 			op.cancel()
 		}
-		guard.mu.Lock()
-		guard.active = false
-		guard.mu.Unlock()
+		if !deactivated {
+			guard.mu.Lock()
+			guard.active = false
+			guard.mu.Unlock()
+		}
 		for _, v := range args {
 			v.Release()
 		}
@@ -419,32 +474,6 @@ func (op *operation) host(request *execute.HostCall, in *state.Instance) ([]valu
 			v.Release()
 		}
 	}()
-	if isScalar || isBorrowed || isSuspendableScalar {
-		signature := FunctionType(request.Function.Signature)
-		var stack []uint64
-		if isSuspendableScalar {
-			stack = borrowedScalarStack(request.Args, signature)
-			var pending *HostSuspension
-			pending, err = suspendable(caller, stack)
-			if pending != nil && err == nil {
-				err = wasm.ErrTrap
-			}
-		} else if isBorrowed {
-			stack = borrowedScalarStack(request.Args, signature)
-			err = borrowed(caller, stack)
-		} else {
-			stack = scalarStack(request.Args, signature)
-			err = scalar(caller, stack)
-		}
-		panicked = false
-		if err != nil {
-			return nil, op.hostError(err)
-		}
-		guard.mu.Lock()
-		guard.active = false
-		guard.mu.Unlock()
-		return scalarResults(request.Args, stack, signature.Results), nil
-	}
 	var results []Value
 	var errResult error
 	if host, ok := request.Function.Host.(SuspendableHostFunction); ok {
@@ -466,9 +495,99 @@ func (op *operation) host(request *execute.HostCall, in *state.Instance) ([]valu
 	guard.mu.Lock()
 	guard.active = false
 	guard.mu.Unlock()
+	deactivated = true
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.decodeValuesLocked(results, request.Function.Signature.Results)
+}
+
+func (op *operation) hostBorrowedScalar(request *execute.HostCall, in *state.Instance, host BorrowedScalarHostFunction) ([]value.Value, error) {
+	caller := op.newCaller(in)
+	guard := caller.callerState
+	panicked := true
+	deactivated := false
+	defer func() {
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
+		}
+	}()
+	signature := FunctionType(request.Function.Signature)
+	stack := borrowedScalarStack(request.Args, signature)
+	err := host(caller, stack)
+	panicked = false
+	if err != nil {
+		return nil, op.hostError(err)
+	}
+	guard.mu.Lock()
+	guard.active = false
+	guard.mu.Unlock()
+	deactivated = true
+	return scalarResults(request.Args, stack, signature.Results), nil
+}
+
+func (op *operation) hostScalar(request *execute.HostCall, in *state.Instance, host ScalarHostFunction) ([]value.Value, error) {
+	caller := op.newCaller(in)
+	guard := caller.callerState
+	panicked := true
+	deactivated := false
+	defer func() {
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
+		}
+	}()
+	signature := FunctionType(request.Function.Signature)
+	stack := scalarStack(request.Args, signature)
+	err := host(caller, stack)
+	panicked = false
+	if err != nil {
+		return nil, op.hostError(err)
+	}
+	guard.mu.Lock()
+	guard.active = false
+	guard.mu.Unlock()
+	deactivated = true
+	return scalarResults(request.Args, stack, signature.Results), nil
+}
+
+func (op *operation) hostSuspendableScalar(request *execute.HostCall, in *state.Instance, host BorrowedSuspendableScalarHostFunction) ([]value.Value, error) {
+	caller := op.newCaller(in)
+	guard := caller.callerState
+	panicked := true
+	deactivated := false
+	defer func() {
+		if panicked || !deactivated || len(guard.temporary) != 0 {
+			op.cleanupCaller(guard, panicked, deactivated)
+		}
+	}()
+	signature := FunctionType(request.Function.Signature)
+	stack := borrowedScalarStack(request.Args, signature)
+	pending, err := host(caller, stack)
+	if pending != nil && err == nil {
+		err = wasm.ErrTrap
+	}
+	panicked = false
+	if err != nil {
+		return nil, op.hostError(err)
+	}
+	guard.mu.Lock()
+	guard.active = false
+	guard.mu.Unlock()
+	deactivated = true
+	return scalarResults(request.Args, stack, signature.Results), nil
+}
+
+func (op *operation) cleanupCaller(guard *callerState, panicked, deactivated bool) {
+	if panicked {
+		op.cancel()
+	}
+	if !deactivated {
+		guard.mu.Lock()
+		guard.active = false
+		guard.mu.Unlock()
+	}
+	for _, v := range guard.temporary {
+		v.Release()
+	}
 }
 
 func (op *operation) hostError(err error) error {

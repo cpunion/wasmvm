@@ -4,6 +4,7 @@ package execute
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"sync/atomic"
@@ -113,7 +114,7 @@ func (e *Execution) Start(ref uint64, args []value.Value) error {
 		e.status = HostRequest
 		return nil
 	}
-	if err := e.push(fn, nil); err != nil {
+	if err := e.pushWithParams(fn, nil, len(args)); err != nil {
 		e.fail(err)
 		return err
 	}
@@ -121,6 +122,9 @@ func (e *Execution) Start(ref uint64, args []value.Value) error {
 	return nil
 }
 func (e *Execution) push(fn *state.Function, dest []slots.Slot) error {
+	return e.pushWithParams(fn, dest, 0)
+}
+func (e *Execution) pushWithParams(fn *state.Function, dest []slots.Slot, paramCount int) error {
 	if uint64(len(e.frames)) >= uint64(e.config.Limits.MaxFrames) {
 		return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest call stack exhausted"}
 	}
@@ -152,7 +156,9 @@ func (e *Execution) push(fn *state.Function, dest []slots.Slot) error {
 	} else {
 		e.values = e.values[:needed]
 	}
-	clear(e.values[base:])
+	if base+paramCount < needed {
+		clear(e.values[base+paramCount:])
+	}
 	// Reuse frame capacity directly; the pinned LLGo scalar append otherwise
 	// allocates temporary argument storage on every guest call.
 	i := len(e.frames)
@@ -372,6 +378,13 @@ func (e *Execution) runSlotsLoop(steps uint64) (Status, uint64) {
 			if in.Op >= 0xe0 && in.Op < slots.ControlBase {
 				switch in.Op >> 16 {
 				case 0xfd:
+					op := in.Op
+					sub := op & 0xffff
+					if sub == 12 {
+						v := &code.Sources[in.Source].Wasm.Vector
+						result = value.Value{Lo: binary.LittleEndian.Uint64(v[:8]), Hi: binary.LittleEndian.Uint64(v[8:])}
+						goto write
+					}
 					var a, b, c value.Value
 					if in.A != slots.NoSlot {
 						a = values[int(in.A)]
@@ -379,19 +392,22 @@ func (e *Execution) runSlotsLoop(steps uint64) (Status, uint64) {
 					if in.B != slots.NoSlot {
 						b = values[int(in.B)]
 					}
-					op := in.Op
 					if in.C != slots.NoSlot {
 						c = values[int(in.C)]
 					}
-					im := &code.Sources[in.Source].Wasm
-					sub := op & 0xffff
 					switch {
+					case sub >= 35 && sub-84 > 9 || sub >= 14 && sub <= 20:
+						result = simd.EvalPure(op, a, b, c)
+						goto write
 					case sub <= 10 || sub >= 84 && sub <= 87 || sub == 92 || sub == 93:
+						im := &code.Sources[in.Source].Wasm
 						result, trap = instance.Memories[im.Memory].Load(op, a.Lo, im.MemoryOffset(), im.Lane, b)
 					case sub == 11 || sub >= 88 && sub <= 91:
+						im := &code.Sources[in.Source].Wasm
 						trap = instance.Memories[im.Memory].Store(op, a.Lo, im.MemoryOffset(), im.Lane, b)
 					default:
-						result = simd.Eval(im, a, b, c)
+						result = simd.Eval(&code.Sources[in.Source].Wasm, a, b, c)
+						goto write
 					}
 					goto commit
 				case 0xfb:

@@ -77,13 +77,11 @@ func (rt *resourceType) destroyHost(core *vm.Caller, rep uint64) error {
 		c.mu.Lock()
 		c.active = false
 		c.mu.Unlock()
-		if !complete {
-			for _, ref := range c.created {
+		if created := c.takeCreated(); !complete && len(created) != 0 {
+			for _, ref := range created {
 				rt.instance.cleanupResource(core, ref)
 			}
 		}
-		c.created = nil
-		c.inlineCreated = [3]*Resource{}
 	}()
 	err := rt.host.destructor(c, uint32(rep))
 	complete = err == nil

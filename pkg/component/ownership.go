@@ -211,24 +211,48 @@ func (r *resourceCodec) finishSuccess() (error, bool) {
 			return ended, false
 		}
 	}
-	escaped := r.escaped
+	created, lowered, escaped := r.created, r.lowered, r.escaped
 	r.created, r.lowered, r.escaped = nil, nil, nil
-	r.seen = referenceSet{}
+	r.seen.reset()
 	for _, ref := range escaped {
 		r.in.publishReference(ref)
 	}
-	r.inlineCreated = [6]*Resource{}
-	r.inlineLowered = [2]ownedHandle{}
+	if created != nil {
+		if len(created) <= len(r.inlineCreated) {
+			clear(created)
+		} else {
+			clear(r.inlineCreated[:])
+		}
+	}
+	if lowered != nil {
+		if len(lowered) <= len(r.inlineLowered) {
+			clear(lowered)
+		} else {
+			clear(r.inlineLowered[:])
+		}
+	}
 	return nil, true
 }
 
 func (r *resourceCodec) finishRollback(err error) error {
 	created, lowered := r.created, r.lowered
 	r.created, r.lowered, r.escaped = nil, nil, nil
-	r.seen = referenceSet{}
+	r.seen.reset()
 	defer func() {
-		r.inlineCreated = [6]*Resource{}
-		r.inlineLowered = [2]ownedHandle{}
+		if created != nil {
+			if len(created) <= len(r.inlineCreated) {
+				clear(created)
+			} else {
+				clear(r.inlineCreated[:])
+			}
+		}
+		if lowered != nil {
+			if len(lowered) <= len(r.inlineLowered) {
+				clear(lowered)
+			} else {
+				clear(r.inlineLowered[:])
+			}
+		}
 	}()
 	guard := cleanupGuard{}
 	for _, ref := range created {
@@ -406,6 +430,37 @@ type referenceSet struct {
 	inline [6]referenceEntry
 	count  uint8
 	rest   map[any]model.Kind
+}
+
+func (r *resourceCodec) reset() {
+	r.in, r.core, r.n, r.scope = nil, nil, nil, nil
+	if r.created != nil {
+		if len(r.created) <= len(r.inlineCreated) {
+			clear(r.created)
+		} else {
+			clear(r.inlineCreated[:])
+		}
+		r.created = nil
+	}
+	if r.lowered != nil {
+		if len(r.lowered) <= len(r.inlineLowered) {
+			clear(r.lowered)
+		} else {
+			clear(r.inlineLowered[:])
+		}
+		r.lowered = nil
+	}
+	r.escaped = nil
+	r.seen.reset()
+	r.borrows = 0
+}
+
+func (s *referenceSet) reset() {
+	if s.count != 0 {
+		clear(s.inline[:s.count])
+		s.count = 0
+	}
+	s.rest = nil
 }
 
 func (s *referenceSet) add(key any, kind model.Kind) bool {
