@@ -1,7 +1,7 @@
 [
   {
     "name": "core",
-    "packages": "./internal/engine/execute ./internal/compiler/codegen ./internal/compiler/ir ./internal/compiler/nativeabi",
+    "packages": "./internal/engine/execute ./internal/compiler/codegen ./internal/compiler/ir ./internal/compiler/nativeabi ./internal/core/constant ./internal/core/module",
     "inputs": "core2 core3 core_extensions"
   },
   {
@@ -11,7 +11,7 @@
   },
   {
     "name": "component",
-    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/wasi/host ./internal/binary ./internal/core/constant ./internal/core/module ./pkg/wasm",
+    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/wasi/host ./pkg/wasm",
     "inputs": "component"
   },
   {
@@ -36,7 +36,7 @@
   },
   {
     "name": "entry",
-    "packages": "./internal/cli ./internal/bench/phase",
+    "packages": "./internal/cli ./internal/bench/phase ./internal/binary",
     "inputs": "core2 core3 core_extensions preview1 wasi_threads component"
   },
   {
