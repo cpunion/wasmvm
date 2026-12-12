@@ -641,40 +641,47 @@ func (e *functionEmitter) emitLeafBody(plan *leafExpansion, results []*leafExpre
 			}
 		}
 	}
-	// Install all argument locations before allocation, even if their first use
-	// follows another expression. Aliased arguments share an expression node.
+	// Install all register-resident arguments before loading any spilled
+	// argument so a spilled load never clobbers a non-protected caller
+	// argument register that appears later in evaluation order.
 	for _, n := range order {
 		if n.op == 0 {
-			r, ok := e.registers[n.argument]
-			if !ok {
-				// Load a spilled caller argument into any free non-protected pool register.
-				found := false
-				for _, cand := range pool {
-					if protected[cand] {
-						continue
-					}
-					busy := false
-					for _, vr := range regs {
-						if vr == cand {
-							busy = true
-							break
-						}
-					}
-					if busy {
-						continue
-					}
-					loader := *e
-					loader.a = &a
-					loader.registers = nil
-					loader.frameRegister(n.argument, cand, false, false)
-					r, found = cand, true
-					break
-				}
-				if !found {
-					return nil, nil, nil, false
-				}
+			if r, ok := e.registers[e.frameRead(n.argument)]; ok {
+				regs[n] = r
 			}
-			regs[n] = r
+		}
+	}
+	for _, n := range order {
+		if n.op == 0 {
+			if _, ok := regs[n]; ok {
+				continue
+			}
+			// Load a spilled caller argument into any free non-protected pool register.
+			found := false
+			for _, cand := range pool {
+				if protected[cand] {
+					continue
+				}
+				busy := false
+				for _, vr := range regs {
+					if vr == cand {
+						busy = true
+						break
+					}
+				}
+				if busy {
+					continue
+				}
+				loader := *e
+				loader.a = &a
+				loader.registers = nil
+				loader.frameRegister(n.argument, cand, false, false)
+				regs[n], found = cand, true
+				break
+			}
+			if !found {
+				return nil, nil, nil, false
+			}
 		}
 	}
 	emitGuardedAccess := func(n *leafExpression, load bool, dstReg, valReg byte, scaledIdx *leafExpression, isScaled bool) {

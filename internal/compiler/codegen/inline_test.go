@@ -512,3 +512,64 @@ func TestExpandedInliningUnaryDiamondSwapAndTail(t *testing.T) {
 		}
 	}
 }
+
+func TestLeafSpilledArgDoesNotClobberUnprotectedArgRegister(t *testing.T) {
+	// Callee copies i64 from [arg1] to [arg0]: in post-order, arg1 (spilled)
+	// is visited before arg0 (resident in the first unprotected pool register).
+	copyCallee := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}},
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32, wasm.I64},
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x29, A: 3, B: 8}},
+			{Wasm: module.Instr{Op: 0x37, A: 3, B: 8}},
+			{Wasm: module.Instr{Op: 0x0f}},
+		},
+		Code: []slots.Instruction{
+			{Op: 0x29, Source: 0, Dst: 2, A: 1, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x37, Source: 1, Dst: slots.NoSlot, A: 0, B: 2, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 2, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+		},
+	}
+	plan, ok := planLeafExpressions(copyCallee, []slots.Slot{11, 1}, nil, true, true)
+	if !ok || plan.memStores != 1 {
+		t.Fatalf("expected guarded copy plan, got ok=%v plan=%+v", ok, plan)
+	}
+	callerSlots := make([]wasm.ValueType, 12)
+	for i := range callerSlots {
+		callerSlots[i] = wasm.I32
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		e := functionEmitter{
+			a:              &assembler{arch: arch, bounded: true, limit: 1 << 16},
+			f:              &slots.Function{Slots: callerSlots},
+			unmetered:      true,
+			frameRegisters: true,
+			usesMemory:     true,
+			guardedMemory:  true,
+		}
+		pool := e.integerRegisterPool()
+		firstReg := pool[0]
+		e.registers = map[slots.Slot]byte{11: firstReg}
+		_, _, regs, ok := e.emitLeafBody(plan, plan.values, nil, map[byte]bool{}, true)
+		if !ok {
+			t.Fatalf("%s: emitLeafBody failed", arch)
+		}
+		var arg0Reg, arg1Reg byte
+		var saw0, saw1 bool
+		for n, r := range regs {
+			if n.op == 0 && n.argument == 11 {
+				arg0Reg, saw0 = r, true
+			}
+			if n.op == 0 && n.argument == 1 {
+				arg1Reg, saw1 = r, true
+			}
+		}
+		if !saw0 || !saw1 {
+			t.Fatalf("%s: missing argument registers: saw0=%v saw1=%v", arch, saw0, saw1)
+		}
+		if arg0Reg != firstReg || arg1Reg == arg0Reg {
+			t.Fatalf("%s: spilled arg1 clobbered unprotected arg0 reg: arg0=r%d arg1=r%d want arg0=r%d distinct", arch, arg0Reg, arg1Reg, firstReg)
+		}
+	}
+}
