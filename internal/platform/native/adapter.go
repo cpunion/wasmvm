@@ -38,9 +38,21 @@ func publish(code []byte) unsafe.Pointer {
 	return C.wasmvm_publish(unsafe.Pointer(&code[0]), C.size_t(len(code)))
 }
 func unpublish(p unsafe.Pointer, n uint64) { C.wasmvm_unpublish(p, C.size_t(n)) }
-func allocate(n uint64) unsafe.Pointer     { return C.wasmvm_allocate(C.size_t(n)) }
-func deallocate(p unsafe.Pointer)          { C.wasmvm_deallocate(p) }
-func reserve(n uint64) unsafe.Pointer      { return C.wasmvm_reserve(C.size_t(n)) }
+func guardPagesSupported() bool            { return C.wasmvm_guard_pages_supported() != 0 }
+func trapTableCreate(base unsafe.Pointer, size uint64, sites []TrapSite) unsafe.Pointer {
+	if len(sites) == 0 {
+		return nil
+	}
+	return unsafe.Pointer(C.wasmvm_trap_table_create(base, C.size_t(size), (*C.struct_wasmvm_trap_site)(unsafe.Pointer(&sites[0])), C.size_t(len(sites))))
+}
+func trapTableDestroy(table unsafe.Pointer) {
+	if table != nil {
+		C.wasmvm_trap_table_destroy((*C.struct_wasmvm_trap_table)(table))
+	}
+}
+func allocate(n uint64) unsafe.Pointer { return C.wasmvm_allocate(C.size_t(n)) }
+func deallocate(p unsafe.Pointer)      { C.wasmvm_deallocate(p) }
+func reserve(n uint64) unsafe.Pointer  { return C.wasmvm_reserve(C.size_t(n)) }
 func commit(p unsafe.Pointer, previous, size uint64) bool {
 	return C.wasmvm_commit(p, C.size_t(previous), C.size_t(size)) != 0
 }

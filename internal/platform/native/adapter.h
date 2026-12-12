@@ -20,6 +20,19 @@ _Static_assert(__atomic_always_lock_free(8, 0), "control must be lock-free");
 
 void *wasmvm_publish(const void *source, size_t size);
 void wasmvm_unpublish(void *code, size_t size);
+struct wasmvm_trap_site {
+    uint32_t pc_offset;
+    uint32_t handler_offset;
+    uint64_t source;
+};
+_Static_assert(sizeof(struct wasmvm_trap_site) == 16, "trap site size");
+_Static_assert(offsetof(struct wasmvm_trap_site, handler_offset) == 4, "handler_offset");
+_Static_assert(offsetof(struct wasmvm_trap_site, source) == 8, "source");
+struct wasmvm_trap_table;
+int wasmvm_guard_pages_supported(void);
+struct wasmvm_trap_table *wasmvm_trap_table_create(const void *code_base, size_t code_size,
+                                                   const struct wasmvm_trap_site *sites, size_t count);
+void wasmvm_trap_table_destroy(struct wasmvm_trap_table *table);
 void *wasmvm_allocate(size_t size);
 void wasmvm_deallocate(void *p);
 void *wasmvm_reserve(size_t maximum);
@@ -36,6 +49,8 @@ void wasmvm_shared_fence(void);
 void wasmvm_cancel(struct wasmvm_record *ctx);
 uint32_t wasmvm_enter(const void *entry, struct wasmvm_record *ctx);
 uint32_t wasmvm_enter_integer(const void *entry, struct wasmvm_record *ctx);
+uint32_t wasmvm_enter_trapped(const void *entry, struct wasmvm_record *ctx,
+                              const struct wasmvm_trap_table *traps, uint32_t integer_only);
 uint64_t wasmvm_layout(uint32_t field);
 /* Raw CPU/OS capabilities; all zero on other targets. */
 void wasmvm_cpu_probe(uint32_t *ecx1, uint32_t *ebx7, uint32_t *ecx7, uint64_t *xcr0);

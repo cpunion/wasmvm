@@ -31,6 +31,12 @@ type functionEmitter struct {
 	x86Features                                                  X86Features
 	arm64Features                                                ARM64Features
 	usesMemory                                                   bool
+	guardedMemory                                                bool
+	guardTrap, loopGuardTrap                                     int // Encoded label + 1; zero means unused.
+	loopCallRegsSaved                                            bool
+	guardTrapPending                                             bool
+	guardTrapSource                                              uint64
+	guardTrapSites                                               []guardTrapSite
 	nativeBulk                                                   bool
 	nativeThreads                                                bool
 	sharedMemories                                               []bool
@@ -679,11 +685,70 @@ func (e *functionEmitter) literal(in slots.Instruction) {
 
 // Keep source publication and register spills off successful conversion paths.
 // Each trap site retains its original instruction offset.
+type guardTrapSite struct {
+	pcLabel      int
+	handlerLabel int
+	source       uint64
+}
+
 type nativeTrapExit struct {
 	label     int
 	code      wasm.TrapCode
 	source    uint64
 	registers *registerPlan
+}
+
+func (e *functionEmitter) beginGuardTrap(source uint64) {
+	e.guardTrapPending = true
+	e.guardTrapSource = source
+}
+
+func (e *functionEmitter) markGuardTrap() {
+	if !e.guardTrapPending {
+		return
+	}
+	e.guardTrapPending = false
+	pcLabel := e.a.label()
+	e.a.mark(pcLabel)
+	var handler int
+	if e.loopCallRegsSaved {
+		if e.loopGuardTrap == 0 {
+			e.loopGuardTrap = e.a.label() + 1
+		}
+		handler = e.loopGuardTrap - 1
+	} else {
+		if e.guardTrap == 0 {
+			e.guardTrap = e.a.label() + 1
+		}
+		handler = e.guardTrap - 1
+	}
+	e.guardTrapSites = append(e.guardTrapSites, guardTrapSite{
+		pcLabel:      pcLabel,
+		handlerLabel: handler,
+		source:       e.guardTrapSource,
+	})
+}
+
+func (e *functionEmitter) finishGuardTrap() {
+	if e.guardTrapPending {
+		panic("codegen: guarded memory trap site not marked")
+	}
+}
+
+func (e *functionEmitter) emitGuardTrap() {
+	if e.loopGuardTrap != 0 {
+		e.a.mark(e.loopGuardTrap - 1)
+		e.restoreLoopCallRegisters()
+		if e.guardTrap == 0 {
+			e.guardTrap = e.a.label() + 1
+		}
+		e.a.branch(e.guardTrap-1, false, 0)
+	}
+	if e.guardTrap != 0 {
+		e.a.mark(e.guardTrap - 1)
+		e.contextConst(nativeabi.PayloadOffset, uint64(wasm.TrapMemoryBounds))
+		e.rawStatus(nativeabi.Trap)
+	}
 }
 
 func (e *functionEmitter) trapExit(code wasm.TrapCode, source uint64) int {

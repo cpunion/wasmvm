@@ -533,6 +533,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 			e.emitNativeLoopUnrollCheck(u, header, false)
 			unrollHeader := e.a.label()
 			e.a.mark(unrollHeader)
+			e.loopCallRegsSaved = savedCallRegs
 			for i := 0; i < u.copies; i++ {
 				if i+1 < u.copies {
 					e.loopDeadOnBackedge = deadOnBackedge
@@ -541,6 +542,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 				}
 				e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 			}
+			e.loopCallRegsSaved = false
 			e.loopDeadOnBackedge = nil
 			e.frameAliases = finalAliases
 			e.pollSnapshot = snapshot
@@ -569,6 +571,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 	if start%256 == 0 {
 		e.interrupt(uint32(start))
 	}
+	e.loopCallRegsSaved = savedCallRegs
 	if scaled == nil {
 		e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 	} else {
@@ -584,6 +587,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		out.FusedIntegers++
 		e.emitMemoryRegionRange(start+6, r.end, warm, pcs, out)
 	}
+	e.loopCallRegsSaved = false
 	if e.loopBackedges == nil {
 		e.loopBackedges = map[int]loopBackedge{}
 	}

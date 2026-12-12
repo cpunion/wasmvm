@@ -103,3 +103,20 @@ const (
 	MemoryBaseOffset   = unsafe.Offsetof(Record{}.MemoryBase)
 	MemorySizeOffset   = unsafe.Offsetof(Record{}.MemorySize)
 )
+
+// GuardedMemoryBytes is the 6 GiB virtual reservation (4 GiB address space +
+// 2 GiB guard zone) used for hardware bounds-checked 32-bit linear memories.
+// Any zero-extended i32 index plus offset <= GuardedMemoryMaxOffset and access
+// width <= 16 bytes lands strictly inside the 6 GiB reservation.
+const (
+	GuardedMemoryBytes     uint64 = 6 << 30
+	GuardedMemoryMaxOffset uint64 = (2 << 30) - 16
+)
+
+// TrapSite maps one faulting machine instruction offset inside a published
+// native code image to its per-function handler stub and Wasm source offset.
+type TrapSite struct {
+	PCOffset      uint32
+	HandlerOffset uint32
+	Source        uint64
+}

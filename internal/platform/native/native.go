@@ -1,7 +1,9 @@
 package native
 
 import (
+	"cmp"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -15,6 +17,7 @@ type Code struct {
 	address     unsafe.Pointer
 	size        uint64
 	entries     []uint32
+	trapTable   unsafe.Pointer
 	retired     bool
 	integerOnly bool
 	// A closed lease keeps its pin until all admitted entries have returned.
@@ -25,7 +28,7 @@ type Code struct {
 // offsets. maxBytes is a literal budget. Interior continuation labels are not
 // entries. The compiler must validate instructions, relocations and targets.
 func Publish(code []byte, entries []uint32, maxBytes uint64) (*Code, error) {
-	return publishCode(code, entries, maxBytes, false)
+	return publishCode(code, entries, nil, maxBytes, false)
 }
 
 // PublishIntegerCode requires a compiler proof for every entry, continuation
@@ -33,10 +36,22 @@ func Publish(code []byte, entries []uint32, maxBytes uint64) (*Code, error) {
 // control/status. Such code preserves the ambient environment without a
 // transition. Arbitrary machine code must use Publish's complete environment.
 func PublishIntegerCode(code []byte, entries []uint32, maxBytes uint64) (*Code, error) {
-	return publishCode(code, entries, maxBytes, true)
+	return publishCode(code, entries, nil, maxBytes, true)
 }
 
-func publishCode(code []byte, entries []uint32, maxBytes uint64, integerOnly bool) (*Code, error) {
+// PublishTrapped publishes executable code together with hardware memory-trap
+// recovery metadata. Every site's PC and handler offset must reside within code.
+func PublishTrapped(code []byte, entries []uint32, traps []TrapSite, maxBytes uint64) (*Code, error) {
+	return publishCode(code, entries, traps, maxBytes, false)
+}
+
+// PublishIntegerCodeTrapped combines PublishIntegerCode with hardware trap
+// metadata for guarded linear memories.
+func PublishIntegerCodeTrapped(code []byte, entries []uint32, traps []TrapSite, maxBytes uint64) (*Code, error) {
+	return publishCode(code, entries, traps, maxBytes, true)
+}
+
+func publishCode(code []byte, entries []uint32, traps []TrapSite, maxBytes uint64, integerOnly bool) (*Code, error) {
 	if !Available {
 		return nil, ErrUnavailable
 	}
@@ -54,11 +69,37 @@ func publishCode(code []byte, entries []uint32, maxBytes uint64, integerOnly boo
 	if runtime.GOARCH == "arm64" && len(code)%4 != 0 {
 		return nil, ErrInvalid
 	}
+	var sortedTraps []TrapSite
+	if len(traps) != 0 {
+		sortedTraps = append([]TrapSite(nil), traps...)
+		slices.SortFunc(sortedTraps, func(a, b TrapSite) int {
+			return cmp.Compare(a.PCOffset, b.PCOffset)
+		})
+		for i, site := range sortedTraps {
+			if uint64(site.PCOffset) >= uint64(len(code)) || uint64(site.HandlerOffset) >= uint64(len(code)) {
+				return nil, ErrInvalid
+			}
+			if runtime.GOARCH == "arm64" && (site.PCOffset%4 != 0 || site.HandlerOffset%4 != 0) {
+				return nil, ErrInvalid
+			}
+			if i > 0 && sortedTraps[i-1].PCOffset == site.PCOffset {
+				return nil, ErrInvalid
+			}
+		}
+	}
 	p := publish(code)
 	if p == nil {
 		return nil, ErrUnavailable
 	}
-	return &Code{address: p, size: uint64(len(code)), entries: append([]uint32(nil), entries...), integerOnly: integerOnly}, nil
+	var table unsafe.Pointer
+	if len(sortedTraps) != 0 {
+		table = trapTableCreate(p, uint64(len(code)), sortedTraps)
+		if table == nil {
+			unpublish(p, uint64(len(code)))
+			return nil, ErrUnavailable
+		}
+	}
+	return &Code{address: p, size: uint64(len(code)), entries: append([]uint32(nil), entries...), trapTable: table, integerOnly: integerOnly}, nil
 }
 
 type Lease struct {
@@ -87,6 +128,8 @@ func (c *Code) Close() {
 
 func (c *Code) release() {
 	if c.retired && c.leases == 0 && c.address != nil {
+		trapTableDestroy(c.trapTable)
+		c.trapTable = nil
 		unpublish(c.address, c.size)
 		c.address = nil
 		c.entries = nil
@@ -343,6 +386,10 @@ func (c *Context) prepareEntry(l *Lease, entry uint32, state *State) (unsafe.Poi
 		return nil, err
 	}
 	if c.memory != nil {
+		if l.code.trapTable != nil && !c.memory.Guarded() {
+			l.end()
+			return nil, ErrInvalid
+		}
 		base, size, err := c.memory.begin()
 		if err != nil {
 			l.end()
@@ -354,7 +401,12 @@ func (c *Context) prepareEntry(l *Lease, entry uint32, state *State) (unsafe.Poi
 }
 
 func (c *Context) runEntry(l *Lease, address unsafe.Pointer, r *record) Exit {
-	status := enter(address, unsafe.Pointer(r), l.code.integerOnly)
+	var status Exit
+	if l.code.trapTable != nil {
+		status = enterTrapped(address, unsafe.Pointer(r), l.code.trapTable, l.code.integerOnly)
+	} else {
+		status = enter(address, unsafe.Pointer(r), l.code.integerOnly)
+	}
 	runtime.KeepAlive(c)
 	runtime.KeepAlive(l)
 	l.end()

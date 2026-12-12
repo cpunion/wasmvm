@@ -12,6 +12,9 @@ func CPUFeatures() uint32 { return 0 }
 
 func publish([]byte) unsafe.Pointer                                              { return nil }
 func unpublish(unsafe.Pointer, uint64)                                           {}
+func guardPagesSupported() bool                                                  { return false }
+func trapTableCreate(unsafe.Pointer, uint64, []TrapSite) unsafe.Pointer          { return nil }
+func trapTableDestroy(unsafe.Pointer)                                            {}
 func allocate(uint64) unsafe.Pointer                                             { return nil }
 func deallocate(unsafe.Pointer)                                                  {}
 func reserve(uint64) unsafe.Pointer                                              { return nil }
@@ -25,6 +28,7 @@ func sharedFill(unsafe.Pointer, uint64, byte)                                   
 func sharedFence()                                                               {}
 func cancel(unsafe.Pointer)                                                      {}
 func enter(unsafe.Pointer, unsafe.Pointer, bool) Exit                            { return 0 }
+func enterTrapped(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, bool) Exit     { return 0 }
 func layout(uint32) uint64                                                       { return 0 }
 func probeFP(unsafe.Pointer, unsafe.Pointer, Exit) bool                          { return false }
 func probeIntegerFP(unsafe.Pointer, unsafe.Pointer, Exit) bool                   { return false }

@@ -77,6 +77,7 @@ type CompiledFunction struct {
 	NativeAllocationBatch         uint32
 	CallRelocations               []CallRelocation
 	DispatchRelocations           []uint32
+	TrapSites                     []nativeabi.TrapSite
 }
 
 // CompileFunction consumes trusted, immutable output of slot lowering. It emits
@@ -161,6 +162,9 @@ type Config struct {
 	// NativeCallLimits uses host-checked effective slot/depth bounds in the
 	// private call view. Every linked body must use the same convention.
 	NativeCallLimits bool
+	// GuardedMemory enables hardware signal-trapping bounds checks against a
+	// 6 GiB PROT_NONE virtual reservation for single private 32-bit 64-KiB memory.
+	GuardedMemory bool
 }
 
 const (
@@ -221,6 +225,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		pageSize = config.MemoryPageSizes[0]
 	}
 	if pageSize == 65536 && config.MemoryMinimumPages > 65536 {
+		return nil, wasm.ErrInvalid
+	}
+	if config.GuardedMemory && (!unmetered || pageSize != 65536 || config.MemoryCount > 1 || len(config.SharedMemories) != 0 && config.SharedMemories[0]) {
 		return nil, wasm.ErrInvalid
 	}
 	if config.X86Features&^x86KnownFeatures != 0 || arch != "amd64" && config.X86Features != 0 {
@@ -335,6 +342,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.sharedDefaultMemory = e.sharedDefaultMemory && e.memoryViews
+	e.guardedMemory = config.GuardedMemory && unmetered && e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
 	// Leaf functions with high register pressure on ARM64 can save x26-x28
 	// across the whole body and reclaim all 18 integer registers.
 	e.leafCallRegisters = arch == "arm64" && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory && len(f.Slots) > 15
@@ -767,6 +775,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitCallResumes(pcs)
 	e.emitSharedSizeReloads()
 	e.emitTrapExits()
+	e.emitGuardTrap()
 	e.emitLinkedDispatch(config)
 	linkedEntry := e.emitCallStart(pcs, initialPlan)
 	if e.leafCallRegisters {
@@ -814,6 +823,18 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	for _, label := range e.dispatchRelocations {
 		position, _ := a.labelAt(label)
 		out.DispatchRelocations = append(out.DispatchRelocations, out.Entry.BodyOffset+uint32(position))
+	}
+	if len(e.guardTrapSites) != 0 {
+		out.TrapSites = make([]nativeabi.TrapSite, 0, len(e.guardTrapSites))
+		for _, site := range e.guardTrapSites {
+			pcPos, _ := a.labelAt(site.pcLabel)
+			handlerPos, _ := a.labelAt(site.handlerLabel)
+			out.TrapSites = append(out.TrapSites, nativeabi.TrapSite{
+				PCOffset:      out.Entry.BodyOffset + uint32(pcPos),
+				HandlerOffset: out.Entry.BodyOffset + uint32(handlerPos),
+				Source:        site.source,
+			})
+		}
 	}
 	return out, nil
 }

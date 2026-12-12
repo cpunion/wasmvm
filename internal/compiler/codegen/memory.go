@@ -79,33 +79,59 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 	load, size := memoryAccess(in.Op)
 	wide := e.f.Slots[in.A] == wasm.I64
 	source := e.f.Sources[in.Source].Wasm
+	guarded := e.guardedMemory && !proven && !wide && offset <= nativeabi.GuardedMemoryMaxOffset
 	trap := 0
-	if !proven {
+	if !proven && !guarded {
 		trap = e.trapExit(wasm.TrapMemoryBounds, source.Offset)
 	}
 	// Keep the i32 path zero-extended. The i64 path checks carry from both
 	// address+offset and the complete access end before comparing the length.
 	vector := nativeVectorMemoryOpcode(in.Op)
-	if e.unmetered && e.a.arch == "amd64" && proven && !wide && offset <= math.MaxInt32 {
+	if e.unmetered && e.a.arch == "amd64" && (proven || guarded) && !wide && offset <= math.MaxInt32 {
 		if operand.constant && uint64(operand.bits)+offset <= math.MaxInt32 {
+			if guarded {
+				e.beginGuardTrap(source.Offset)
+			}
 			e.memoryAMD64At(in, load, size, 4, uint32(uint64(operand.bits)+offset))
+			if guarded {
+				e.finishGuardTrap()
+			}
 			e.directMemoryOperands++
 			return
 		}
 		if r, ok := e.registers[in.A]; ok && operand.canonical {
+			if guarded {
+				e.beginGuardTrap(source.Offset)
+			}
 			e.memoryAMD64At(in, load, size, r, uint32(offset))
+			if guarded {
+				e.finishGuardTrap()
+			}
 			e.directMemoryOperands++
 			return
 		}
+		if guarded {
+			e.slotLoad(in.A, 0, false, false)
+			e.beginGuardTrap(source.Offset)
+			e.memoryAMD64At(in, load, size, 0, uint32(offset))
+			e.finishGuardTrap()
+			return
+		}
 	}
-	if e.a.arch == "arm64" && proven {
-		if e.unmetered && !wide && operand.constant && (!vector || vectorDirectMemory(in.Op)) {
+	if e.a.arch == "arm64" && (proven || guarded) && !wide {
+		if e.unmetered && operand.constant && (!vector || vectorDirectMemory(in.Op)) {
 			total := uint64(operand.bits) + offset
 			if total%uint64(size) == 0 && total/uint64(size) < 4096 {
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
 				if vector {
 					e.vectorMemoryARM64(in, load, size, 16, 31, uint32(total)/size)
 				} else {
 					e.memoryARM64(in, load, size, 16, 31, uint32(total)/size)
+				}
+				if guarded {
+					e.finishGuardTrap()
 				}
 				e.directMemoryOperands++
 				return
@@ -120,29 +146,103 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 					e.a.word(0x91000209 | uint32(offset)<<10)
 					base = 9
 				}
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
 				if vector {
 					e.vectorMemoryARM64(in, load, size, base, r, 0)
 				} else {
 					e.memoryARM64(in, load, size, base, r, 0)
+				}
+				if guarded {
+					e.finishGuardTrap()
 				}
 				return
 			}
 			if offset%uint64(size) == 0 && offset/uint64(size) < 4096 && (!vector || vectorDirectMemory(in.Op)) {
 				// Larger scaled immediates use a widened complete address.
 				e.a.word(0x8b204209 | uint32(r)<<16)
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
 				if vector {
 					e.vectorMemoryARM64(in, load, size, 9, 31, uint32(offset)/size)
 				} else {
 					e.memoryARM64(in, load, size, 9, 31, uint32(offset)/size)
 				}
+				if guarded {
+					e.finishGuardTrap()
+				}
 				return
 			}
-			if vector {
+			if offset < 1<<24 && (!vector || vectorDirectMemory(in.Op)) {
+				e.a.word(0x91400209 | uint32(offset>>12)<<10)
+				if lo := uint32(offset & 4095); lo != 0 {
+					e.a.word(0x91000129 | lo<<10)
+				}
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 9, r, 0)
+				} else {
+					e.memoryARM64(in, load, size, 9, r, 0)
+				}
+				if guarded {
+					e.finishGuardTrap()
+				}
+				return
+			}
+			if vector || guarded {
 				e.a.word(0x8b204209 | uint32(r)<<16)
 				e.memoryOffsetARM64(offset)
-				e.vectorMemoryARM64(in, load, size, 9, 31, 0)
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 9, 31, 0)
+				} else {
+					e.memoryARM64(in, load, size, 9, 31, 0)
+				}
+				if guarded {
+					e.finishGuardTrap()
+				}
 				return
 			}
+		}
+		if guarded {
+			e.slotLoad(in.A, 0, false, false)
+			if offset == 0 && (!vector || vectorDirectMemory(in.Op)) {
+				e.beginGuardTrap(source.Offset)
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 16, 9, 0)
+				} else {
+					e.memoryARM64(in, load, size, 16, 9, 0)
+				}
+				e.finishGuardTrap()
+				return
+			}
+			if offset%uint64(size) == 0 && offset/uint64(size) < 4096 && (!vector || vectorDirectMemory(in.Op)) {
+				e.a.word(0x8b090209) // add x9, x16, x9
+				e.beginGuardTrap(source.Offset)
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 9, 31, uint32(offset)/size)
+				} else {
+					e.memoryARM64(in, load, size, 9, 31, uint32(offset)/size)
+				}
+				e.finishGuardTrap()
+				return
+			}
+			e.memoryOffsetARM64(offset)
+			e.a.word(0x8b090209) // add x9, x16, x9
+			e.beginGuardTrap(source.Offset)
+			if vector {
+				e.vectorMemoryARM64(in, load, size, 9, 31, 0)
+			} else {
+				e.memoryARM64(in, load, size, 9, 31, 0)
+			}
+			e.finishGuardTrap()
+			return
 		}
 	}
 	if e.a.arch == "arm64" && !proven && !wide && !(e.memoryViews && e.sharedDefaultMemory) && (!vector || vectorDirectMemory(in.Op)) {
@@ -260,6 +360,11 @@ func (e *functionEmitter) memoryOffsetARM64(offset uint64) {
 	}
 	if offset < 4096 {
 		e.a.word(0x91000129 | uint32(offset)<<10)
+	} else if offset < 1<<24 {
+		e.a.word(0x91400129 | uint32(offset>>12)<<10)
+		if lo := uint32(offset & 4095); lo != 0 {
+			e.a.word(0x91000129 | lo<<10)
+		}
 	} else {
 		e.constant(1, offset)
 		e.a.word(0x8b0a0129)
@@ -271,6 +376,7 @@ func (e *functionEmitter) memoryAddressARM64(ins uint32, r, base, index byte, sc
 }
 
 func (e *functionEmitter) memoryAddressARM64Scaled(ins uint32, r, base, index byte, scaledOffset uint32, scaled bool) {
+	e.markGuardTrap()
 	if index != 31 {
 		// Register offset with UXTW preserves Wasm i32 address wrapping.
 		// When scaled is true, S=1 shifts the zero-extended index by log2(size).
@@ -375,6 +481,7 @@ func (e *functionEmitter) memoryAMD64Indexed(in slots.Instruction, load bool, si
 		if size == 8 {
 			prefix = 0xf2
 		}
+		e.markGuardTrap()
 		e.a.bytes(prefix)
 		e.a.bytes(0x41 | (r>>3)<<2 | (index>>3)<<1)
 		opcode := byte(0x11)
@@ -395,6 +502,7 @@ func (e *functionEmitter) memoryAMD64Indexed(in slots.Instruction, load bool, si
 	if load {
 		signed := in.Op == 0x2c || in.Op == 0x2e || in.Op == 0x30 || in.Op == 0x32 || in.Op == 0x34
 		wide := size == 8 || signed && in.Op >= 0x30
+		e.markGuardTrap()
 		rex := byte(0x41) | (r>>3)<<2 | (index>>3)<<1
 		if wide {
 			rex |= 8
@@ -425,6 +533,7 @@ func (e *functionEmitter) memoryAMD64Indexed(in slots.Instruction, load bool, si
 			e.slotStore(slot, 0, true)
 		}
 	} else {
+		e.markGuardTrap()
 		if size == 2 {
 			e.a.bytes(0x66)
 		}

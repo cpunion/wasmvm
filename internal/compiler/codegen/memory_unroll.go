@@ -236,6 +236,7 @@ func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int,
 	unrollHeader := e.a.label()
 	e.a.mark(unrollHeader)
 	cmp := e.f.Code[r.end]
+	e.loopCallRegsSaved = savedCallRegs
 	for i := 0; i < u.copies; i++ {
 		if i+1 == u.copies {
 			e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
@@ -253,6 +254,7 @@ func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int,
 			}
 		}
 	}
+	e.loopCallRegsSaved = false
 	if savedCallRegs {
 		e.pollSnapshot = &frameSnapshot{savedCallRegs: true}
 	}

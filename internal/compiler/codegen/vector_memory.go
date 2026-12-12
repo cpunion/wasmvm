@@ -53,6 +53,7 @@ func (e *functionEmitter) vectorMemoryARM64Scaled(in slots.Instruction, load boo
 	if vectorDirectMemory(in.Op) {
 		e.memoryAddressARM64Scaled(ins, d, base, index, scaledOffset, scaled)
 	} else {
+		e.markGuardTrap()
 		e.a.word(ins | 9<<5 | uint32(d)) // LD1/ST1 require a complete address.
 	}
 	if op >= 1 && op <= 6 {
@@ -98,6 +99,7 @@ func (e *functionEmitter) vectorMemoryAMD64Indexed(in slots.Instruction, load bo
 			if e.x86Features&X86AVX2 != 0 {
 				e.vectorAccessVEXAMD64(code, d, index, offset, scale)
 			} else {
+				e.markGuardTrap()
 				e.a.bytes(0x66, 0x41|(d>>3)<<2|(index>>3)<<1, 0x0f, 0x38, code)
 				e.a.xscaledMemoryAddress(d, index, offset, scale)
 			}
@@ -126,6 +128,7 @@ func (e *functionEmitter) vectorMemoryAMD64Indexed(in slots.Instruction, load bo
 			e.a.bytes(byte(lane * size))
 		}
 		e.a.xfloatMove(size == 8, false, 11, 1) // Preserve address RAX; value in RCX.
+		e.markGuardTrap()
 		if size == 2 {
 			e.a.bytes(0x66)
 		}
@@ -139,6 +142,7 @@ func (e *functionEmitter) vectorMemoryAMD64Indexed(in slots.Instruction, load bo
 		e.a.xscaledMemoryAddress(1, index, offset, scale)
 	} else {
 		// Splat and lane loads read exactly their scalar width into RCX.
+		e.markGuardTrap()
 		if size <= 2 {
 			e.a.bytes(0x41|(index>>3)<<1, 0x0f, 0xb6+byte(size-1))
 			e.a.xscaledMemoryAddress(1, index, offset, scale)
@@ -173,6 +177,7 @@ func (e *functionEmitter) vectorLaneMemoryAMD64(in slots.Instruction, load bool,
 		e.vectorMove(d, r)
 		r = d
 	}
+	e.markGuardTrap()
 	e.a.bytes(0x66)
 	rex := byte(0x41) | (r>>3)<<2 | (index>>3)<<1 // R10 base.
 	if size == 8 {
@@ -205,6 +210,7 @@ func (e *functionEmitter) vectorLaneMemoryAMD64(in slots.Instruction, load bool,
 
 // Unary VEX.128.66.0F38 forms share the scalar address encoder.
 func (e *functionEmitter) vectorAccessVEXAMD64(opcode, reg, index byte, offset uint32, scale byte) {
+	e.markGuardTrap()
 	second := byte(0xc2)
 	if reg >= 8 {
 		second &^= 0x80
@@ -217,6 +223,7 @@ func (e *functionEmitter) vectorAccessVEXAMD64(opcode, reg, index byte, offset u
 }
 
 func (e *functionEmitter) vectorAccessAMD64(prefix, opcode, reg, index byte, offset uint32, scale byte) {
+	e.markGuardTrap()
 	e.a.bytes(prefix, 0x41|(reg>>3)<<2|(index>>3)<<1, 0x0f, opcode)
 	e.a.xscaledMemoryAddress(reg, index, offset, scale)
 }
