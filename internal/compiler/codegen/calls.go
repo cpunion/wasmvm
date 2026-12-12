@@ -147,6 +147,10 @@ func (e *functionEmitter) callEntryFrame(pc uint64) {
 }
 
 func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
+	return e.linkedCallBody(pc, callee, 0, true)
+}
+
+func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirectFallback int, preserveRegs bool) bool {
 	in := e.f.Code[pc]
 	indirect := in.Op == 0x11 || in.Op == 0x14
 	count := in.Count
@@ -164,7 +168,11 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		return false
 	}
 	a := e.a
-	fallback, cancelled, resume := a.label(), a.label(), a.label()
+	fallback := indirectFallback
+	if !indirect {
+		fallback = a.label()
+	}
+	cancelled, resume := a.label(), a.label()
 	inputs, parameters := a.label(), a.label()
 	if e.nativeFunction == 0 {
 		// Wasm function indices occupy one word in the private call record.
@@ -184,7 +192,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		}
 		e.branch(fallback, "hs")
 	}
-	pairedLimits := e.a.arch == "arm64" && e.nativeCallLimits && e.frameRegisters && !indirect
+	pairedLimits := e.a.arch == "arm64" && e.nativeCallLimits && e.frameRegisters
 	if pairedLimits {
 		// CallSlots (16) and CallDepth (24) are adjacent words in the call header.
 		e.callPair(7, 1, e.callReg(2), nativeabi.CallSlotsOffset, false)
@@ -208,13 +216,23 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 			e.callConst(1, totalBytes)
 			e.callAdd(0, 0, 1)
 		}
+	} else if e.a.arch == "arm64" && e.frameRegisters && indirect {
+		// callReg(5) = x16 already holds callee.Slots from linkedIndirect.
+		if len(e.f.Slots) == 0 {
+			e.callMove(0, 5)
+		} else if len(e.f.Slots) <= 4095 {
+			a.word(0x91000000 | uint32(len(e.f.Slots))<<10 | uint32(e.callReg(5))<<5 | uint32(e.callReg(0))) // add x9, x16, #callerSlots
+		} else {
+			e.callConst(0, uint64(len(e.f.Slots)))
+			e.callAdd(0, 0, 5)
+		}
+		a.word(0x8b001000 | uint32(e.callReg(0))<<16 | uint32(e.callReg(callUsed))<<5 | uint32(e.callReg(0))) // add x9, x28, x9, lsl #4
 	} else {
 		e.callStateLoad(0, nativeabi.UsedOffset)
 		if indirect {
-			e.callLoad(1, e.callContext(), uint32(nativeabi.PayloadOffset))
-			e.callMemory(1, e.callReg(1), 0, false, true)
-			e.callConst(7, uint64(len(e.f.Slots)))
-			e.callAdd(1, 1, 7)
+			// callReg(5) holds callee.Slots from linkedIndirect.
+			e.callConst(1, uint64(len(e.f.Slots)))
+			e.callAdd(1, 1, 5)
 			e.callShift(1, 4)
 		} else {
 			e.callConst(1, uint64(len(e.f.Slots)+len(callee.Slots))*16)
@@ -233,11 +251,16 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		e.callCompare(1, 0)
 		e.branch(fallback, "lo")
 	}
+	if indirect {
+		// Save checked dispatch rowPtr once into scratch Payload[0] before
+		// callZeroDynamic/callMeta overwrite callReg(3).
+		e.callStore(3, e.callContext(), uint32(nativeabi.PayloadOffset))
+	}
 	args := e.f.Args[in.Extra : in.Extra+count]
 	dests := e.f.Args[in.Extra+in.Count : uint32(end)]
 	needsCancelled := indirect || len(args) > 8 || !indirect && uint32(len(callee.Slots))-count >= 256
-	if !indirect {
-		if e.unmetered && e.frameRegisters && !needsCancelled && len(e.registerSlots) != 0 {
+	if !indirect || preserveRegs {
+		if e.unmetered && e.frameRegisters && len(e.f.Handlers) == 0 && len(e.f.Prompts) == 0 && (!needsCancelled || indirect && len(args) <= 8) && len(e.registerSlots) != 0 {
 			var live []slots.Slot
 			var scan functionEmitter
 			canScan := pc+1 < len(e.f.Code) && (pc+1)%256 != 0 && !e.regionStarts[pc+1]
@@ -251,8 +274,17 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 					allocationLimit: e.allocationBlockEnd(pc + 1),
 				}
 			}
+			var indirectInput slots.Slot = slots.NoSlot
+			if indirect {
+				indirectInput = e.f.Args[in.Extra+in.Count-1]
+			}
 			for _, s := range e.registerSlots {
 				dead := !e.f.Slots[s].IsReference() && (slices.Contains(dests, s) || canScan && scan.overwrittenBeforeExit(pc+1, s))
+				if dead && indirect && (s == indirectInput || slices.Contains(args, s)) {
+					// If callZeroDynamic cancels, execution resumes at pc and
+					// re-reads the indirect selector and arguments from the frame.
+					dead = false
+				}
 				if dead && slices.Contains(args, s) {
 					typ := e.f.Slots[s]
 					_, inInt := e.registers[e.frameRead(s)]
@@ -287,8 +319,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		e.callAdd(4, 4, 0)
 	}
 	if indirect {
-		e.callLoad(5, e.callContext(), uint32(nativeabi.PayloadOffset))
-		e.callMemory(5, e.callReg(5), 0, false, true)
+		// callReg(5) still holds callee.Slots (spillRegisters never touches callReg(5)).
 		e.callZeroDynamic(count, cancelled)
 	} else {
 		e.callZero(uint32(len(callee.Slots)), count, cancelled)
@@ -345,7 +376,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 			slot := args[i]
 			typ := e.f.Slots[slot]
 			carrier, hasCarrier := e.callArgumentRegister(len(args), i, typ)
-			if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && !indirect && (typ == wasm.I32 || typ == wasm.I64) {
+			if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && (typ == wasm.I32 || typ == wasm.I64) {
 				if reg, ok := e.registers[e.frameRead(slot)]; ok {
 					// Guest registers survive spillRegisters and callZero on ARM64;
 					// write the child slot directly without reloading from the caller frame.
@@ -414,7 +445,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 			e.callMemory(0, e.callReg(1), 4, false, true)
 			e.callStore(0, e.callContext(), uint32(nativeabi.FunctionOffset))
 		}
-		e.callAdvance(1, 16)
+		e.callAdvance(1, int(dispatchBranchOffset(e.a.arch)))
 		e.callEntryFrame(0)
 		if useRAS {
 			a.word(0xd63f0000 | uint32(e.callReg(1))<<5) // blr x10
@@ -475,7 +506,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 	}
 	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
 		label: fallback, pc: uint32(pc), cont: uint32(pc + 1), source: source,
-		status: nativeabi.Call, raw: indirect, registers: plan,
+		status: nativeabi.Call, raw: indirect && !preserveRegs, registers: plan,
 	})
 	return true
 }

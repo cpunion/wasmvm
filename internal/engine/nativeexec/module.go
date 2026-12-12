@@ -210,20 +210,68 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	var linkedSignatures []uint32
 	var wantExpansion map[*slots.Function]bool
 	if hasCalls {
-		// Index structurally identical types once. Bound code expansion per type,
-		// independently of map iteration order and table contents at instantiation.
+		// Index structurally identical types once. Prefer functions referenced
+		// by tables, ref.func, or exports so indirect devirtualization targets
+		// real table entries without depending on map iteration order.
 		keys = m.IR.Validated.TypeLabels()
+		referenced := map[uint32]bool{}
+		for _, elem := range definition.Elements {
+			for _, fnIdx := range elem.Functions {
+				referenced[fnIdx] = true
+			}
+			for _, expr := range elem.Expressions {
+				for _, ins := range expr {
+					if ins.Op == 0xd2 {
+						referenced[ins.A] = true
+					}
+				}
+			}
+		}
+		for _, exp := range definition.Exports {
+			if exp.Kind == 0 {
+				referenced[exp.Index] = true
+			}
+		}
+		for _, f := range m.Functions {
+			for _, ins := range f.Code {
+				if ins.Op == 0xd2 {
+					referenced[f.Sources[ins.Source].Wasm.A] = true
+				}
+			}
+		}
 		bySignature := map[uint32][]uint32{}
 		leafCandidates = map[uint32]bool{}
+		var fallbackBySig map[uint32][]uint32
 		for i, f := range m.Functions {
+			fnIdx := importedFunctions + uint32(i)
 			key := keys[definition.Functions[i].Type]
 			if codegen.CanExpandLeaf(f, callees) {
-				leafCandidates[importedFunctions+uint32(i)] = true
-				if len(bySignature[key]) < 4 {
-					bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
+				leafCandidates[fnIdx] = true
+				if referenced[fnIdx] {
+					if len(bySignature[key]) < 4 {
+						bySignature[key] = append(bySignature[key], fnIdx)
+					}
+				} else if len(bySignature[key]) < 4 {
+					if fallbackBySig == nil {
+						fallbackBySig = map[uint32][]uint32{}
+					}
+					if len(fallbackBySig[key]) < 4 {
+						fallbackBySig[key] = append(fallbackBySig[key], fnIdx)
+					}
 				}
 			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
-				leafCandidates[importedFunctions+uint32(i)] = true
+				leafCandidates[fnIdx] = true
+				if referenced[fnIdx] && len(bySignature[key]) < 4 {
+					bySignature[key] = append(bySignature[key], fnIdx)
+				}
+			}
+		}
+		for key, list := range fallbackBySig {
+			for _, fnIdx := range list {
+				if len(bySignature[key]) >= 4 {
+					break
+				}
+				bySignature[key] = append(bySignature[key], fnIdx)
 			}
 		}
 		indirect = map[uint32][]uint32{}
@@ -290,7 +338,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			var newDispatchBytes uint64
 			if err == nil {
 				if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
-					newDispatchBytes = uint64(len(linkedSignatures)) * 32
+					newDispatchBytes = uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
 				}
 				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
 					err = wasm.ErrLimit

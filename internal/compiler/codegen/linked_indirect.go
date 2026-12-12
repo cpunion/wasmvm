@@ -8,6 +8,23 @@ import (
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
+// DispatchRowBytes returns the byte stride of one linked indirect dispatch row.
+// ARM64 packs the branch word directly at offset 12 (16-byte rows); AMD64 uses
+// 32-byte rows to keep 5-byte relative jumps aligned and padded.
+func DispatchRowBytes(arch string) uint32 {
+	if arch == "arm64" {
+		return 16
+	}
+	return 32
+}
+
+func dispatchBranchOffset(arch string) uint32 {
+	if arch == "arm64" {
+		return 12
+	}
+	return 16
+}
+
 // Definitions have consecutive Store identities. Check the actual instance's
 // identity after the range lookup so a different allocation layout falls back
 // safely. Imports and structural subtypes use the common checked dispatcher.
@@ -21,6 +38,10 @@ func (e *functionEmitter) linkedIndirect(pc int, config Config) bool {
 	if uint64(source.A) >= uint64(len(config.LinkedTypeLabels)) || in.Count == 0 {
 		return false
 	}
+	resultsCount := len(e.f.Sources[in.Source].Outputs)
+	if uint64(in.Extra)+uint64(in.Count)+uint64(resultsCount) > uint64(len(e.f.Args)) {
+		return false
+	}
 	first := config.FunctionCount - count
 	offset, valid := nativeabi.TablePairOffset(config.FunctionCount, source.B)
 	if in.Op == 0x11 && !valid {
@@ -30,58 +51,97 @@ func (e *functionEmitter) linkedIndirect(pc int, config Config) bool {
 		e.linkedDispatch, e.hasLinkedDispatch = e.a.label(), true
 	}
 	fallback := e.a.label()
-	e.spillRegisters()
+	// On ARM64, callReg(0..7) are disjoint from all guest registers, so we keep
+	// guest registers live across validation checks and spill only live non-dead
+	// slots once the fast path commits (cold fallback spills out of line).
+	preserveRegs := e.a.arch == "arm64"
+	if !preserveRegs {
+		e.spillRegisters()
+	}
 	e.callLoad(2, e.callContext(), uint32(nativeabi.RuntimeDataOffset))
-	e.callTest(2)
-	e.branch(fallback, "eq")
+	e.callBranchZero(2, fallback, false)
 	input := e.f.Args[in.Extra+in.Count-1]
 	if in.Op == 0x11 {
-		e.callMemory(0, e.callFrame(), uint32(input)*16, false, e.f.Slots[input] != wasm.I64)
-		e.callLoad(1, e.callReg(2), uint32(offset))
-		e.callCompare(0, 1)
-		e.branch(fallback, "hs")
-		e.callLoad(1, e.callReg(2), uint32(offset+8))
-		e.callShift(0, 3)
-		e.callAdd(0, 0, 1)
-		e.callLoad(0, e.callReg(0), 0)
+		narrowIdx := e.f.Slots[input] != wasm.I64
+		if preserveRegs {
+			if reg, ok := e.registers[e.frameRead(input)]; ok {
+				e.registerMove(e.callReg(0), reg, !narrowIdx)
+			} else {
+				e.callMemory(0, e.callFrame(), uint32(input)*16, false, narrowIdx)
+			}
+			lenReg, hasLen := e.runtimeRegisters[uint32(offset)]
+			baseReg, hasBase := e.runtimeRegisters[uint32(offset+8)]
+			if hasLen && hasBase {
+				e.a.word(0xeb00001f | uint32(lenReg)<<16 | uint32(e.callReg(0))<<5) // cmp x9, xLen
+				e.branch(fallback, "hs")
+				e.a.word(0xf8607800 | uint32(e.callReg(0))<<16 | uint32(baseReg)<<5 | uint32(e.callReg(0))) // ldr x9, [xBase, x9, lsl #3]
+			} else {
+				e.callPair(1, 3, e.callReg(2), uint32(offset), false)
+				e.callCompare(0, 1)
+				e.branch(fallback, "hs")
+				e.a.word(0xf8607800 | uint32(e.callReg(0))<<16 | uint32(e.callReg(3))<<5 | uint32(e.callReg(0))) // ldr x9, [x14, x9, lsl #3]
+			}
+		} else {
+			e.callMemory(0, e.callFrame(), uint32(input)*16, false, narrowIdx)
+			e.callLoad(1, e.callReg(2), uint32(offset))
+			e.callCompare(0, 1)
+			e.branch(fallback, "hs")
+			e.callLoad(1, e.callReg(2), uint32(offset+8))
+			e.callIndexedLoad8(0, 1)
+		}
 	} else {
-		e.callLoad(0, e.callFrame(), uint32(input)*16)
+		if preserveRegs {
+			if reg, ok := e.registers[e.frameRead(input)]; ok {
+				e.registerMove(e.callReg(0), reg, true)
+			} else {
+				e.callLoad(0, e.callFrame(), uint32(input)*16)
+			}
+		} else {
+			e.callLoad(0, e.callFrame(), uint32(input)*16)
+		}
 	}
-	e.callMove(5, 0)
-	e.callLoad(1, e.callReg(2), first*8)
-	e.callSubtract(0, 1)
-	e.callConst(1, uint64(count))
-	e.callCompare(0, 1)
+	e.callMove(5, 0) // callReg(5) = funcref
+	if r, ok := e.runtimeRegisters[first*8]; ok && preserveRegs {
+		e.a.word(0xcb000000 | uint32(r)<<16 | uint32(e.callReg(0))<<5 | uint32(e.callReg(0))) // sub x9, x9, xFirst
+	} else {
+		e.callLoad(1, e.callReg(2), first*8)
+		e.callSubtract(0, 1)
+	}
+	e.callMove(6, 0) // callReg(6) = delta (preserved across verification)
+	e.callCompareImm(0, uint64(count))
 	e.branch(fallback, "hs")
 	// Verify the identity at the selected module index before trusting its row.
-	e.callConst(1, uint64(first))
-	e.callAdd(0, 0, 1)
-	e.callShift(0, 3)
-	e.callAdd(0, 0, 2)
-	e.callLoad(0, e.callReg(0), 0)
+	if first != 0 {
+		if e.a.arch == "arm64" && first <= 4095 {
+			e.a.word(0x91000000 | first<<10 | uint32(e.callReg(0))<<5 | uint32(e.callReg(0)))
+		} else {
+			e.callConst(1, uint64(first))
+			e.callAdd(0, 0, 1)
+		}
+	}
+	e.callIndexedLoad8(0, 2)
 	e.callCompare(0, 5)
 	e.branch(fallback, "ne")
-	e.callMove(0, 5)
-	e.callLoad(1, e.callReg(2), first*8)
-	e.callSubtract(0, 1)
-	e.callShift(0, 5)
 	if config.SharedDispatch {
 		e.sharedDispatchAddress()
 	} else {
 		e.callAddress(e.linkedDispatch, 1)
 	}
-	e.callAdd(3, 0, 1)
+	if e.a.arch == "arm64" {
+		// 16-byte rows: rowPtr = dispatchBase + delta<<4.
+		e.a.word(0x8b001000 | uint32(e.callReg(6))<<16 | uint32(e.callReg(1))<<5 | uint32(e.callReg(3))) // add x14, x10, x17, lsl #4
+	} else {
+		e.callMove(0, 6)
+		e.callShift(0, 5)
+		e.callAdd(3, 0, 1)
+	}
 	e.callMemory(0, e.callReg(3), 8, false, true)
-	e.callConst(1, uint64(config.LinkedTypeLabels[source.A]))
-	e.callCompare(0, 1)
+	e.callCompareImm(0, uint64(config.LinkedTypeLabels[source.A]))
 	e.branch(fallback, "ne")
-	// Payload[0] is scratch until a native exit publishes its instruction PC.
-	e.callStore(3, e.callContext(), uint32(nativeabi.PayloadOffset))
-	e.linkedCall(pc, nil)
-	e.a.mark(fallback)
-	e.contextConst(nativeabi.SourceOffset, source.Offset)
-	e.callRawLeave(nativeabi.Call, uint64(pc), uint64(pc+1))
-	return true
+	// Load callee slot count into callReg(5) before entering linkedCall so it
+	// avoids reloading Payload[0] and row.slots twice on the hot path.
+	e.callMemory(5, e.callReg(3), 0, false, true)
+	return e.linkedCallBody(pc, nil, fallback, preserveRegs)
 }
 
 // One immutable table per emitted function keeps lookup and frame setup
@@ -97,6 +157,7 @@ func (e *functionEmitter) emitLinkedDispatch(config Config) {
 
 func (e *functionEmitter) emitDispatchRows(config Config) {
 	first := config.FunctionCount - uint32(len(config.LinkedSignatures))
+	arm64 := e.a.arch == "arm64"
 	for i, signature := range config.LinkedSignatures {
 		index := first + uint32(i)
 		callee := config.LinkedCallees[index]
@@ -106,21 +167,25 @@ func (e *functionEmitter) emitDispatchRows(config Config) {
 		e.a.word(uint32(len(callee.Slots)))
 		e.a.word(index)
 		e.a.word(signature)
-		e.a.word(0)
+		if !arm64 {
+			e.a.word(0)
+		}
 		jump := e.a.label()
 		e.a.mark(jump)
 		start := len(e.a.code)
 		e.a.branch(e.start, false, 0)
 		e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, index})
-		for len(e.a.code)-start < 16 {
-			e.a.bytes(0)
+		if !arm64 {
+			for len(e.a.code)-start < 16 {
+				e.a.bytes(0)
+			}
 		}
 	}
 }
 
 // sharedDispatchAddress uses a forward image-relative address, without assuming
 // page alignment of a publication inside the macOS JIT arena. Work registers
-// are already spilled; register 3 is scratch until the selected row is formed.
+// are already spilled on AMD64; register 3 is scratch until the selected row is formed.
 func (e *functionEmitter) sharedDispatchAddress() {
 	label := e.a.label()
 	e.a.mark(label)
@@ -143,7 +208,7 @@ func LinkedDispatchTable(arch string, config Config) ([]byte, []CallRelocation, 
 		return nil, nil, wasm.ErrUnsupported
 	}
 	count := uint32(len(config.LinkedSignatures))
-	if count == 0 || count > config.FunctionCount || uint64(count)*32 > math.MaxUint32 {
+	if count == 0 || count > config.FunctionCount || uint64(count)*uint64(DispatchRowBytes(arch)) > math.MaxUint32 {
 		return nil, nil, wasm.ErrInvalid
 	}
 	first := config.FunctionCount - count

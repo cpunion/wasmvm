@@ -34,7 +34,7 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 		config.LinkedCallees[uint32(i)] = f
 		config.LinkedSignatures[i] = config.LinkedTypeLabels[0]
 	}
-	var size uint64 = 2 * count * 32
+	var size uint64 = 2 * count * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
 	for _, unmetered := range []bool{false, true} {
 		config.Unmetered, config.NativeAllocations, config.NativeFrameRegisters = unmetered, unmetered, unmetered
 		config.NativeCallLimits = unmetered
@@ -175,6 +175,81 @@ func TestLinkedIndirectRetargetingFallbacksAndQuotas(t *testing.T) {
 			if err := e.Start(in.Functions[0], []value.Value{{Lo: 7}}); err != nil || e.Run() != execute.Failed || !errors.Is(e.Err(), wasm.ErrLimit) {
 				t.Fatal("indirect call exceeded invocation quota", metered, limited, err, e.Err())
 			}
+		}
+	}
+}
+
+func TestLinkedIndirectLargeCalleeAndLiveCallerRegs(t *testing.T) {
+	if !native.Available {
+		t.Skip("native platform unavailable")
+	}
+	// Caller keeps a live local across a linked call_indirect into both a tiny
+	// callee and a callee with >256 local slots (exercising callZeroDynamic slow path).
+	sig := module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}}
+	d := &module.Module{
+		Types:  []module.FuncType{sig, {Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}},
+		Tables: []module.TableType{{Element: wasm.FuncRef, Limits: module.Limits{Min: 2}}},
+		Elements: []module.Element{{
+			Mode: module.Active, Offset: module.Expr{{Op: 0x41, Bits: 0}, {Op: 0xb}},
+			Type: wasm.FuncRef, Functions: []uint32{1, 2},
+		}},
+		Functions: []module.Function{
+			{
+				Type: 1,
+				// (param $x i32) (param $idx i32) -> (i32.add $x (call_indirect (type 0) $x $idx))
+				Body: module.Expr{
+					{Op: 0x20, A: 0},
+					{Op: 0x20, A: 0},
+					{Op: 0x20, A: 1},
+					{Op: 0x11, A: 0, B: 0},
+					{Op: 0x6a},
+					{Op: 0xb},
+				},
+			},
+			{
+				Type:       0,
+				Locals:     []module.Local{{Count: 300, Type: wasm.I64}},
+				LocalCount: 300,
+				// Returns (local.get 0) + i32(local.get 299) + 10; local 299 must be zeroed.
+				Body: module.Expr{
+					{Op: 0x20, A: 0},
+					{Op: 0x20, A: 299},
+					{Op: 0xa7},
+					{Op: 0x6a},
+					{Op: 0x41, Bits: 10},
+					{Op: 0x6a},
+					{Op: 0xb},
+				},
+			},
+			{
+				Type: 0,
+				Body: module.Expr{
+					{Op: 0x20, A: 0},
+					{Op: 0x41, Bits: 20},
+					{Op: 0x6a},
+					{Op: 0xb},
+				},
+			},
+		},
+	}
+	m := callSlots(t, d)
+	s := state.NewNative(state.DefaultLimits())
+	t.Cleanup(s.Close)
+	in, err := s.Allocate(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Tables[0].Values[0] = in.Functions[1]
+	in.Tables[0].Values[1] = in.Functions[2]
+	e, _ := callExecution(t, s, m, in, false, execute.Limits{MaxFrames: 64, MaxSlots: 2048})
+	for _, tc := range []struct {
+		x, idx, want uint64
+	}{{5, 0, 20}, {5, 1, 30}} {
+		if err := e.Start(in.Functions[0], []value.Value{{Lo: tc.x}, {Lo: tc.idx}}); err != nil {
+			t.Fatal(tc, err)
+		}
+		if status := e.Run(); status != execute.Done || e.Results()[0].Lo != tc.want {
+			t.Fatal(tc, status, e.Err(), e.Results())
 		}
 	}
 }
