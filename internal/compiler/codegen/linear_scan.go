@@ -366,6 +366,8 @@ func equalRegisterPlans(a, b *registerPlan) bool {
 type allocationEdge struct {
 	label, target int
 	from, to      *registerPlan
+	hasTarget     bool
+	targetPC      int
 }
 
 // All branch paths carry their actual source mapping. The destination label is
@@ -375,7 +377,14 @@ func (e *functionEmitter) targetPC(pcs []int, pc int) int {
 		return pcs[pc]
 	}
 	label := e.a.label()
-	e.allocationEdges = append(e.allocationEdges, allocationEdge{label, pcs[pc], e.currentRegisterPlan(), e.allocationPlans[pc]})
+	e.allocationEdges = append(e.allocationEdges, allocationEdge{
+		label:     label,
+		target:    pcs[pc],
+		from:      e.currentRegisterPlan(),
+		to:        e.allocationPlans[pc],
+		hasTarget: true,
+		targetPC:  pc,
+	})
 	return label
 }
 
@@ -384,7 +393,11 @@ func (e *functionEmitter) emitAllocationEdges() {
 	for _, edge := range e.allocationEdges {
 		e.a.mark(edge.label)
 		e.useRegisterPlan(edge.from)
-		e.transitionRegisters(edge.to)
+		if edge.hasTarget {
+			e.transitionRegistersAt(edge.to, edge.targetPC)
+		} else {
+			e.transitionRegisters(edge.to)
+		}
 		e.a.branch(edge.target, false, 0)
 	}
 	e.useRegisterPlan(previous)

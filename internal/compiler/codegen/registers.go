@@ -29,7 +29,13 @@ var (
 func (e *functionEmitter) integerRegisterPool() []byte {
 	var base []byte
 	if e.a.arch == "arm64" {
-		base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+		if len(e.leafExtraRegs) != 0 {
+			base = make([]byte, 0, len(arm64IntRegisterPool)+len(e.leafExtraRegs))
+			base = append(base, arm64IntRegisterPool[:]...)
+			base = append(base, e.leafExtraRegs...)
+		} else {
+			base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+		}
 	} else if e.usesMemory {
 		base = amd64IntMemoryRegisterPool[:len(amd64IntMemoryRegisterPool):len(amd64IntMemoryRegisterPool)]
 	} else {
@@ -546,6 +552,7 @@ func (e *functionEmitter) emitCompareResult(dst byte, op uint32) {
 	a := e.a
 	if a.arch == "arm64" {
 		if e.skipCompareResult {
+			e.skippedCompare = pollCompare{active: true, slot: e.skipCompareSlot, op: op}
 			return
 		}
 		cc := uint32(armIntegerCondition(op))

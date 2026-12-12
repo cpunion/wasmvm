@@ -183,6 +183,7 @@ type Compiler struct {
 	addresses           []addressRelocation
 	conditionalBranches []conditionalRelocation
 	layoutBlocks        []branchLayoutBlock
+	dataPositions       []int
 	pcs                 []int
 }
 
@@ -268,7 +269,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	if overhead > limits.MaxCodeBytes {
 		return nil, wasm.ErrLimit
 	}
-	a := assembler{arch: arch, bounded: true, limit: limits.MaxCodeBytes - overhead, longBranches: true, compactBranches: arch == "arm64"}
+	a := assembler{arch: arch, bounded: true, limit: limits.MaxCodeBytes - overhead, longBranches: true, compactBranches: arch == "arm64", peephole: arch == "arm64" && unmetered}
 	var pcs []int
 	if scratch != nil {
 		a.code = scratch.code[:0]
@@ -283,6 +284,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		a.addresses = scratch.addresses[:0]
 		a.conditionalBranches = scratch.conditionalBranches[:0]
 		a.layoutBlocks = scratch.layoutBlocks[:0]
+		a.dataPositions = scratch.dataPositions[:0]
 		if cap(scratch.pcs) >= len(f.Code) {
 			pcs = scratch.pcs[:len(f.Code)]
 		} else {
@@ -297,6 +299,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			scratch.addresses = retainScratch(a.addresses, maxRetainedRelocations)
 			scratch.conditionalBranches = retainScratch(a.conditionalBranches, maxRetainedRelocations)
 			scratch.layoutBlocks = retainScratch(a.layoutBlocks, maxRetainedRelocations)
+			scratch.dataPositions = retainScratch(a.dataPositions, maxRetainedRelocations)
 			scratch.pcs = retainScratch(pcs, maxRetainedLabels)
 		}()
 	} else {
@@ -317,12 +320,26 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		pcs[i] = a.label()
 	}
 	hasCalls := false
+	hasBulk := false
+	hasAtomics := false
+	hasMemSizeOrGrow := false
+	hasSoftwareMem := false
 	for _, in := range f.Code {
 		if in.Op >= 0x10 && in.Op <= 0x15 {
 			hasCalls = true
 		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
+			hasBulk = true
+		}
+		if config.NativeThreads && in.Op>>16 == 0xfe {
+			hasAtomics = true
+		}
+		if in.Op == 0x3f || in.Op == 0x40 {
+			hasMemSizeOrGrow = true
+		}
+		if isMemoryAccess(in.Op) && (f.Slots[in.A] == wasm.I64 || f.Sources[in.Source].Wasm.MemoryOffset() > nativeabi.GuardedMemoryMaxOffset) {
+			hasSoftwareMem = true
 		}
 		if isMemoryAccess(in.Op) || in.Op == 0x3f || in.Op == 0x40 || config.NativeThreads && in.Op>>16 == 0xfe && (in.Op&0xffff <= 2 || in.Op&0xffff >= 0x10) {
 			e.usesMemory = true
@@ -376,6 +393,32 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		e.prepareMemory()
 	}
 	regions := e.addNativeLoops(e.memoryRegions())
+	if len(regions) != 0 {
+		e.regionStarts = make(map[int]bool, len(regions))
+		for start := range regions {
+			e.regionStarts[start] = true
+		}
+	}
+	e.usesMemoryLength = e.usesMemory
+	if e.leafCallRegisters && !hasBulk && !hasAtomics {
+		hasMemLoop := false
+		for _, r := range regions {
+			if len(r.guards) != 0 || r.loop != nil && r.loop.memory != nil {
+				hasMemLoop = true
+				break
+			}
+		}
+		if !e.hasAllocations && len(e.heapAccesses) == 0 {
+			e.leafExtraRegs = append(e.leafExtraRegs, 14)
+			if len(f.Slots) < 1024 && !usesRuntimeData {
+				e.leafExtraRegs = append(e.leafExtraRegs, 15)
+			}
+		}
+		if !e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop {
+			e.usesMemoryLength = false
+			e.leafExtraRegs = append(e.leafExtraRegs, 17)
+		}
+	}
 	var initialPlan *registerPlan
 	if unmetered {
 		e.selectRegisters(config, regions)
@@ -438,6 +481,31 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	var independentEntries []int
+	var isTarget []bool
+	if arch == "arm64" && unmetered && len(f.Code) <= 8192 {
+		isTarget = make([]bool, len(f.Code))
+		isTarget[0] = true
+		for _, edge := range f.Edges {
+			if int(edge.PC) < len(isTarget) {
+				isTarget[edge.PC] = true
+			}
+		}
+		for _, handler := range f.Handlers {
+			for _, c := range handler.Catches {
+				if int(c.PC) < len(isTarget) {
+					isTarget[c.PC] = true
+				}
+			}
+		}
+		for _, catches := range f.Prompts {
+			for _, c := range catches {
+				if int(c.PC) < len(isTarget) {
+					isTarget[c.PC] = true
+				}
+			}
+		}
+	}
+	lastSpilledWrite := slots.NoSlot
 	var regionStarts []int
 	for pc := range regions {
 		regionStarts = append(regionStarts, pc)
@@ -458,6 +526,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.nativeRegionLimit = regionStarts[regionPosition]
 		}
 		if edge, ok := e.loopBackedges[pc]; ok {
+			lastSpilledWrite = slots.NoSlot
 			e.frameAliases = edge.aliases
 			e.pollSnapshot = edge.snapshot
 			if edge.branch != nil {
@@ -531,7 +600,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			if pc == 0 {
 				e.useRegisterPlan(e.allocationPlans[pc])
 			} else {
-				e.transitionRegisters(e.allocationPlans[pc])
+				if e.allocationPlans[pc] != e.allocationPlans[pc-1] {
+					lastSpilledWrite = slots.NoSlot
+				}
+				e.transitionRegistersAt(e.allocationPlans[pc], pc)
 			}
 		}
 		// Only fallthrough from the preceding constant proves an immediate.
@@ -539,27 +611,37 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if regions[pc].heap == nil && unmetered && pc > 0 && pc%256 != 0 {
 			previous := f.Code[pc-1]
 			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot {
-				e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
+				e.skippedCompare = pollCompare{}
+				e.skipCompareResult, e.skipCompareSlot = e.canSkipCompareResult(pc, in.Dst), in.Dst
 				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) ||
 					e.frameImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits)
 				e.skipCompareResult = false
 				if ok {
+					lastSpilledWrite = e.spilledWrittenSlot(in)
 					independentEntries = append(independentEntries, pc)
 					continue
 				}
 			}
 		}
 		if e.compareBranchFallthrough(pc, pcs) {
+			lastSpilledWrite = slots.NoSlot
 			out.ForwardedPredicates++
 			independentEntries = append(independentEntries, pc)
 			continue
 		}
-		a.mark(pcs[pc])
+		e.skippedCompare = pollCompare{}
+		if isTarget != nil && lastSpilledWrite != slots.NoSlot && pc%256 != 0 && !isTarget[pc] && !e.regionStarts[pc] &&
+			plainOpcode(in.Op) && e.readsSlot(in, lastSpilledWrite) {
+			independentEntries = append(independentEntries, pc)
+		} else {
+			a.mark(pcs[pc])
+		}
 		src := f.Sources[in.Source]
 		isControl := in.Op >= slots.ControlBase
 		if unmetered {
 			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && e.needsControlPoll(pc) {
 				e.interrupt(uint32(pc))
+				lastSpilledWrite = slots.NoSlot
 			}
 		} else {
 			e.boundary(uint32(pc), src, in.Op >= 0x10 && in.Op <= 0x15 || isControl)
@@ -570,6 +652,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				independentEntries = append(independentEntries, entry)
 			}
 			combinedThrough = region.end
+			lastSpilledWrite = slots.NoSlot
 			continue
 		}
 		if end, ok := e.combinePlain(pc, 0, out); ok {
@@ -577,8 +660,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				independentEntries = append(independentEntries, entry)
 			}
 			combinedThrough = end
+			lastSpilledWrite = e.spilledWrittenSlot(f.Code[end])
 			continue
 		}
+		lastSpilledWrite = slots.NoSlot
 		if e.atomicInstruction(in, uint32(pc)) {
 			out.NativeAtomics++
 			if in.Op&0xffff <= 2 && e.atomicShared(in) {
@@ -631,9 +716,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		case module.IsWideArithmetic(op):
 			e.wideArithmetic(in)
 		case plainOpcode(op):
-			e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
+			e.skipCompareResult, e.skipCompareSlot = e.canSkipCompareResult(pc, in.Dst), in.Dst
 			e.plain(in, false)
 			e.skipCompareResult = false
+			lastSpilledWrite = e.spilledWrittenSlot(in)
 		case (op == 0x23 || op == 0x24) && e.globalInstruction(in, config):
 			out.NativeGlobals++
 		case (op == 0x25 || op == 0x26 || op == 0xd2) && e.referenceInstruction(in, config):

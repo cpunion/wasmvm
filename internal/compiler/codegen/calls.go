@@ -113,7 +113,7 @@ func (e *functionEmitter) callPlan(label int, indices []slots.Slot) {
 
 func (e *functionEmitter) callIndices(indices []slots.Slot) {
 	for _, slot := range indices {
-		e.a.word(uint32(slot))
+		e.a.dataWord(uint32(slot))
 	}
 }
 
@@ -654,7 +654,7 @@ func (e *functionEmitter) emitCallResumes(pcs []int) {
 		}
 		e.callEnvironment()
 		e.useRegisterPlan(incoming)
-		e.transitionRegisters(resume.plan)
+		e.transitionRegistersAt(resume.plan, resume.pc)
 		e.a.branch(pcs[resume.pc], false, 0)
 	}
 }
@@ -782,7 +782,9 @@ func (e *functionEmitter) callArgumentPlan(initial *registerPlan) *registerPlan 
 
 func (e *functionEmitter) callEnvironment() {
 	if e.usesMemory && (!e.memoryViews || e.sharedDefaultMemory) {
-		if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && nativeabi.MemorySizeOffset == nativeabi.MemoryBaseOffset+8 {
+		if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && !e.usesMemoryLength {
+			e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
+		} else if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && nativeabi.MemorySizeOffset == nativeabi.MemoryBaseOffset+8 {
 			// Ordinary entry validated the stable private memory base and size
 			// for this native run; private calls and returns never grow memory.
 			e.callPair(5, 6, e.callContext(), uint32(nativeabi.MemoryBaseOffset), false)

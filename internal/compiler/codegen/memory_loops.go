@@ -596,7 +596,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		edge.branch = plans.at(r.end + 1)
 		if !equalRegisterPlans(edge.branch, plans.at(start)) {
 			edge.header = e.a.label()
-			e.allocationEdges = append(e.allocationEdges, allocationEdge{edge.header, header, edge.branch, plans.at(start)})
+			e.allocationEdges = append(e.allocationEdges, allocationEdge{label: edge.header, target: header, from: edge.branch, to: plans.at(start)})
 		}
 	}
 	if plan != nil || coalesced != nil || plans != nil {

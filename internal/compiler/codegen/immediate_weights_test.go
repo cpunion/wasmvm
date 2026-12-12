@@ -14,7 +14,7 @@ import (
 )
 
 func TestImmediatePrioritiesPreserveObservationsAndBoundaries(t *testing.T) {
-	for _, kind := range []string{"live", "dead", "trap", "guard", "alias", "poll", "region", "elided", "wide", "shift", "arm64", "metered"} {
+	for _, kind := range []string{"live", "dead", "trap", "guard", "alias", "poll", "region", "elided", "wide", "shift", "arm64", "arm64-unencodable", "metered"} {
 		f := &slots.Function{Slots: []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32}, Sources: []ir.Source{{Wasm: module.Instr{Bits: 17}}}, Code: []slots.Instruction{
 			{Op: 0x41, Dst: 1, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
 			{Op: 0x6a, Dst: 2, A: 0, B: 1, C: slots.NoSlot},
@@ -59,7 +59,10 @@ func TestImmediatePrioritiesPreserveObservationsAndBoundaries(t *testing.T) {
 		case "shift":
 			f.Code[1].Op = 0x74
 		case "arm64":
+			arch = "arm64"
+		case "arm64-unencodable":
 			arch, discount = "arm64", 0
+			f.Sources[0].Wasm.Bits = 0x123456
 		case "metered":
 			unmetered, discount = false, 0
 		}

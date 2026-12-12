@@ -72,7 +72,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	}
 	previous := e.f.Code[pc-1]
 	deferConstant := (previous.Op == 0x41 || previous.Op == 0x42 || previous.Op == 0xfd000c) && previous.Dst == in.B && in.A != previous.Dst
-	canTrap := scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !e.provenPCs[pc]
+	canTrap := scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !e.provenPCs[pc] && !e.isGuardedMemoryAccess(in)
 	for offset, copy := range e.f.Code[start:pc] {
 		if deferConstant && start+offset == pc-1 {
 			continue
@@ -87,11 +87,13 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 			e.literal(copy)
 		}
 	}
-	if !deferConstant && e.logicalShift(pc, in) {
-		return pc + 2, true
+	if !deferConstant {
+		if lsEnd, ok := e.logicalShift(pc, in); ok {
+			return lsEnd, true
+		}
 	}
 	skip := end == pc && e.canSkipCompareResult(pc, in.Dst)
-	e.skipCompareResult = skip
+	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.frameImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.pooledVector(in, previous)) {
 		e.skipCompareResult = false
 		if previous.Dst != in.Dst && previous.Dst != original.Dst && (end == pc || e.f.Code[end].Dst != previous.Dst) && !e.overwrittenBeforeExit(end+1, previous.Dst) {
@@ -105,7 +107,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 		if end, ok := e.forwardMemoryStoreLoad(pc, in); ok {
 			return end, true
 		}
-		e.skipCompareResult = skip
+		e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 		e.registerScalar(in, pc)
 		e.skipCompareResult = false
 	}

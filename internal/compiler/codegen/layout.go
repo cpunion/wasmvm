@@ -74,6 +74,7 @@ func (a *assembler) compact() error {
 		}
 		a.addresses[i].extra = uint8(steps)
 	}
+	a.peepholeARM64(blocks)
 	var removed uint64
 	for i := range blocks {
 		blocks[i].prefix = removed

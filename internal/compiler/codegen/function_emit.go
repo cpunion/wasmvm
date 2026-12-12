@@ -31,7 +31,9 @@ type functionEmitter struct {
 	x86Features                                                  X86Features
 	arm64Features                                                ARM64Features
 	usesMemory                                                   bool
+	usesMemoryLength                                             bool
 	guardedMemory                                                bool
+	leafExtraRegs                                                []byte
 	guardTrap, loopGuardTrap                                     int // Encoded label + 1; zero means unused.
 	loopCallRegsSaved                                            bool
 	guardTrapPending                                             bool
@@ -48,6 +50,7 @@ type functionEmitter struct {
 	regionLimit                                                  int
 	regionEnd                                                    int
 	nativeRegionLimit                                            int
+	regionStarts                                                 map[int]bool
 	provenPCs                                                    map[int]bool
 	guardPCs                                                     map[int]memoryGuard
 	addresses                                                    map[int]memoryAddress
@@ -107,6 +110,14 @@ type functionEmitter struct {
 	dispatchRelocations                                          []int
 	hasLinkedDispatch                                            bool
 	skipCompareResult                                            bool
+	skipCompareSlot                                              slots.Slot
+	skippedCompare                                               pollCompare
+}
+
+type pollCompare struct {
+	active bool
+	slot   slots.Slot
+	op     uint32
 }
 
 type memoryFallback struct {
@@ -140,6 +151,7 @@ type pollExit struct {
 	pc        uint32
 	registers *registerPlan
 	snapshot  *frameSnapshot
+	compare   pollCompare
 }
 
 func (e *functionEmitter) integer(in slots.Instruction) {
@@ -589,6 +601,10 @@ func (e *functionEmitter) needsControlPoll(pc int) bool {
 }
 
 func (e *functionEmitter) interrupt(pc uint32) {
+	e.interruptWithCompare(pc, pollCompare{})
+}
+
+func (e *functionEmitter) interruptWithCompare(pc uint32, compare pollCompare) {
 	// An aligned machine load is atomic on both targets. Only a nonzero
 	// observation needs acquire ordering; the cold exit supplies that fence.
 	// Keep register spills and continuation publication outside the hot region.
@@ -602,7 +618,7 @@ func (e *functionEmitter) interrupt(pc uint32) {
 		e.a.bytes(0)
 		e.branch(exit, "ne")
 	}
-	e.pollExits = append(e.pollExits, pollExit{exit, pc, e.currentRegisterPlan(), e.pollSnapshot})
+	e.pollExits = append(e.pollExits, pollExit{exit, pc, e.currentRegisterPlan(), e.pollSnapshot, compare})
 }
 
 func (e *functionEmitter) emitPollExits() {
@@ -612,6 +628,15 @@ func (e *functionEmitter) emitPollExits() {
 		e.a.mark(exit.label)
 		if e.a.arch == "arm64" {
 			e.a.word(0xd50339bf) // dmb ishld: acquire after the atomic load.
+			if exit.compare.active && exit.compare.slot != slots.NoSlot {
+				cc := uint32(armIntegerCondition(exit.compare.op))
+				if r, ok := e.registers[exit.compare.slot]; ok {
+					e.a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | uint32(r))
+				} else {
+					e.a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | 9)
+					e.frameRegister(exit.compare.slot, 9, false, true)
+				}
+			}
 		}
 		e.materializeFrameSnapshot(exit.snapshot, false, false)
 		if exit.snapshot != nil && exit.snapshot.savedCallRegs {
@@ -696,6 +721,32 @@ type nativeTrapExit struct {
 	code      wasm.TrapCode
 	source    uint64
 	registers *registerPlan
+}
+
+func (e *functionEmitter) isGuardedMemoryAccess(in slots.Instruction) bool {
+	return e.guardedMemory && isMemoryAccess(in.Op) && e.f.Slots[in.A] != wasm.I64 &&
+		e.f.Sources[in.Source].Wasm.MemoryOffset() <= nativeabi.GuardedMemoryMaxOffset
+}
+
+func (e *functionEmitter) spilledWrittenSlot(in slots.Instruction) slots.Slot {
+	s := in.Dst
+	if in.Op == 0x21 || in.Op == 0x22 {
+		s = slots.Slot(e.f.Sources[in.Source].Wasm.A)
+	}
+	if s == slots.NoSlot || e.f.Slots[s] == wasm.V128 || e.f.Slots[s] == wasm.F32 || e.f.Slots[s] == wasm.F64 {
+		return slots.NoSlot
+	}
+	if _, ok := e.registers[s]; ok {
+		return slots.NoSlot
+	}
+	return s
+}
+
+func (e *functionEmitter) readsSlot(in slots.Instruction, slot slots.Slot) bool {
+	if in.A == slot || in.B == slot || in.C == slot {
+		return true
+	}
+	return in.Op == 0x20 && slots.Slot(e.f.Sources[in.Source].Wasm.A) == slot
 }
 
 func (e *functionEmitter) beginGuardTrap(source uint64) {

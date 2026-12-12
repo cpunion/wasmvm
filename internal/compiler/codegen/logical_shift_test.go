@@ -134,7 +134,7 @@ func TestLogicalShiftRejectsUnsafeCombinations(t *testing.T) {
 			case "spill":
 				delete(e.registers, 4)
 			}
-			if e.logicalShift(pc, f.Code[pc]) || len(e.a.code) != 0 {
+			if _, ok := e.logicalShift(pc, f.Code[pc]); ok || len(e.a.code) != 0 {
 				t.Fatal("unsafe combination emitted code")
 			}
 		})

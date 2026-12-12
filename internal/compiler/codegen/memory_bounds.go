@@ -406,7 +406,7 @@ func (e *functionEmitter) combineDeadImmediate(pc int) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	if !e.registerImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.pooledInteger(p.in, p.value) {
+	if !e.registerImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.frameImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.pooledInteger(p.in, p.value) {
 		return 0, false
 	}
 	if p.in.Dst != p.original && !e.overwrittenBeforeExit(p.end+1, p.original) {

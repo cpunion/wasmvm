@@ -1,0 +1,396 @@
+package codegen
+
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
+type arm64FrameEntry struct {
+	offset  uint32
+	regMask uint32
+	full64  bool
+	zero32  bool
+}
+
+// peepholeARM64 eliminates straight-line frame store-to-load forwarding stalls
+// and redundant frame reloads ([x12, #off]) inside basic blocks before branch
+// compaction. Every label, branch, relocation, data word, or unrecognized
+// instruction resets the cache so no cross-block or aliasing assumption is made.
+func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
+	if !a.peephole || a.arch != "arm64" || len(a.code) == 0 {
+		return
+	}
+	nWords := len(a.code) / 4
+	barriers := make([]uint64, nWords/64+1)
+	markBarrier := func(pos int) {
+		if pos >= 0 && pos < len(a.code) && pos%4 == 0 {
+			w := pos / 4
+			barriers[w/64] |= uint64(1) << (w % 64)
+		}
+	}
+	isBarrier := func(pos int) bool {
+		w := pos / 4
+		return barriers[w/64]&(uint64(1)<<(w%64)) != 0
+	}
+	for _, encoded := range a.labels {
+		if encoded != 0 {
+			markBarrier(encoded - 1)
+		}
+	}
+	for _, r := range a.fixups {
+		markBarrier(r.position)
+	}
+	for _, r := range a.conditionalBranches {
+		markBarrier(r.position)
+		markBarrier(r.position + 4)
+	}
+	for _, r := range a.tables {
+		markBarrier(r.position)
+	}
+	for _, r := range a.addresses {
+		markBarrier(r.position)
+		for k := 1; k <= int(r.extra); k++ {
+			markBarrier(r.position + k*4)
+		}
+	}
+	for _, pos := range a.dataPositions {
+		markBarrier(pos)
+	}
+
+	var cache [16]arm64FrameEntry
+	cacheLen := 0
+	var zeroExt32 uint32 // bit r set iff xR's upper 32 bits are known zero
+
+	flush := func() {
+		cacheLen = 0
+		zeroExt32 = 0
+	}
+	killReg := func(r byte) {
+		if r >= 31 {
+			return
+		}
+		if r == 12 {
+			flush()
+			return
+		}
+		bit := uint32(1) << r
+		out := 0
+		for i := 0; i < cacheLen; i++ {
+			cache[i].regMask &^= bit
+			if cache[i].regMask != 0 {
+				cache[out] = cache[i]
+				out++
+			}
+		}
+		cacheLen = out
+	}
+	findOffset := func(off uint32) int {
+		for i := 0; i < cacheLen; i++ {
+			if cache[i].offset == off {
+				return i
+			}
+		}
+		return -1
+	}
+	setEntry := func(off uint32, r byte, full64, z32 bool) {
+		if r >= 31 {
+			return
+		}
+		idx := findOffset(off)
+		if idx < 0 {
+			if cacheLen < len(cache) {
+				idx = cacheLen
+				cacheLen++
+			} else {
+				copy(cache[:], cache[1:])
+				idx = len(cache) - 1
+			}
+		}
+		cache[idx] = arm64FrameEntry{
+			offset:  off,
+			regMask: uint32(1) << r,
+			full64:  full64,
+			zero32:  z32,
+		}
+	}
+	removeAt := func(pos int) {
+		blocks[pos/256].removed |= uint64(1) << ((pos / 4) % 64)
+	}
+
+	for pos := 0; pos < len(a.code); pos += 4 {
+		if blocks[pos/256].removed&(uint64(1)<<((pos/4)%64)) != 0 {
+			continue
+		}
+		if isBarrier(pos) {
+			flush()
+			continue
+		}
+		w := binary.LittleEndian.Uint32(a.code[pos:])
+		// str xS, [x12, #off]
+		if w&0xffc003e0 == 0xf9000180 {
+			off := ((w >> 10) & 0xfff) * 8
+			rs := byte(w & 31)
+			if rs < 31 {
+				setEntry(off, rs, true, zeroExt32&(uint32(1)<<rs) != 0)
+			} else {
+				// str xzr, [x12, #off]: drop stale cache entry for off.
+				if idx := findOffset(off); idx >= 0 {
+					cache[idx] = cache[cacheLen-1]
+					cacheLen--
+				}
+			}
+			continue
+		}
+		// ldr xD, [x12, #off]
+		if w&0xffc003e0 == 0xf9400180 {
+			off := ((w >> 10) & 0xfff) * 8
+			rd := byte(w & 31)
+			if rd >= 31 || rd == 12 {
+				flush()
+				continue
+			}
+			if idx := findOffset(off); idx >= 0 && cache[idx].full64 {
+				e := &cache[idx]
+				if e.regMask&(uint32(1)<<rd) != 0 {
+					removeAt(pos)
+					continue
+				}
+				rs := byte(bits.TrailingZeros32(e.regMask))
+				binary.LittleEndian.PutUint32(a.code[pos:], 0xaa0003e0|uint32(rs)<<16|uint32(rd))
+				z32 := e.zero32
+				killReg(rd)
+				if z32 {
+					zeroExt32 |= uint32(1) << rd
+				} else {
+					zeroExt32 &^= uint32(1) << rd
+				}
+				if idx2 := findOffset(off); idx2 >= 0 {
+					cache[idx2].regMask |= uint32(1) << rd
+				}
+				continue
+			}
+			killReg(rd)
+			zeroExt32 &^= uint32(1) << rd
+			setEntry(off, rd, true, false)
+			continue
+		}
+		// ldr wD, [x12, #off]
+		if w&0xffc003e0 == 0xb9400180 {
+			off := ((w >> 10) & 0xfff) * 4
+			rd := byte(w & 31)
+			if rd >= 31 || rd == 12 {
+				flush()
+				continue
+			}
+			if idx := findOffset(off); idx >= 0 {
+				e := &cache[idx]
+				if e.regMask&(uint32(1)<<rd) != 0 && zeroExt32&(uint32(1)<<rd) != 0 {
+					removeAt(pos)
+					continue
+				}
+				rs := byte(bits.TrailingZeros32(e.regMask))
+				binary.LittleEndian.PutUint32(a.code[pos:], 0x2a0003e0|uint32(rs)<<16|uint32(rd))
+				wasZero32 := e.zero32
+				killReg(rd)
+				zeroExt32 |= uint32(1) << rd
+				if wasZero32 {
+					if idx2 := findOffset(off); idx2 >= 0 {
+						cache[idx2].regMask |= uint32(1) << rd
+					}
+				}
+				continue
+			}
+			killReg(rd)
+			zeroExt32 |= uint32(1) << rd
+			setEntry(off, rd, false, true)
+			continue
+		}
+		// mov xD, xS
+		if w&0xffe0ffe0 == 0xaa0003e0 {
+			rd, rs := byte(w&31), byte((w>>16)&31)
+			if rd == rs && rd < 31 {
+				removeAt(pos)
+				continue
+			}
+			if rd == 12 {
+				flush()
+				continue
+			}
+			srcZ := rs == 31 || zeroExt32&(uint32(1)<<rs) != 0
+			killReg(rd)
+			if rd < 31 {
+				if srcZ {
+					zeroExt32 |= uint32(1) << rd
+				} else {
+					zeroExt32 &^= uint32(1) << rd
+				}
+				if rs < 31 {
+					srcBit := uint32(1) << rs
+					for i := 0; i < cacheLen; i++ {
+						if cache[i].regMask&srcBit != 0 {
+							cache[i].regMask |= uint32(1) << rd
+						}
+					}
+				}
+			}
+			continue
+		}
+		// mov wD, wS
+		if w&0xffe0ffe0 == 0x2a0003e0 {
+			rd, rs := byte(w&31), byte((w>>16)&31)
+			if rd == rs && rd < 31 && zeroExt32&(uint32(1)<<rd) != 0 {
+				removeAt(pos)
+				continue
+			}
+			if rd == 12 {
+				flush()
+				continue
+			}
+			srcZ := rs == 31 || zeroExt32&(uint32(1)<<rs) != 0
+			killReg(rd)
+			if rd < 31 {
+				zeroExt32 |= uint32(1) << rd
+				if rs < 31 && srcZ {
+					srcBit := uint32(1) << rs
+					for i := 0; i < cacheLen; i++ {
+						if cache[i].regMask&srcBit != 0 && cache[i].zero32 {
+							cache[i].regMask |= uint32(1) << rd
+						}
+					}
+				}
+			}
+			continue
+		}
+		writes, rd, wide, safe := decodeARM64StraightLine(w)
+		if !safe {
+			flush()
+			continue
+		}
+		if writes {
+			killReg(rd)
+			if wide {
+				zeroExt32 &^= uint32(1) << rd
+			} else {
+				zeroExt32 |= uint32(1) << rd
+			}
+		}
+	}
+}
+
+// decodeARM64StraightLine is a strict whitelist of non-branching ARM64
+// instructions that cannot alias the frame arena ([x12, #off]). Unrecognized
+// opcodes return safe=false so the caller conservatively flushes its cache.
+func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, safe bool) {
+	// Data processing (immediate): bits[28:26] == 100.
+	if (w>>26)&7 == 4 {
+		op0 := (w >> 23) & 7
+		sf := w>>31 != 0
+		r := byte(w & 31)
+		switch op0 {
+		case 2: // ADD/ADDS/SUB/SUBS (immediate)
+			setFlags := (w>>29)&1 != 0
+			if r == 31 {
+				if !setFlags {
+					return false, 0, false, false // modifies SP
+				}
+				return false, 0, false, true // CMP/CMN
+			}
+			return true, r, sf, true
+		case 4: // AND/ORR/EOR/ANDS (immediate)
+			setFlags := (w>>29)&3 == 3
+			if r == 31 {
+				if !setFlags {
+					return false, 0, false, false // modifies SP
+				}
+				return false, 0, false, true // TST
+			}
+			return true, r, sf, true
+		case 5, 6, 7: // MOVN/MOVZ/MOVK, SBFM/BFM/UBFM, EXTR
+			if r == 31 {
+				return false, 0, false, true
+			}
+			return true, r, sf, true
+		}
+		return false, 0, false, false
+	}
+	// Data processing (register): bits[27:25] == 101.
+	if (w>>25)&7 == 5 {
+		sf := w>>31 != 0
+		op1 := (w >> 28) & 1
+		r := byte(w & 31)
+		if op1 == 0 {
+			// Logical shifted reg (bit24==0) or add/sub shifted/extended reg (bit24==1).
+			if (w>>24)&1 == 0 {
+				if r == 31 {
+					return false, 0, false, true
+				}
+				return true, r, sf, true
+			}
+			if (w>>21)&1 == 1 && (w>>22)&3 != 0 {
+				return false, 0, false, false
+			}
+			setFlags := (w>>29)&1 != 0
+			if r == 31 {
+				if !setFlags {
+					return false, 0, false, false // modifies SP
+				}
+				return false, 0, false, true // CMP/CMN
+			}
+			return true, r, sf, true
+		}
+		// op1 == 1:
+		// Conditional select: bits[28:21] == 1_0_1_0_1_0_0_0 (0x1a800000 masked 0x1fe00800).
+		if w&0x1fe00800 == 0x1a800000 {
+			if r == 31 {
+				return false, 0, false, true
+			}
+			return true, r, sf, true
+		}
+		// Data-processing 2-source (udiv/sdiv/lslv/lsrv/asrv/rorv) or 1-source (rbit/rev/clz/cls).
+		if w&0x1fe00000 == 0x1ac00000 {
+			if r == 31 {
+				return false, 0, false, true
+			}
+			return true, r, sf, true
+		}
+		// Data-processing 3-source (madd/msub/mul/umaddl/smaddl).
+		if w&0x1f000000 == 0x1b000000 {
+			if r == 31 {
+				return false, 0, false, true
+			}
+			return true, r, sf, true
+		}
+		return false, 0, false, false
+	}
+	// Scalar loads/stores: unsigned offset (0x39000000) or register offset (0x38200800).
+	if w&0x3b000000 == 0x39000000 || w&0x3b200c00 == 0x38200800 {
+		rn := byte((w >> 5) & 31)
+		rt := byte(w & 31)
+		isVec := (w>>26)&1 != 0
+		opc := (w >> 22) & 3
+		size := (w >> 30) & 3
+		if isVec {
+			if opc&1 == 1 {
+				return false, 0, false, true // FP/SIMD load: does not write GPR or frame
+			}
+			// FP/SIMD store: safe only if base cannot alias [x12, #off].
+			if rn == 16 || rn == 9 || rn == 0 || rn == 31 {
+				return false, 0, false, true
+			}
+			return false, 0, false, false
+		}
+		if opc == 0 {
+			// GPR store: safe only if base cannot alias [x12, #off].
+			if rn == 16 || rn == 9 || rn == 0 || rn == 31 {
+				return false, 0, false, true
+			}
+			return false, 0, false, false
+		}
+		// GPR load (non-x12 already fell through here, or non-scaled x12):
+		if rt == 31 {
+			return false, 0, false, true
+		}
+		return true, rt, size == 3 || opc == 2, true
+	}
+	return false, 0, false, false
+}
