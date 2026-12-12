@@ -33,6 +33,8 @@ func (e *functionEmitter) immediateRegisterCosts(weights, frequencies []uint64, 
 			var encodable bool
 			if in.Op >= 0x46 && in.Op <= 0x5a && in.Op != 0x50 {
 				_, encodable = comparisonImmediate("arm64", integerWide(in.Op), bits)
+			} else if canRegisterDivRemImmediate("arm64", in.Op, bits) {
+				encodable = true
 			} else {
 				_, encodable = armRegisterImmediate(in.Op, 9, 9, bits)
 			}
@@ -41,7 +43,7 @@ func (e *functionEmitter) immediateRegisterCosts(weights, frequencies []uint64, 
 			}
 		} else {
 			_, arithmetic := x86ImmediateGroup(in.Op, bits)
-			if !arithmetic && !(in.Op >= 0x74 && in.Op <= 0x78 || in.Op >= 0x86 && in.Op <= 0x8a) {
+			if !arithmetic && !canRegisterDivRemImmediate("amd64", in.Op, bits) && !(in.Op >= 0x74 && in.Op <= 0x78 || in.Op >= 0x86 && in.Op <= 0x8a) {
 				continue
 			}
 		}

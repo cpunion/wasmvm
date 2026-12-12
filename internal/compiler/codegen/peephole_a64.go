@@ -32,8 +32,17 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 		w := pos / 4
 		return barriers[w/64]&(uint64(1)<<(w%64)) != 0
 	}
-	for _, encoded := range a.labels {
-		if encoded != 0 {
+	var nonBranch []bool
+	if len(a.nonBranchLabels) != 0 {
+		nonBranch = make([]bool, len(a.labels))
+		for _, l := range a.nonBranchLabels {
+			if l > 0 && l < len(nonBranch) {
+				nonBranch[l] = true
+			}
+		}
+	}
+	for id, encoded := range a.labels {
+		if encoded != 0 && (nonBranch == nil || !nonBranch[id]) {
 			markBarrier(encoded - 1)
 		}
 	}

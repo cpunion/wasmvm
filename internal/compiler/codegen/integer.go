@@ -52,11 +52,14 @@ type assembler struct {
 	longBranches        bool
 	compactBranches     bool
 	peephole            bool
+	align32             bool
 	tables              []tableRelocation
 	addresses           []addressRelocation
 	conditionalBranches []conditionalRelocation
 	layoutBlocks        []branchLayoutBlock
 	dataPositions       []int
+	nonBranchLabels     []int
+	loopLabels          []int
 }
 
 func (a *assembler) reserve(n uint64) {
@@ -107,6 +110,14 @@ func (a *assembler) mark(label int) {
 		a.labels = append(a.labels, 0)
 	}
 	a.labels[label] = len(a.code) + 1
+}
+func (a *assembler) markNonBranch(label int) {
+	a.mark(label)
+	a.nonBranchLabels = append(a.nonBranchLabels, label)
+}
+func (a *assembler) markLoopHeader(label int) {
+	a.mark(label)
+	a.loopLabels = append(a.loopLabels, label)
 }
 func (a *assembler) labelAt(label int) (int, bool) {
 	if label < 0 || label >= len(a.labels) || a.labels[label] == 0 {

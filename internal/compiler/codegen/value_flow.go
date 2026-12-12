@@ -14,6 +14,7 @@ type valueFlowNode struct {
 	slot               slots.Slot
 	first, last, block int32
 	inputs, count      int32
+	readCount          int32
 	phi, opaque        bool
 }
 
@@ -42,6 +43,8 @@ type valueFlow struct {
 	blocks    []valueFlowBlock
 	edges     []valueFlowEdge
 	pending   []int
+	defNode   []int32
+	remapped  map[slots.Slot]bool
 	remaining int
 	tuples    uint64
 }
@@ -107,13 +110,14 @@ func (g *valueFlow) read(block int, s slots.Slot, pc int, weight uint64) {
 	g.charge(2)
 	id := g.endValue(block, s)
 	g.touch(id, pc, weight)
+	g.nodes[id].readCount++
 	g.inputs = append(g.inputs, id)
 	g.accesses = append(g.accesses, valueFlowAccess{slot: s})
 }
 
-func (g *valueFlow) write(block int, s slots.Slot, pc, inputs, count int, weight uint64) {
+func (g *valueFlow) write(block int, s slots.Slot, pc, inputs, count int, weight uint64) int {
 	if s == slots.NoSlot {
-		return
+		return -1
 	}
 	g.charge(1)
 	if g.blocks[block].current == nil {
@@ -126,6 +130,7 @@ func (g *valueFlow) write(block int, s slots.Slot, pc, inputs, count int, weight
 	g.nodes[id].weight = weight
 	g.blocks[block].current[s] = id
 	g.accesses = append(g.accesses, valueFlowAccess{slot: s, write: true})
+	return id
 }
 
 func (g *valueFlow) edge(from, to int) int {
@@ -152,6 +157,7 @@ func (g *valueFlow) moves(edge int, moves []slots.Move, pc int, weight uint64) {
 			src = g.endValue(from, move.Src)
 		}
 		g.touch(src, pc, weight)
+		g.nodes[src].readCount++
 		start := len(g.inputs)
 		g.inputs = append(g.inputs, src)
 		dst := g.node(move.Dst, from, pc, start, 1)
@@ -176,6 +182,10 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 	g := &valueFlow{remaining: cells, tuples: uint64(len(f.Code)+len(f.Args)+len(f.Moves)+len(f.Edges)) * 8}
 	g.charge(len(starts) + len(f.Code))
 	g.ops = make([]valueFlowOperation, len(f.Code))
+	g.defNode = make([]int32, len(f.Code))
+	for i := range g.defNode {
+		g.defNode[i] = -1
+	}
 	g.blocks = make([]valueFlowBlock, len(starts))
 	for block, first := range starts {
 		end := len(f.Code)
@@ -213,10 +223,23 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 			}
 			g.ops[pc].first = len(g.accesses)
 			if region.elided[pc] {
+				elided := f.Code[pc]
+				if g.remapped == nil {
+					g.remapped = map[slots.Slot]bool{}
+				}
+				for _, s := range []slots.Slot{elided.A, elided.B, elided.C, elided.Dst} {
+					if s != slots.NoSlot {
+						g.remapped[s] = true
+					}
+				}
 				continue
 			}
 			in := f.Code[pc]
 			if address, ok := region.addresses[pc]; ok {
+				if g.remapped == nil {
+					g.remapped = map[slots.Slot]bool{}
+				}
+				g.remapped[in.A] = true
 				in.A = address.local
 			}
 			weight := frequency(frequencies, pc)
@@ -259,7 +282,10 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 					g.write(block, s, pc, input, count, weight)
 				}
 			} else {
-				g.write(block, in.Dst, pc, input, count, weight)
+				id := g.write(block, in.Dst, pc, input, count, weight)
+				if id >= 0 {
+					g.defNode[pc] = int32(id)
+				}
 			}
 			if in.Op == 0x21 || in.Op == 0x22 {
 				g.write(block, slots.Slot(f.Sources[in.Source].Wasm.A), pc, input, count, weight)
@@ -295,6 +321,7 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 				value = g.endValue(e.from, node.slot)
 			}
 			g.touch(value, g.blocks[e.from].end-1, 0)
+			g.nodes[value].readCount++
 			g.inputs = append(g.inputs, value)
 		}
 		g.nodes[id].inputs, g.nodes[id].count = int32(first), int32(len(g.inputs)-first)

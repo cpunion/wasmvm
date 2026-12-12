@@ -28,6 +28,10 @@ func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (in
 		out.FusedIntegers++
 		return end, true
 	}
+	if end, ok := e.combineCompareSelect(pc); ok {
+		out.FusedIntegers++
+		return end, true
+	}
 	if e.regionEnd != 0 {
 		if end, ok := e.combineScaledMemory(pc); ok {
 			out.FusedIntegers++

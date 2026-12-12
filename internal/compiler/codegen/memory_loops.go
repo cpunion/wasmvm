@@ -567,7 +567,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 			out.UnrolledCopies += uint32(u.copies)
 		}
 	}
-	e.a.mark(header)
+	e.a.markLoopHeader(header)
 	if start%256 == 0 {
 		e.interrupt(uint32(start))
 	}

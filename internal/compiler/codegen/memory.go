@@ -393,7 +393,14 @@ func (e *functionEmitter) memoryAddressARM64Scaled(ins uint32, r, base, index by
 func (e *functionEmitter) memoryARM64Indexed(in slots.Instruction, load bool, size uint32, index byte, offset uint32, scale byte) {
 	base := byte(16)
 	if offset != 0 {
-		e.a.word(0x91000209 | offset<<10) // add x9, x16, #offset
+		if offset < 4096 {
+			e.a.word(0x91000209 | offset<<10) // add x9, x16, #offset
+		} else {
+			e.a.word(0x91400209 | (offset>>12)<<10) // add x9, x16, #(offset>>12), lsl #12
+			if lo := offset & 4095; lo != 0 {
+				e.a.word(0x91000129 | lo<<10) // add x9, x9, #lo
+			}
+		}
 		base = 9
 	}
 	scaled := scale != 0

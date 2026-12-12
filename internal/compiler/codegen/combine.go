@@ -33,7 +33,8 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 	}
 	end := pc + 1
 	constant := e.f.Code[end].Op == 0x41 || e.f.Code[end].Op == 0x42
-	if constant {
+	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.Sources[e.f.Code[end].Source].Wasm.A)
+	if constant || localGet {
 		if e.f.Code[end].Dst == mul.Dst {
 			return 0, false
 		}
@@ -87,8 +88,8 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 	}
 
 	wide := integerWide(mul.Op)
-	keepProduct := mul.Dst != result && mul.Dst != add.Dst && !e.overwrittenBeforeExit(originalEnd+1, mul.Dst)
-	if prefix != nil && prefix.Dst != mul.Dst && !e.overwrittenBeforeExit(pc+1, prefix.Dst) {
+	keepProduct := mul.Dst != result && mul.Dst != add.Dst && !e.isDeadTemp(pc, mul.Dst, 1) && !e.overwrittenBeforeExit(originalEnd+1, mul.Dst)
+	if prefix != nil && prefix.Dst != mul.Dst && !e.isDeadTemp(start, prefix.Dst, 1) && !e.overwrittenBeforeExit(pc+1, prefix.Dst) {
 		e.literal(*prefix)
 	}
 	if constant {
@@ -99,7 +100,7 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 		}
 		// A pool operand remains available without writing its temporary slot.
 		// Keep the slot only if its value can be observed after the combination.
-		materialize := !ok || in.Dst != addend || in.Dst != add.Dst && !e.overwrittenBeforeExit(originalEnd+1, in.Dst)
+		materialize := !ok || in.Dst != addend || in.Dst != add.Dst && !e.isDeadTemp(pc+1, in.Dst, 1) && !e.overwrittenBeforeExit(originalEnd+1, in.Dst)
 		// The constant may replace a multiplicand's reusable slot. Save only
 		// the clobbered inputs; x11/x13 are excluded from the register cache.
 		if materialize && in.Dst == mul.A && l == e.registers[mul.A] {
@@ -125,10 +126,12 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 		e.a.arm(wide, 0x4b000000|uint32(c)<<16|uint32(d)<<5|uint32(p)) // product = sum - addend
 	}
 	if end != originalEnd {
-		if !e.overwrittenBeforeExit(end+1, add.Dst) {
+		if !e.isDeadTemp(originalEnd, add.Dst, 1) && !e.overwrittenBeforeExit(end+1, add.Dst) {
 			e.move(add.Dst, result)
 		}
-		e.move(e.f.Code[end].Dst, result)
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			e.move(e.f.Code[end].Dst, result)
+		}
 	}
 	return end, true
 }
@@ -260,6 +263,9 @@ func (e *functionEmitter) canSkipCompareResult(cmpPC int, dst slots.Slot) bool {
 	if e.allocationPlans != nil && e.allocationPlans[ifPC] != e.allocationPlans[cmpPC] {
 		return false
 	}
+	if e.isDeadTemp(cmpPC, dst, 1) {
+		return true
+	}
 	limit := e.codeLimit()
 	for i := uint32(0); i < 2; i++ {
 		edge := e.f.Edges[next.Extra+i]
@@ -305,7 +311,8 @@ func (e *functionEmitter) multiplyAddTail(pc int) (int, slots.Slot, bool, bool) 
 	}
 	end := pc + 1
 	constant := e.f.Code[end].Op == 0x41 || e.f.Code[end].Op == 0x42
-	if constant {
+	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.Sources[e.f.Code[end].Source].Wasm.A)
+	if constant || localGet {
 		if e.f.Code[end].Dst == mul.Dst {
 			return 0, slots.NoSlot, false, false
 		}
