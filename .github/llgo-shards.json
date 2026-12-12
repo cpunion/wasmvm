@@ -1,7 +1,7 @@
 [
   {
     "name": "core",
-    "packages": "./internal/engine/execute",
+    "packages": "./internal/engine/execute ./internal/compiler/codegen ./internal/compiler/ir ./internal/compiler/nativeabi",
     "inputs": "core2 core3 core_extensions"
   },
   {
@@ -11,8 +11,8 @@
   },
   {
     "name": "component",
-    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/compiler/nativeabi ./internal/compiler/ir ./internal/wasi/host ./internal/compiler/codegen",
-    "inputs": "core2 component"
+    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/wasi/host",
+    "inputs": "component"
   },
   {
     "name": "legacy",

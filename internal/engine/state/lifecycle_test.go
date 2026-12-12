@@ -244,3 +244,39 @@ func TestEmptyObjectsStillConsumeQuotas(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCollectFailedRepeatedWithManyInstances(t *testing.T) {
+	s := New(DefaultLimits())
+	defer s.Close()
+	compiled := build(t, ownedDefinition())
+	const publishedCount = 80
+	published := make([]*Instance, 0, publishedCount)
+	for i := 0; i < publishedCount; i++ {
+		in, err := s.Allocate(compiled, nil)
+		if err != nil {
+			t.Fatal(i, err)
+		}
+		if err := s.Publish(in); err != nil {
+			t.Fatal(i, err)
+		}
+		published = append(published, in)
+	}
+	for round := 0; round < 20; round++ {
+		failed, err := s.Allocate(compiled, nil)
+		if err != nil {
+			t.Fatal(round, err)
+		}
+		s.CollectFailed(nil, nil)
+		if !failed.disposed {
+			t.Fatalf("round %d: unpublished instance not disposed", round)
+		}
+		if s.Usage().Instances != publishedCount {
+			t.Fatalf("round %d: instances=%d want=%d", round, s.Usage().Instances, publishedCount)
+		}
+	}
+	for i, in := range published {
+		if in.disposed || in.marked {
+			t.Fatalf("published[%d]: disposed=%v marked=%v", i, in.disposed, in.marked)
+		}
+	}
+}
