@@ -165,6 +165,9 @@ type Config struct {
 	// GuardedMemory enables hardware signal-trapping bounds checks against a
 	// 6 GiB PROT_NONE virtual reservation for single private 32-bit 64-KiB memory.
 	GuardedMemory bool
+	// OmitOffsets skips computing the per-PC machine offset table on
+	// CompiledFunction when the caller only needs entry/relocation metadata.
+	OmitOffsets bool
 }
 
 const (
@@ -177,6 +180,7 @@ const (
 // compilations on one worker. It must not be shared concurrently.
 type Compiler struct {
 	code                []byte
+	alignBuf            []byte
 	labels              []int
 	fixups              []relocation
 	tables              []tableRelocation
@@ -186,7 +190,12 @@ type Compiler struct {
 	dataPositions       []int
 	nonBranchLabels     []int
 	loopLabels          []int
+	peepholeBarriers    []uint64
+	nonBranch           []bool
 	pcs                 []int
+	frequencies         []uint64
+	freqEnds            []uint32
+	freqDelta           []int32
 }
 
 func retainScratch[T any](buf []T, maxCap int) []T {
@@ -289,6 +298,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		a.dataPositions = scratch.dataPositions[:0]
 		a.nonBranchLabels = scratch.nonBranchLabels[:0]
 		a.loopLabels = scratch.loopLabels[:0]
+		a.alignBuf = scratch.alignBuf[:0]
+		a.peepholeBarriers = scratch.peepholeBarriers[:0]
+		a.nonBranch = scratch.nonBranch[:0]
 		if cap(scratch.pcs) >= len(f.Code) {
 			pcs = scratch.pcs[:len(f.Code)]
 		} else {
@@ -297,6 +309,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		defer func() {
 			clear(a.labels)
 			scratch.code = retainScratch(a.code, maxRetainedCodeBytes)
+			scratch.alignBuf = retainScratch(a.alignBuf, maxRetainedCodeBytes)
 			scratch.labels = retainScratch(a.labels, maxRetainedLabels)
 			scratch.fixups = retainScratch(a.fixups, maxRetainedRelocations)
 			scratch.tables = retainScratch(a.tables, maxRetainedRelocations)
@@ -306,13 +319,18 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			scratch.dataPositions = retainScratch(a.dataPositions, maxRetainedRelocations)
 			scratch.nonBranchLabels = retainScratch(a.nonBranchLabels, maxRetainedRelocations)
 			scratch.loopLabels = retainScratch(a.loopLabels, maxRetainedRelocations)
+			scratch.peepholeBarriers = retainScratch(a.peepholeBarriers, maxRetainedLabels)
+			scratch.nonBranch = retainScratch(a.nonBranch, maxRetainedLabels)
 			scratch.pcs = retainScratch(pcs, maxRetainedLabels)
+			scratch.frequencies = retainScratch(scratch.frequencies, maxRetainedLabels)
+			scratch.freqEnds = retainScratch(scratch.freqEnds, maxRetainedLabels)
+			scratch.freqDelta = retainScratch(scratch.freqDelta, maxRetainedLabels)
 		}()
 	} else {
 		a.labels = make([]int, 1, len(f.Code)+8)
 		pcs = make([]int, len(f.Code))
 	}
-	e := functionEmitter{a: &a, f: f, config: config, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
+	e := functionEmitter{a: &a, f: f, config: config, scratch: scratch, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
 	e.frameRegisters = config.NativeFrameRegisters
 	e.nativeFunction = config.NativeFunction
 	e.nativeCallLimits = config.NativeCallLimits
@@ -326,13 +344,28 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		pcs[i] = a.label()
 	}
 	hasCalls := false
+	hasIndirectCalls := false
 	hasBulk := false
 	hasAtomics := false
 	hasMemSizeOrGrow := false
 	hasSoftwareMem := false
+	maxTables := uint64(config.TableCount)
+	maxFuncs := uint64(config.FunctionCount)
 	for _, in := range f.Code {
 		if in.Op >= 0x10 && in.Op <= 0x15 {
 			hasCalls = true
+			if in.Op == 0x11 || in.Op == 0x13 || in.Op == 0x14 || in.Op == 0x15 {
+				hasIndirectCalls = true
+			}
+			if in.Op == 0x11 {
+				maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.B)+1)
+			}
+		}
+		if in.Op == 0x25 || in.Op == 0x26 {
+			maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.A)+1)
+		}
+		if in.Op == 0xd2 {
+			maxFuncs = max(maxFuncs, uint64(f.Sources[in.Source].Wasm.A)+1)
 		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
@@ -377,9 +410,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.guardedMemory = config.GuardedMemory && unmetered && e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
-	// Leaf functions with high register pressure on ARM64 can save x26-x28
-	// across the whole body and reclaim all 18 integer registers.
-	e.leafCallRegisters = arch == "arm64" && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory && len(f.Slots) > 15
+	// Leaf functions with high register pressure save the three persistent
+	// call-state registers across the body to expand the integer pool
+	// (x26-x28 -> 18 base GPRs on ARM64; r13-r15 -> 6 GPRs on AMD64).
+	e.leafCallRegisters = unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory &&
+		(arch == "arm64" && len(f.Slots) > 15 || arch == "amd64" && len(f.Slots) > 3)
 	if e.leafCallRegisters {
 		e.bodyBad = a.label()
 	}
@@ -417,7 +452,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.usesMemoryLength = e.usesMemory
-	if e.leafCallRegisters && !hasBulk && !hasAtomics {
+	if arch == "arm64" && unmetered && !hasBulk && !hasAtomics && !e.memoryViews && !e.sharedDefaultMemory {
 		hasMemLoop := false
 		for _, r := range regions {
 			if len(r.guards) != 0 || r.loop != nil && r.loop.memory != nil {
@@ -426,12 +461,15 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			}
 		}
 		if !e.hasAllocations && len(e.heapAccesses) == 0 {
-			e.leafExtraRegs = append(e.leafExtraRegs, 14)
-			if len(f.Slots) < 1024 && !usesRuntimeData {
+			if !hasIndirectCalls {
+				e.leafExtraRegs = append(e.leafExtraRegs, 14)
+			}
+			maxRuntimeOffset := (maxFuncs + maxTables*2 + uint64(len(config.Globals)) + uint64(len(globalIndices)) + uint64(config.MemoryCount)*2 + 4) * 8
+			if len(f.Slots) < 1024 && maxRuntimeOffset < 32768 {
 				e.leafExtraRegs = append(e.leafExtraRegs, 15)
 			}
 		}
-		if !e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop {
+		if !hasIndirectCalls && (!e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop) {
 			e.usesMemoryLength = false
 			e.leafExtraRegs = append(e.leafExtraRegs, 17)
 		}
@@ -475,7 +513,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	a.dispatch(entryPCs)
-	out = &CompiledFunction{Function: originalFunction, Offsets: make([]uint32, len(pcs)), UsesMemory: e.usesMemory, GlobalIndices: globalIndices, UsesRuntimeData: usesRuntimeData}
+	var offsets []uint32
+	if !config.OmitOffsets {
+		offsets = make([]uint32, len(pcs))
+	}
+	out = &CompiledFunction{Function: originalFunction, Offsets: offsets, UsesMemory: e.usesMemory, GlobalIndices: globalIndices, UsesRuntimeData: usesRuntimeData}
 	out.HeapCaches = uint32(len(e.heapCaches))
 	out.NativeAllocationBatch = e.allocationBatch
 	out.AllocationBlocks = uint32(len(e.allocationStarts))
@@ -950,9 +992,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	linkedPosition, _ := a.labelAt(linkedEntry)
 	out.LinkedEntry = out.Entry.BodyOffset + uint32(linkedPosition)
-	for i, l := range pcs {
-		position, _ := a.labelAt(l)
-		out.Offsets[i] = out.Entry.BodyOffset + uint32(position)
+	if !config.OmitOffsets {
+		for i, l := range pcs {
+			position, _ := a.labelAt(l)
+			out.Offsets[i] = out.Entry.BodyOffset + uint32(position)
+		}
 	}
 	for _, label := range e.privatePollLabels {
 		position, _ := a.labelAt(label)

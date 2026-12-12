@@ -135,6 +135,53 @@ func Compile(m *lower.Module, limits Limits) (result *Module, err error) {
 	return result, nil
 }
 
+// StreamCompiler lowers freshly verified IR functions one at a time while
+// enforcing module-wide slot and node budgets without retaining the full IR.
+type StreamCompiler struct {
+	budget   budget
+	compiler slotCompiler
+	result   *Module
+}
+
+func NewStreamCompiler(functionCount int, limits Limits) (*StreamCompiler, error) {
+	if functionCount < 0 {
+		return nil, wasm.ErrInvalid
+	}
+	sc := &StreamCompiler{
+		budget: budget{limits.MaxNodes, limits.MaxSlots},
+	}
+	if uint64(functionCount) > sc.budget.nodes {
+		return nil, &wasm.Error{Kind: wasm.ErrLimit, Detail: "slot nodes"}
+	}
+	sc.budget.nodes -= uint64(functionCount)
+	sc.result = &Module{Functions: make([]*Function, functionCount)}
+	return sc, nil
+}
+
+// CompileVerified compiles one already-verified IR function at index.
+func (s *StreamCompiler) CompileVerified(index int, f *ir.Function) (fn *Function, err error) {
+	if index < 0 || index >= len(s.result.Functions) || f == nil {
+		return nil, wasm.ErrInvalid
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*wasm.Error); ok {
+				fn, err = nil, e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	fn = s.compiler.compileFunction(f, &s.budget)
+	s.result.Functions[index] = fn
+	return fn, nil
+}
+
+func (s *StreamCompiler) Finish(irMod *lower.Module) *Module {
+	s.result.IR = irMod
+	return s.result
+}
+
 type slotCompiler struct {
 	defs       []int
 	pinned     []bool

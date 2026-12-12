@@ -223,7 +223,13 @@ func (a *assembler) alignLoopHeaders() {
 					a.dataPositions[i] = shift(a.dataPositions[i])
 				}
 				old := a.code
-				expanded := make([]byte, 0, len(old)+cumPad)
+				need := len(old) + cumPad
+				var expanded []byte
+				if cap(a.alignBuf) >= need {
+					expanded = a.alignBuf[:0]
+				} else {
+					expanded = make([]byte, 0, need)
+				}
 				cursor := 0
 				for _, ins := range inserts {
 					expanded = append(expanded, old[cursor:ins.oldPos]...)
@@ -233,6 +239,7 @@ func (a *assembler) alignLoopHeaders() {
 					cursor = ins.oldPos
 				}
 				a.code = append(expanded, old[cursor:]...)
+				a.alignBuf = old[:0]
 			}
 		}
 	}

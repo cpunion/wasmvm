@@ -18,6 +18,10 @@ type functionEmitter struct {
 	a                                                            *assembler
 	f                                                            *slots.Function
 	config                                                       Config
+	scratch                                                      *Compiler
+	frequencies                                                  []uint64
+	frequenciesReady                                             bool
+	intPoolBuf                                                   [24]byte
 	exit, bad, bodyBad, zero, overflow                           int
 	statusExit                                                   int // Encoded label + 1; zero means unused.
 	edgeCopies                                                   uint32

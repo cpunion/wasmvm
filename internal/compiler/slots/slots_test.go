@@ -416,6 +416,56 @@ func TestSlotsLimitBoundsPreallocation(t *testing.T) {
 	})
 }
 
+func TestStreamCompiler(t *testing.T) {
+	if _, err := NewStreamCompiler(-1, DefaultLimits()); !errors.Is(err, wasm.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for negative count, got %v", err)
+	}
+	if _, err := NewStreamCompiler(10, Limits{MaxSlots: 16, MaxNodes: 2, MaxVerifyWork: 100}); !errors.Is(err, wasm.ErrLimit) {
+		t.Fatalf("expected ErrLimit for count>MaxNodes, got %v", err)
+	}
+	m := &module.Module{
+		Types:     []module.FuncType{{}},
+		Functions: []module.Function{{Body: module.Expr{{Op: 0x01}, {Op: 0xb}}}},
+	}
+	checked, err := validate.Check(m, validate.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := NewStreamCompiler(1, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.CompileVerified(1, nil); !errors.Is(err, wasm.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for out-of-range index, got %v", err)
+	}
+	irMod, err := lower.CompileStream(checked, lower.DefaultLimits(), func(index int, f *ir.Function, _ *lower.Module) error {
+		fn, err := sc.CompileVerified(index, f)
+		if err != nil || fn == nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := sc.Finish(irMod)
+	if len(out.Functions) != 1 || out.Functions[0] == nil || out.IR != irMod {
+		t.Fatalf("unexpected stream finish output: %+v", out)
+	}
+	// Limit error inside CompileVerified should be caught and returned cleanly.
+	scSmall, err := NewStreamCompiler(1, Limits{MaxSlots: 16, MaxNodes: 1, MaxVerifyWork: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	irFull, err := lower.Compile(checked, lower.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scSmall.CompileVerified(0, irFull.Functions[0]); !errors.Is(err, wasm.ErrLimit) {
+		t.Fatalf("expected ErrLimit from CompileVerified, got %v", err)
+	}
+}
+
 func FuzzSlots(f *testing.F) {
 	f.Add([]byte("\x00asm\x01\x00\x00\x00"))
 	f.Add([]byte{0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 7, 1, 5, 0, 0x41, 1, 0x1a, 0xb})

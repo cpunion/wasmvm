@@ -74,8 +74,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	for _, f := range m.Functions {
 		totalInstrs += uint64(len(f.Code))
 	}
-	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(16<<20))
-	if est := totalInstrs * 256; est < codeCap {
+	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(2<<20))
+	if est := totalInstrs * 48; est < codeCap {
 		codeCap = est
 	}
 	var code []byte
@@ -322,6 +322,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		config.NativeCallLimits = config.NativeFrameRegisters
 		config.GuardedMemory = tier != 1 && guardedMemory0
 		config.SharedDispatch = true
+		config.OmitOffsets = true
 		if linkedCallees != nil {
 			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
 		}

@@ -29,14 +29,45 @@ func (e *functionEmitter) usesLoopCallRegisters(plan *registerPlan) bool {
 	return false
 }
 
-// A guarded ARM64 loop can temporarily use the persistent call registers.
-// Leave room for the three raw words while retaining 16-byte stack alignment.
+// A guarded loop or high-pressure leaf function can temporarily reuse the
+// persistent call registers while keeping 16-byte stack alignment.
 func (e *functionEmitter) saveLoopCallRegisters() {
+	if e.a.arch == "amd64" {
+		e.a.bytes(0x48, 0x83, 0xec, 0x20)       // sub rsp, 32
+		e.a.bytes(0x4c, 0x89, 0x3c, 0x24)       // mov [rsp], r15 (callUsed)
+		e.a.bytes(0x4c, 0x89, 0x74, 0x24, 0x08) // mov [rsp+8], r14 (callDepth)
+		e.a.bytes(0x4c, 0x89, 0x6c, 0x24, 0x10) // mov [rsp+16], r13 (callTop)
+		return
+	}
 	e.a.word(0xa9be73fb) // stp x27,x28,[sp,#-32]!
 	e.a.word(0xf9000bfa) // str x26,[sp,#16]
 }
 
+func (e *functionEmitter) reloadLoopCallRegisters() {
+	if e.a.arch == "amd64" {
+		e.a.bytes(0x4c, 0x8b, 0x6c, 0x24, 0x10) // mov r13, [rsp+16]
+		e.a.bytes(0x4c, 0x8b, 0x74, 0x24, 0x08) // mov r14, [rsp+8]
+		e.a.bytes(0x4c, 0x8b, 0x3c, 0x24)       // mov r15, [rsp]
+		return
+	}
+	e.a.word(0xf9400bfa) // ldr x26,[sp,#16]
+	e.a.word(0xa94073fb) // ldp x27,x28,[sp]
+}
+
+func (e *functionEmitter) popLoopCallRegisters() {
+	if e.a.arch == "amd64" {
+		e.a.bytes(0x48, 0x83, 0xc4, 0x20) // add rsp, 32
+		return
+	}
+	e.a.word(0x910083ff) // add sp, sp, #32
+}
+
 func (e *functionEmitter) restoreLoopCallRegisters() {
+	if e.a.arch == "amd64" {
+		e.reloadLoopCallRegisters()
+		e.popLoopCallRegisters()
+		return
+	}
 	e.a.word(0xf9400bfa) // ldr x26,[sp,#16]
 	e.a.word(0xa8c273fb) // ldp x27,x28,[sp],#32
 }

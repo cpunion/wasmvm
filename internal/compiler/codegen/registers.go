@@ -30,9 +30,9 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 	var base []byte
 	if e.a.arch == "arm64" {
 		if len(e.leafExtraRegs) != 0 {
-			base = make([]byte, 0, len(arm64IntRegisterPool)+len(e.leafExtraRegs))
-			base = append(base, arm64IntRegisterPool[:]...)
-			base = append(base, e.leafExtraRegs...)
+			n := copy(e.intPoolBuf[:], arm64IntRegisterPool[:])
+			n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
+			base = e.intPoolBuf[:n:n]
 		} else {
 			base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
 		}
@@ -58,13 +58,14 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 	for _, cache := range e.heapCaches {
 		used[cache.key], used[cache.address] = true, true
 	}
-	free := make([]byte, 0, len(base))
+	n := 0
 	for _, r := range base {
 		if !used[r] {
-			free = append(free, r)
+			e.intPoolBuf[n] = r
+			n++
 		}
 	}
-	return free
+	return e.intPoolBuf[:n:n]
 }
 
 func (e *functionEmitter) spareCallerRegisters() []byte {

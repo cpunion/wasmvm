@@ -21,7 +21,14 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 		return
 	}
 	nWords := len(a.code) / 4
-	barriers := make([]uint64, nWords/64+1)
+	needBarriers := nWords/64 + 1
+	if cap(a.peepholeBarriers) >= needBarriers {
+		a.peepholeBarriers = a.peepholeBarriers[:needBarriers]
+		clear(a.peepholeBarriers)
+	} else {
+		a.peepholeBarriers = make([]uint64, needBarriers)
+	}
+	barriers := a.peepholeBarriers
 	markBarrier := func(pos int) {
 		if pos >= 0 && pos < len(a.code) && pos%4 == 0 {
 			w := pos / 4
@@ -34,7 +41,13 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 	}
 	var nonBranch []bool
 	if len(a.nonBranchLabels) != 0 {
-		nonBranch = make([]bool, len(a.labels))
+		if cap(a.nonBranch) >= len(a.labels) {
+			a.nonBranch = a.nonBranch[:len(a.labels)]
+			clear(a.nonBranch)
+		} else {
+			a.nonBranch = make([]bool, len(a.labels))
+		}
+		nonBranch = a.nonBranch
 		for _, l := range a.nonBranchLabels {
 			if l > 0 && l < len(nonBranch) {
 				nonBranch[l] = true

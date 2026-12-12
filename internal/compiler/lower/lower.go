@@ -31,6 +31,14 @@ func (b *budget) charge(n uint64) {
 // must remain immutable for all execution backends. Quotas apply across the
 // entire module; no partially compiled module is returned on failure.
 func Compile(m *validate.Module, limits Limits) (result *Module, err error) {
+	return CompileStream(m, limits, nil)
+}
+
+// CompileStream lowers and verifies each function sequentially. When consume
+// is non-nil, each verified function is delivered immediately without retaining
+// Module.Functions so callers can pipeline slot lowering and release per-function
+// SSA IR as compilation proceeds.
+func CompileStream(m *validate.Module, limits Limits, consume func(index int, f *ir.Function, mod *Module) error) (result *Module, err error) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			if e, ok := failure.(*wasm.Error); ok {
@@ -47,7 +55,10 @@ func Compile(m *validate.Module, limits Limits) (result *Module, err error) {
 	verify := ir.VerifyBudget{Remaining: limits.MaxVerifyWork}
 	definition := m.Definition()
 	b.charge(uint64(len(definition.Functions)))
-	result = &Module{Validated: m, Functions: make([]*ir.Function, len(definition.Functions))}
+	result = &Module{Validated: m}
+	if consume == nil {
+		result.Functions = make([]*ir.Function, len(definition.Functions))
+	}
 	result.foldConstants(&b)
 
 	var tags []module.FuncType
@@ -90,7 +101,13 @@ func Compile(m *validate.Module, limits Limits) (result *Module, err error) {
 		if err = verify.Verify(out); err != nil {
 			return nil, err
 		}
-		result.Functions[index] = out
+		if consume != nil {
+			if err = consume(index, out, result); err != nil {
+				return nil, err
+			}
+		} else {
+			result.Functions[index] = out
+		}
 	}
 	return result, nil
 }

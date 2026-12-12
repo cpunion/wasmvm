@@ -60,6 +60,9 @@ type assembler struct {
 	dataPositions       []int
 	nonBranchLabels     []int
 	loopLabels          []int
+	alignBuf            []byte
+	peepholeBarriers    []uint64
+	nonBranch           []bool
 }
 
 func (a *assembler) reserve(n uint64) {

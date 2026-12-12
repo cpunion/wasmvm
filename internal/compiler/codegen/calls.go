@@ -287,8 +287,8 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 				}
 				if dead && slices.Contains(args, s) {
 					typ := e.f.Slots[s]
-					_, inInt := e.registers[e.frameRead(s)]
-					if !(e.a.arch == "arm64" && inInt && (typ == wasm.I32 || typ == wasm.I64)) {
+					reg, inInt := e.registers[e.frameRead(s)]
+					if !(e.a.arch == "arm64" && inInt && reg != 14 && reg != 15 && reg != 17 && (typ == wasm.I32 || typ == wasm.I64)) {
 						dead = false
 					}
 				}
@@ -377,7 +377,7 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 			typ := e.f.Slots[slot]
 			carrier, hasCarrier := e.callArgumentRegister(len(args), i, typ)
 			if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && (typ == wasm.I32 || typ == wasm.I64) {
-				if reg, ok := e.registers[e.frameRead(slot)]; ok {
+				if reg, ok := e.registers[e.frameRead(slot)]; ok && reg != 14 && reg != 15 && reg != 17 {
 					// Guest registers survive spillRegisters and callZero on ARM64;
 					// write the child slot directly without reloading from the caller frame.
 					a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(reg)) // stp xReg, xzr, [x15, #i*16]
@@ -638,7 +638,11 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
 	e.callBranchZero(2, fallback, false)
 	if e.leafCallRegisters {
-		a.word(0xf9400be9) // ldr x9, [sp, #16]
+		if e.a.arch == "amd64" {
+			a.bytes(0x48, 0x8b, 0x44, 0x24, 0x10) // mov rax, [rsp+16] (saved callTop)
+		} else {
+			a.word(0xf9400be9) // ldr x9, [sp, #16]
+		}
 		e.callBranchZero(0, fallback, false)
 	} else if e.frameRegisters {
 		e.callBranchZero(callTop, fallback, false)
@@ -663,7 +667,7 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		deferred = e.callReturnSpills(in, scalar && hasCached)
 	}
 	fastReturn := e.fastCallRecord()
-	clobberedCached := cached == 9 || cached == 10 || cached == 11 || cached == 14 || cached == 15 ||
+	clobberedCached := cached == 9 || cached == 10 || cached == 11 || cached == 14 || cached == 15 || cached == 17 ||
 		e.leafCallRegisters && (cached == 26 || cached == 27 || cached == 28)
 	if scalar && hasCached && (!fastReturn || clobberedCached) {
 		// Work word 5 survives parent-metadata preparation. Capture the
@@ -672,8 +676,7 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	}
 	if e.leafCallRegisters {
 		if needsCancelled {
-			a.word(0xf9400bfa) // ldr x26, [sp, #16]
-			a.word(0xa94073fb) // ldp x27, x28, [sp]
+			e.reloadLoopCallRegisters()
 		} else {
 			e.restoreLoopCallRegisters()
 		}
@@ -727,7 +730,7 @@ func (e *functionEmitter) linkedReturn(pc int) {
 			e.callAdvance(callDepth, -1)
 			e.callAdvance(callTop, -1)
 			if e.leafCallRegisters && needsCancelled {
-				a.word(0x910083ff) // add sp, sp, #32
+				e.popLoopCallRegisters()
 			}
 			a.word(0xd65f03c0) // ret
 		} else {
@@ -747,7 +750,7 @@ func (e *functionEmitter) linkedReturn(pc int) {
 			}
 			e.callLoad(0, e.callReg(3), e.callRecordOffset(nativeabi.CallResumeOffset))
 			if e.leafCallRegisters && needsCancelled {
-				a.word(0x910083ff) // add sp, sp, #32
+				e.popLoopCallRegisters()
 			}
 			e.callJump(0)
 		}

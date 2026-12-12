@@ -40,8 +40,14 @@ func splitValueFixture(memory bool) (*slots.Function, int) {
 		emit(0x41, 3, slots.NoSlot, slots.NoSlot, 0)
 		emit(0x28, 5, 3, slots.NoSlot, 0)
 	}
+	perGroup := 8
+	if memory {
+		// ARM64 reclaims up to 20 integer GPRs in proved-bounds loops; use 27
+		// sequential integer slots (still <256 PCs) to exceed the integer pool.
+		perGroup = 9
+	}
 	for group := 0; group < 3; group++ {
-		for i := 0; i < 8; i++ {
+		for i := 0; i < perGroup; i++ {
 			typ, literal, add, one, bits := wasm.I32, uint32(0x41), uint32(0x6a), slots.Slot(2), uint64(i+1+group*8)
 			if !memory {
 				switch group {

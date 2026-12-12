@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"runtime"
 	"slices"
 	"testing"
@@ -338,6 +339,51 @@ func TestLeafCallRegistersPreserveCallStateOnLinkedCallsAndExits(t *testing.T) {
 					t.Fatalf("trap call state corrupted: state=%+v top=%d", st, binary.LittleEndian.Uint64(mdata[0:]))
 				}
 			}
+		}
+	}
+}
+
+func TestARM64ConstWordsMatchesAconstAndOmitOffsets(t *testing.T) {
+	cases := []uint64{
+		0, 1, 0xffff, 0x10000, 0x12340000, 0x12345678, 0xffff0000, 0xffffffff,
+		0x00000001_00000000, 0xffffffff_00000000, 0xffffffff_12345678, 0xffffffff_ffffffff,
+		0x12345678_9abcdef0, 0xffff1234_ffff5678, 0x00001234_00005678,
+	}
+	for _, v := range cases {
+		probe := assembler{arch: "arm64"}
+		probe.aconst(1, v, v > math.MaxUint32)
+		if got, want := arm64ConstWords(v), uint64(len(probe.code)/4); got != want {
+			t.Fatalf("arm64ConstWords(%#x) = %d, want %d", v, got, want)
+		}
+	}
+	f := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}},
+		LocalCount: 1,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Args:       []slots.Slot{1},
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x41, Bits: 7}},
+			{Wasm: module.Instr{Op: 0x6a}},
+			{Wasm: module.Instr{Op: 0x0f}},
+		},
+		Code: []slots.Instruction{
+			{Op: 0x41, Source: 0, Dst: 1, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x6a, Source: 1, Dst: 1, A: 0, B: 1, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 2, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 1},
+		},
+	}
+	var c Compiler
+	for _, arch := range []string{"amd64", "arm64"} {
+		withOff, err := c.CompileFunction(arch, f, DefaultLimits(), Config{Unmetered: true})
+		if err != nil || len(withOff.Offsets) != len(f.Code) {
+			t.Fatalf("%s with offsets: err=%v offsets=%d", arch, err, len(withOff.Offsets))
+		}
+		noOff, err := c.CompileFunction(arch, f, DefaultLimits(), Config{Unmetered: true, OmitOffsets: true})
+		if err != nil || len(noOff.Offsets) != 0 {
+			t.Fatalf("%s omit offsets: err=%v offsets=%d", arch, err, len(noOff.Offsets))
+		}
+		if !slices.Equal(withOff.Entry.Code, noOff.Entry.Code) {
+			t.Fatalf("%s OmitOffsets changed emitted machine code", arch)
 		}
 	}
 }

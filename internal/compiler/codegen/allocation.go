@@ -14,10 +14,23 @@ import (
 // Merge latches with the same header; cap overlapping/nested interval weights.
 // Pathological shared edge lists fall back to uniform priorities.
 func instructionFrequencies(f *slots.Function) []uint64 {
+	return instructionFrequenciesScratch(f, nil)
+}
+
+func instructionFrequenciesScratch(f *slots.Function, scratch *Compiler) []uint64 {
 	if len(f.Edges) == 0 {
 		return nil
 	}
-	ends := make([]uint32, len(f.Code))
+	var ends []uint32
+	if scratch != nil && cap(scratch.freqEnds) >= len(f.Code) {
+		ends = scratch.freqEnds[:len(f.Code)]
+		clear(ends)
+	} else {
+		ends = make([]uint32, len(f.Code))
+		if scratch != nil {
+			scratch.freqEnds = ends
+		}
+	}
 	work := uint64(len(f.Code)+len(f.Edges)) * 4
 	found := false
 	for pc, in := range f.Code {
@@ -38,20 +51,45 @@ func instructionFrequencies(f *slots.Function) []uint64 {
 	if !found {
 		return nil
 	}
-	delta := make([]int32, len(f.Code)+1)
+	var delta []int32
+	if scratch != nil && cap(scratch.freqDelta) >= len(f.Code)+1 {
+		delta = scratch.freqDelta[:len(f.Code)+1]
+		clear(delta)
+	} else {
+		delta = make([]int32, len(f.Code)+1)
+		if scratch != nil {
+			scratch.freqDelta = delta
+		}
+	}
 	for start, end := range ends {
 		if end != 0 {
 			delta[start]++
 			delta[end]--
 		}
 	}
-	frequencies := make([]uint64, len(f.Code))
+	var frequencies []uint64
+	if scratch != nil && cap(scratch.frequencies) >= len(f.Code) {
+		frequencies = scratch.frequencies[:len(f.Code)]
+	} else {
+		frequencies = make([]uint64, len(f.Code))
+		if scratch != nil {
+			scratch.frequencies = frequencies
+		}
+	}
 	depth := int32(0)
 	for pc := range frequencies {
 		depth += delta[pc]
 		frequencies[pc] = uint64(1) << uint(min(depth, 3)*3)
 	}
 	return frequencies
+}
+
+func (e *functionEmitter) instructionFrequencies() []uint64 {
+	if !e.frequenciesReady {
+		e.frequencies = instructionFrequenciesScratch(e.f, e.scratch)
+		e.frequenciesReady = true
+	}
+	return e.frequencies
 }
 
 func frequency(weights []uint64, pc int) uint64 {
@@ -185,7 +223,7 @@ func (e *functionEmitter) allocateRegisters(config Config, regions map[int]memor
 }
 
 func (e *functionEmitter) selectRegisters(config Config, regions map[int]memoryRegion) {
-	frequencies := instructionFrequencies(e.f)
+	frequencies := e.instructionFrequencies()
 	e.heapCaches = nil
 	e.prepareAllocationBatch(frequencies)
 	weights := slotPriorities(e.f, regions, frequencies)

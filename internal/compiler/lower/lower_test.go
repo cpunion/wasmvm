@@ -154,6 +154,37 @@ func TestLoweringLimits(t *testing.T) {
 	}
 }
 
+func TestCompileStream(t *testing.T) {
+	m := &module.Module{
+		Types: []module.FuncType{{}},
+		Functions: []module.Function{
+			{Body: module.Expr{{Op: 0xb}}},
+			{Body: module.Expr{{Op: 0x01}, {Op: 0xb}}},
+		},
+	}
+	checked, err := validate.Check(m, validate.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	mod, err := CompileStream(checked, DefaultLimits(), func(index int, f *ir.Function, _ *Module) error {
+		if index != seen || f == nil {
+			t.Fatalf("unexpected index=%d seen=%d f=%v", index, seen, f)
+		}
+		seen++
+		return nil
+	})
+	if err != nil || seen != 2 || len(mod.Functions) != 0 {
+		t.Fatalf("stream failed: err=%v seen=%d funcs=%d", err, seen, len(mod.Functions))
+	}
+	wantErr := errors.New("stop")
+	if got, err := CompileStream(checked, DefaultLimits(), func(int, *ir.Function, *Module) error {
+		return wantErr
+	}); got != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("expected consumer error, got %v %v", got, err)
+	}
+}
+
 func FuzzLower(f *testing.F) {
 	f.Add([]byte("\x00asm\x01\x00\x00\x00"))
 	f.Add([]byte{0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 7, 1, 5, 0, 0x41, 1, 0x1a, 0xb})
