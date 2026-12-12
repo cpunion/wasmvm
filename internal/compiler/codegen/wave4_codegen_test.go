@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/nativeabi"
@@ -644,5 +645,112 @@ func TestARM64LoopHeaderAlignment32(t *testing.T) {
 	}
 	if got := readSlot(t, ctx, 16, 0).Lo; got != 100 {
 		t.Fatalf("aligned loop result: got=%d want=100", got)
+	}
+}
+
+func TestLeafCallRegistersReturnInX26ToX28(t *testing.T) {
+	// Leaf callee with >15 slots enables leafCallRegisters on ARM64, reclaiming
+	// x26/x27/x28 for scalar slots. Verify private linked return preserves a
+	// result cached in x26/x27/x28 across restoreLoopCallRegisters().
+	const nSlots = 18
+	slotTypes := make([]wasm.ValueType, nSlots)
+	for i := range slotTypes {
+		slotTypes[i] = wasm.I32
+	}
+	callee := &slots.Function{
+		LocalCount: nSlots,
+		Slots:      slotTypes,
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}},
+	}
+	emitC := func(op uint32, dst, a, b slots.Slot, bits uint64) {
+		src := uint32(len(callee.Sources))
+		callee.Sources = append(callee.Sources, ir.Source{Wasm: module.Instr{Op: op, Bits: bits, Offset: uint64(src) + 1}})
+		callee.Code = append(callee.Code, slots.Instruction{Op: op, Source: src, Dst: dst, A: a, B: b, C: slots.NoSlot})
+	}
+	// Assign distinct priorities so slot 8..10 land in x26/x27/x28 (positions 7..9 of arm64IntRegisterPool).
+	for i := 0; i < 12; i++ {
+		s := slots.Slot(i)
+		reps := 12 - i
+		for r := 0; r < reps; r++ {
+			emitC(0x41, 17, slots.NoSlot, slots.NoSlot, uint64(i+1))
+			emitC(0x6a, s, s, 17, 0)
+		}
+	}
+	// Return slot 9 (in x26..x28 on ARM64).
+	emitC(slots.ControlBase+uint32(ir.Return), slots.NoSlot, slots.NoSlot, slots.NoSlot, 0)
+	callee.Code[len(callee.Code)-1].Count = 1
+	callee.Args = []slots.Slot{9}
+
+	caller := &slots.Function{
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}},
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x10, A: 1, Offset: 1}, Outputs: []wasm.ValueType{wasm.I32}},
+			{Wasm: module.Instr{Op: 0x0f, Offset: 2}},
+		},
+		Args: []slots.Slot{0, 1, 1},
+		Code: []slots.Instruction{
+			{Op: 0x10, Source: 0, Extra: 0, Count: 1, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 1, Extra: 2, Count: 1, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+		},
+	}
+	callees := map[uint32]*slots.Function{0: caller, 1: callee}
+	cfgCaller := Config{Unmetered: true, LinkedCallees: callees, NativeFrameRegisters: true, NativeFunction: 1, NativeCallLimits: true, FunctionCount: 2}
+	cfgCallee := Config{Unmetered: true, LinkedCallees: callees, NativeFrameRegisters: true, NativeFunction: 2, NativeCallLimits: true, FunctionCount: 2}
+	c0, err := CompileFunctionWithConfig("arm64", caller, DefaultLimits(), cfgCaller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := CompileFunctionWithConfig("arm64", callee, DefaultLimits(), cfgCallee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !native.Available || runtime.GOARCH != "arm64" {
+		return
+	}
+	img := append([]byte(nil), c0.Entry.Code...)
+	off1 := uint32(len(img))
+	img = append(img, c1.Entry.Code...)
+	targets := map[uint32]uint32{0: c0.LinkedEntry, 1: off1 + c1.LinkedEntry}
+	if err := LinkCalls("arm64", img, c0.CallRelocations, targets); err != nil {
+		t.Fatal(err)
+	}
+	code, err := native.Publish(img, []uint32{0, off1}, DefaultLimits().MaxCodeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer code.Close()
+	lease, err := code.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	ctx, err := native.NewContext(8192, 8192, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	metadata, err := native.NewMemory(nativeabi.CallHeaderBytes+16*nativeabi.CallFrameBytes, nativeabi.CallHeaderBytes+16*nativeabi.CallFrameBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metadata.Close()
+	data, err := metadata.Buffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	words := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(data))), len(data)/8)
+	words[1], words[2], words[3] = 16, 8192, 64
+	view := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(data))))
+	writeSlot(t, ctx, 0, 0, value.Value{Lo: 7})
+	state := native.State{Used: 0, Depth: 1, Continuation: 0, Budget: 10000, Payload: [4]uint64{0, view, view, 0}}
+	exit, err := ctx.RunState(lease, 0, &state)
+	if err != nil || exit != nativeabi.Return {
+		t.Fatalf("linked call failed: exit=%v err=%v", exit, err)
+	}
+	// slot 9 is initialized to 0 and incremented (12-9)=3 times by (9+1)=10 => 30!
+	if got := readSlot(t, ctx, 0, 1).Lo; got != 30 {
+		t.Fatalf("leafCallRegisters return clobbered: got=%d want=30", got)
 	}
 }

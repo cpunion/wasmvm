@@ -252,7 +252,7 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 				}
 			}
 			for _, s := range e.registerSlots {
-				dead := slices.Contains(dests, s) || canScan && scan.overwrittenBeforeExit(pc+1, s)
+				dead := !e.f.Slots[s].IsReference() && (slices.Contains(dests, s) || canScan && scan.overwrittenBeforeExit(pc+1, s))
 				if dead && slices.Contains(args, s) {
 					typ := e.f.Slots[s]
 					_, inInt := e.registers[e.frameRead(s)]
@@ -632,7 +632,8 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		deferred = e.callReturnSpills(in, scalar && hasCached)
 	}
 	fastReturn := e.fastCallRecord()
-	clobberedCached := cached == 9 || cached == 10 || cached == 11 || cached == 14 || cached == 15
+	clobberedCached := cached == 9 || cached == 10 || cached == 11 || cached == 14 || cached == 15 ||
+		e.leafCallRegisters && (cached == 26 || cached == 27 || cached == 28)
 	if scalar && hasCached && (!fastReturn || clobberedCached) {
 		// Work word 5 survives parent-metadata preparation. Capture the
 		// already materialized low word without loading its spill again.
