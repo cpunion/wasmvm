@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/cpunion/wasmvm/internal/wasi/host"
 	"github.com/cpunion/wasmvm/pkg/component"
 )
 
@@ -14,23 +15,57 @@ var noopHostResolve = func(*component.Caller) (*component.Value, error) { return
 
 var httpPumpLoopPool sync.Pool
 
-// The external reader owns the blocking half of an unbuffered pipe. One
-// bounded guest batch is retained by the existing task scheduler per message.
+// httpPump delivers one bounded guest transfer buffer directly to an external
+// io.Reader without io.Pipe or an auxiliary writer goroutine. Sub-reads drain
+// locally under mu until the full batch is consumed, then release the pooled
+// buffer and resolve the scheduler completion so at most one batch stays live.
+// Batch readiness and terminal wakeups share a single 1-buffered channel; any
+// reader observing a terminal state re-signals ready so concurrent readers
+// wake in cascade without allocating a separate close channel.
 type httpPump struct {
 	body      *httpBody
-	reader    *io.PipeReader
-	writer    *io.PipeWriter
 	trailer   http.Header
 	closeOnce sync.Once
+
+	mu           sync.Mutex
+	ready        chan struct{}
+	ioOwner      *IO
+	buf          []byte
+	off, end     int
+	peerClosed   bool
+	eof          bool
+	trailingErr  error
+	err          error
+	readerClosed bool
+	drainComp    *component.HostCompletion
+}
+
+func newHTTPPump(b *httpBody, trailer http.Header) *httpPump {
+	p := &httpPump{
+		body:    b,
+		trailer: trailer,
+		ready:   make(chan struct{}, 1),
+	}
+	if b != nil && b.owner != nil && b.owner.network != nil {
+		p.ioOwner = b.owner.network.io
+	}
+	return p
+}
+
+func (p *httpPump) notifyReadyLocked() {
+	select {
+	case p.ready <- struct{}{}:
+	default:
+	}
 }
 
 // httpPumpLoop owns the internal component-scheduled read/write cycle and its
 // pre-bound callbacks. It never escapes to external callers and is recycled
-// strictly once in cleanupSchedule after all worker goroutines have joined.
+// strictly once in cleanupSchedule after all callbacks have detached.
 type httpPumpLoop struct {
 	body      *httpBody
 	ioOwner   *IO
-	writer    *io.PipeWriter
+	pump      *httpPump
 	expected  *uint64
 	written   uint64
 	finished  bool
@@ -47,32 +82,36 @@ type httpPumpLoop struct {
 	readClosed      bool
 	readTransferred bool
 
-	writeWG          sync.WaitGroup
-	writeNext        []*component.Resource
-	writePendingBuf  []byte
-	writeFailure     error
-	writeCount       uint32
-	writeClosed      bool
-	writeTransferred bool
+	writeNext         []*component.Resource
+	writePendingBuf   []byte
+	writeFailure      error
+	writeCount        uint32
+	writeClosed       bool
+	writeEOFPublished bool
+	writeWaitingTr    bool
+	writeStreamWatch  component.StreamCloseWatch
+	writeTransferred  bool
 
-	readWork    component.AsyncWork
-	writeWork   component.AsyncWork
-	readDst     component.ByteDestination
-	readConsume func(*component.Caller, component.ReadResult, error) (*component.Value, error)
+	readWork       component.AsyncWork
+	writeWork      component.AsyncWork
+	readDst        component.ByteDestination
+	readConsume    func(*component.Caller, component.ReadResult, error) (*component.Value, error)
+	onStreamClosed func()
 }
 
-func acquireHTTPPumpLoop(b *httpBody, writer *io.PipeWriter, expected *uint64) *httpPumpLoop {
+func acquireHTTPPumpLoop(b *httpBody, pump *httpPump, expected *uint64) *httpPumpLoop {
 	p, ok := httpPumpLoopPool.Get().(*httpPumpLoop)
 	if !ok {
 		p = &httpPumpLoop{}
 		p.readDst = p.onReadDest
 		p.readConsume = p.onReadConsume
+		p.onStreamClosed = p.handleStreamClosed
 		p.readWork = component.AsyncWork{Start: p.readStart, Done: p.readDone, Cleanup: p.readCleanup}
 		p.writeWork = component.AsyncWork{Start: p.writeStart, Done: p.writeDone, Cleanup: p.writeCleanup}
 	}
 	p.body = b
 	p.ioOwner = b.owner.network.io
-	p.writer = writer
+	p.pump = pump
 	p.expected = expected
 	p.written = 0
 	p.finished = false
@@ -84,7 +123,7 @@ func acquireHTTPPumpLoop(b *httpBody, writer *io.PipeWriter, expected *uint64) *
 func releaseHTTPPumpLoop(p *httpPumpLoop) {
 	p.body = nil
 	p.ioOwner = nil
-	p.writer = nil
+	p.pump = nil
 	p.expected = nil
 	p.written = 0
 	p.finished = false
@@ -102,6 +141,9 @@ func releaseHTTPPumpLoop(p *httpPumpLoop) {
 	p.writeFailure = nil
 	p.writeCount = 0
 	p.writeClosed = false
+	p.writeEOFPublished = false
+	p.writeWaitingTr = false
+	p.writeStreamWatch = component.StreamCloseWatch{}
 	p.writeTransferred = false
 	httpPumpLoopPool.Put(p)
 }
@@ -111,20 +153,162 @@ func (p *httpPumpLoop) cleanupSchedule() {
 		return
 	}
 	p.cleanedUp = true
+	p.writeStreamWatch.Clear()
+	if p.writeWaitingTr {
+		p.body.clearTrailerWaiter()
+		p.writeWaitingTr = false
+	}
 	if !p.finished {
 		p.body.dispose(nil, errConnectionTerminated)
-		p.writer.CloseWithError(errConnectionTerminated)
+		p.pump.abort(errConnectionTerminated)
 	}
 	p.body.release()
 	releaseHTTPPumpLoop(p)
 }
 
 func (p *httpPump) Read(data []byte) (int, error) {
-	n, err := p.reader.Read(data)
-	if err == io.EOF {
-		p.finish(true)
+	for {
+		p.mu.Lock()
+		if p.off < p.end {
+			n := copy(data, p.buf[p.off:p.end])
+			p.off += n
+			if p.off < p.end {
+				p.mu.Unlock()
+				return n, nil
+			}
+			buf, ioOwner, comp := p.buf, p.ioOwner, p.drainComp
+			eof, trailingErr := p.eof, p.trailingErr
+			p.buf, p.off, p.end, p.drainComp = nil, 0, 0, nil
+			if eof || trailingErr != nil {
+				p.notifyReadyLocked()
+			}
+			p.mu.Unlock()
+			if buf != nil && ioOwner != nil {
+				ioOwner.releaseTransferBuffer(buf)
+			}
+			if comp != nil {
+				_ = comp.Resolve(noopHostResolve)
+			}
+			if trailingErr != nil {
+				return n, trailingErr
+			}
+			if eof {
+				p.finish(true)
+				return n, io.EOF
+			}
+			return n, nil
+		}
+		if p.err != nil || p.trailingErr != nil || p.eof || p.readerClosed {
+			err := p.err
+			if err == nil {
+				err = p.trailingErr
+			}
+			if err == nil {
+				if p.eof {
+					err = io.EOF
+				} else {
+					err = io.ErrClosedPipe
+				}
+			}
+			p.notifyReadyLocked()
+			p.mu.Unlock()
+			if err == io.EOF {
+				p.finish(true)
+			}
+			return 0, err
+		}
+		ready := p.ready
+		p.mu.Unlock()
+		<-ready
 	}
-	return n, err
+}
+
+func (p *httpPump) publishBatch(buf []byte, count int, eofNow bool, comp *component.HostCompletion) error {
+	p.mu.Lock()
+	if p.readerClosed || p.err != nil {
+		err := p.err
+		if err == nil {
+			err = io.ErrClosedPipe
+		}
+		ioOwner := p.ioOwner
+		p.mu.Unlock()
+		if buf != nil && ioOwner != nil {
+			ioOwner.releaseTransferBuffer(buf)
+		}
+		return err
+	}
+	p.buf = buf
+	p.off = 0
+	p.end = count
+	p.eof = eofNow
+	p.drainComp = comp
+	p.notifyReadyLocked()
+	p.mu.Unlock()
+	return nil
+}
+
+// publishEOF marks end-of-stream once trailers are ready. If a buffered batch
+// is still being drained, the final Read returns (n, io.EOF) directly without
+// forcing callers like io.ReadAll to allocate an extra doubled buffer.
+func (p *httpPump) publishEOF() {
+	p.mu.Lock()
+	if p.err == nil && p.trailingErr == nil && !p.readerClosed {
+		p.eof = true
+		if p.off == p.end {
+			p.notifyReadyLocked()
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *httpPump) setTrailingErr(err error) {
+	if err == nil {
+		err = errConnectionTerminated
+	}
+	p.mu.Lock()
+	if p.trailingErr == nil {
+		p.trailingErr = err
+	}
+	if p.off == p.end {
+		p.notifyReadyLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *httpPump) markPeerClosed() {
+	p.mu.Lock()
+	p.peerClosed = true
+	p.mu.Unlock()
+}
+
+func (p *httpPump) producerState() (peerClosed, eofPublished bool, err error) {
+	p.mu.Lock()
+	peerClosed = p.peerClosed
+	eofPublished = p.eof
+	err = p.err
+	if err == nil {
+		err = p.trailingErr
+	}
+	if err == nil && p.readerClosed {
+		err = io.ErrClosedPipe
+	}
+	p.mu.Unlock()
+	return peerClosed, eofPublished, err
+}
+
+func (p *httpPump) closeReader() {
+	p.mu.Lock()
+	p.readerClosed = true
+	buf, ioOwner, comp := p.buf, p.ioOwner, p.drainComp
+	p.buf, p.off, p.end, p.drainComp = nil, 0, 0, nil
+	p.notifyReadyLocked()
+	p.mu.Unlock()
+	if buf != nil && ioOwner != nil {
+		ioOwner.releaseTransferBuffer(buf)
+	}
+	if comp != nil {
+		_ = comp.Resolve(noopHostResolve)
+	}
 }
 
 func (p *httpPump) Close() error {
@@ -135,15 +319,21 @@ func (p *httpPump) Close() error {
 func (p *httpPump) finish(eof bool) {
 	p.closeOnce.Do(func() {
 		b := p.body
+		if b == nil {
+			if !eof {
+				p.closeReader()
+			}
+			return
+		}
 		b.clearPumpHook(p)
 		if eof {
 			b.mu.Lock()
 			fields := b.trailersValue
 			b.mu.Unlock()
-			if fields != nil {
-				for _, field := range fields.Entries() {
+			if fields != nil && p.trailer != nil {
+				fields.ForEach(func(field host.HTTPField) {
 					p.trailer.Add(field.Name, field.Value)
-				}
+				})
 			}
 			b.transferred()
 		} else {
@@ -153,7 +343,7 @@ func (p *httpPump) finish(eof bool) {
 			if !transmitted {
 				b.dispose(nil, errConnectionTerminated)
 			}
-			_ = p.reader.Close()
+			p.closeReader()
 		}
 		b.release()
 	})
@@ -169,9 +359,8 @@ func (b *httpBody) pump(c *component.Caller, trailer http.Header, expected *uint
 	if err := b.watchTrailers(c); err != nil {
 		return nil, err
 	}
-	reader, writer := io.Pipe()
-	pump := &httpPump{body: b, reader: reader, writer: writer, trailer: trailer}
-	loop := acquireHTTPPumpLoop(b, writer, expected)
+	pump := newHTTPPump(b, trailer)
+	loop := acquireHTTPPumpLoop(b, pump, expected)
 	b.setPumpHook(pump)
 	b.mu.Lock()
 	original, trailing, anchor := b.original, b.trailers, b.anchor
@@ -207,7 +396,7 @@ func (p *httpPumpLoop) fail(err error) {
 	}
 	p.finished = true
 	p.body.dispose(nil, err)
-	p.writer.CloseWithError(err)
+	p.pump.abort(err)
 }
 func (p *httpPumpLoop) onReadDest(total uint32) ([]byte, error) {
 	if uint64(total) > ^uint64(0)-p.written {
@@ -261,6 +450,24 @@ func (p *httpPumpLoop) readDone(c *component.Caller, cancelled bool) error {
 	}
 	next := p.readNext
 	p.readNext = nil
+	// Handle 0-byte EOF directly on the scheduler thread without spawning a
+	// writer goroutine or touching bodyCtx.Done() (which would defeat pooling).
+	if p.readCount == 0 && p.readClosed {
+		if p.readBuf != nil {
+			p.ioOwner.releaseTransferBuffer(p.readBuf)
+			p.readBuf = nil
+		}
+		p.body.end(nil)
+		if ready, err := p.body.checkTrailerReady(); ready {
+			if err != nil {
+				p.fail(err)
+			} else {
+				p.finished = true
+				p.pump.publishEOF()
+			}
+			return nil
+		}
+	}
 	if err := p.scheduleWrite(c, next, p.readBuf, p.readCount, p.readClosed); err != nil {
 		return err
 	}
@@ -285,77 +492,164 @@ func (p *httpPumpLoop) schedule(c *component.Caller, refs []*component.Resource)
 	work.Owned = refs
 	return c.Schedule(work)
 }
+func (p *httpPumpLoop) handleStreamClosed() {
+	pump := p.pump
+	body := p.body
+	pump.markPeerClosed()
+	if p.expected != nil && p.written != *p.expected {
+		pump.setTrailingErr(httpSizeError(body.sizeFailure, p.written))
+		return
+	}
+	body.end(nil)
+	ready, trErr := body.awaitTrailerPump()
+	if ready {
+		if trErr != nil {
+			pump.setTrailingErr(trErr)
+		} else {
+			pump.publishEOF()
+		}
+	}
+}
+
 func (p *httpPumpLoop) writeStart(c *component.Caller, owned []*component.Resource) (*component.HostCompletion, error) {
 	p.writeNext = owned
 	completion := component.NewHostCompletion()
-	ctx := c.Context()
 	writeBuf := p.writePendingBuf
 	p.writePendingBuf = nil
 	count, closed := p.writeCount, p.writeClosed
-	// Cancellation must wake the writer before the scheduled body reference is released.
-	p.writeWG.Add(1)
-	if err := p.body.owner.worker(func() {
-		defer func() {
-			if recover() != nil {
-				p.writeFailure = httpErr("internal-error")
-			}
+	p.writeEOFPublished = false
+	p.writeWaitingTr = false
+	if count != 0 {
+		if err := p.body.contextErr(); err != nil {
 			if writeBuf != nil {
 				p.ioOwner.releaseTransferBuffer(writeBuf)
 			}
-			if p.writeFailure != nil {
-				p.writer.CloseWithError(p.writeFailure)
-				p.body.dispose(nil, p.writeFailure)
-			}
-			p.writeWG.Done()
-			if ctx.Err() != nil {
-				completion.Cancelled()
-			} else {
-				completion.Resolve(noopHostResolve)
-			}
-		}()
-		if count != 0 {
-			_, p.writeFailure = p.writer.Write(writeBuf[:count:count])
+			p.writeFailure = err
+			_ = completion.Resolve(noopHostResolve)
+			return completion, nil
 		}
-		if p.writeFailure == nil && closed {
-			p.body.end(nil)
-			done := p.body.trailerDoneChan()
-			if done != nil {
-				bodyCtx := p.body.waitContext()
-				select {
-				case <-done:
-				case <-bodyCtx.Done():
-					p.writeFailure = bodyCtx.Err()
-				case <-ctx.Done():
-					p.writeFailure = ctx.Err()
+		eofNow := false
+		// Observe whether the guest already closed the writable end (or closes
+		// it while the external reader is draining this batch) without starting
+		// a second read. This keeps 1-batch backpressure while letting io.ReadAll
+		// receive (n, io.EOF) on the final chunk and skip its 2x tail allocation.
+		if !closed && p.hasBody && len(owned) != 0 {
+			peerClosed, watch, err := c.WatchStreamClosed(owned[0], p.onStreamClosed)
+			if err == nil {
+				if peerClosed {
+					closed = true
+					p.writeClosed = true
+				} else {
+					p.writeStreamWatch = watch
 				}
 			}
-			p.body.mu.Lock()
-			if p.writeFailure == nil {
-				p.writeFailure = p.body.failure
+		}
+		if closed {
+			if p.expected != nil && p.written != *p.expected {
+				if writeBuf != nil {
+					p.ioOwner.releaseTransferBuffer(writeBuf)
+				}
+				p.writeFailure = httpSizeError(p.body.sizeFailure, p.written)
+				_ = completion.Resolve(noopHostResolve)
+				return completion, nil
 			}
-			p.body.mu.Unlock()
-			if p.writeFailure == nil {
-				p.writeFailure = p.writer.Close()
+			p.body.end(nil)
+			ready, err := p.body.awaitTrailerPump()
+			if ready {
+				if err != nil {
+					if writeBuf != nil {
+						p.ioOwner.releaseTransferBuffer(writeBuf)
+					}
+					p.writeFailure = err
+					_ = completion.Resolve(noopHostResolve)
+					return completion, nil
+				}
+				eofNow = true
+				p.writeEOFPublished = true
+			} else {
+				p.writeWaitingTr = true
 			}
 		}
-	}); err != nil {
-		p.writeWG.Done()
-		p.writePendingBuf = writeBuf
-		return nil, err
+		if err := p.pump.publishBatch(writeBuf, int(count), eofNow, completion); err != nil {
+			p.writeStreamWatch.Clear()
+			if p.writeWaitingTr {
+				p.body.clearTrailerWaiter()
+				p.writeWaitingTr = false
+			}
+			p.writeFailure = err
+			_ = completion.Resolve(noopHostResolve)
+		}
+		return completion, nil
 	}
+	if writeBuf != nil {
+		p.ioOwner.releaseTransferBuffer(writeBuf)
+	}
+	if !closed {
+		_ = completion.Resolve(noopHostResolve)
+		return completion, nil
+	}
+	p.body.end(nil)
+	ready, err := p.body.awaitTrailer(func() {
+		_ = completion.Resolve(noopHostResolve)
+	})
+	if ready {
+		p.writeFailure = err
+		_ = completion.Resolve(noopHostResolve)
+		return completion, nil
+	}
+	p.writeWaitingTr = true
 	return completion, nil
 }
 func (p *httpPumpLoop) writeDone(c *component.Caller, cancelled bool) error {
+	p.writeStreamWatch.Clear()
+	if p.writeWaitingTr {
+		p.body.clearTrailerWaiter()
+		p.writeWaitingTr = false
+	}
 	if cancelled || p.writeFailure != nil {
-		p.fail(errConnectionTerminated)
+		err := p.writeFailure
+		if err == nil {
+			err = errConnectionTerminated
+		}
+		p.fail(err)
 		return nil
 	}
-	if p.writeClosed {
+	peerClosed, eofPublished, pumpErr := p.pump.producerState()
+	if peerClosed {
+		p.body.clearTrailerWaiter()
+		p.writeClosed = true
+	}
+	if pumpErr != nil {
+		p.fail(pumpErr)
+		return nil
+	}
+	if eofPublished {
 		p.finished = true
 		return nil
 	}
 	next := p.writeNext
 	p.writeNext = nil
+	if p.writeClosed {
+		if p.writeEOFPublished {
+			p.finished = true
+			return nil
+		}
+		ready, err := p.body.checkTrailerReady()
+		if ready {
+			if err != nil {
+				p.fail(err)
+			} else {
+				p.finished = true
+				p.pump.publishEOF()
+			}
+			return nil
+		}
+		if err := p.scheduleWrite(c, next, nil, 0, true); err != nil {
+			return err
+		}
+		p.writeTransferred = true
+		return nil
+	}
 	if err := p.schedule(c, next); err != nil {
 		return err
 	}
@@ -372,13 +666,14 @@ func (p *httpPumpLoop) writeCleanup() {
 		if !p.finished {
 			p.fail(errConnectionTerminated)
 		}
-		p.writeWG.Wait()
 		p.cleanupSchedule()
 	}
 }
 func (p *httpPumpLoop) scheduleWrite(c *component.Caller, refs []*component.Resource, buf []byte, count uint32, closed bool) error {
 	p.writeNext, p.writePendingBuf, p.writeFailure = nil, buf, nil
 	p.writeCount, p.writeClosed, p.writeTransferred = count, closed, false
+	p.writeEOFPublished, p.writeWaitingTr = false, false
+	p.writeStreamWatch = component.StreamCloseWatch{}
 	work := p.writeWork
 	work.Owned = refs
 	return c.Schedule(work)
@@ -388,7 +683,20 @@ func (p *httpPump) abort(err error) {
 	if err == nil {
 		err = errConnectionTerminated
 	}
-	_ = p.writer.CloseWithError(err)
+	p.mu.Lock()
+	if p.err == nil {
+		p.err = err
+	}
+	buf, ioOwner, comp := p.buf, p.ioOwner, p.drainComp
+	p.buf, p.off, p.end, p.drainComp = nil, 0, 0, nil
+	p.notifyReadyLocked()
+	p.mu.Unlock()
+	if buf != nil && ioOwner != nil {
+		ioOwner.releaseTransferBuffer(buf)
+	}
+	if comp != nil {
+		_ = comp.Resolve(noopHostResolve)
+	}
 }
 
 // External HTTP messages can be forwarded without entering a component callback
@@ -431,10 +739,10 @@ func (p *httpExternalPump) Read(data []byte) (int, error) {
 		body.mu.Lock()
 		fields := body.trailersValue
 		body.mu.Unlock()
-		if fields != nil {
-			for _, field := range fields.Entries() {
+		if fields != nil && p.trailer != nil {
+			fields.ForEach(func(field host.HTTPField) {
 				p.trailer.Add(field.Name, field.Value)
-			}
+			})
 		}
 		body.transferred()
 		p.Close()
@@ -448,17 +756,17 @@ func (p *httpExternalPump) Close() error {
 		p.mu.Lock()
 		body := p.body
 		body.mu.Lock()
-		done := body.eof
+		transmitted := body.transmitted
 		body.mu.Unlock()
 		p.body = nil
-		if !done {
-			p.closeErr = io.ErrClosedPipe
-		} else {
+		if transmitted {
 			p.closeErr = io.EOF
+		} else {
+			p.closeErr = io.ErrClosedPipe
 		}
 		p.mu.Unlock()
-		if !done {
-			body.dispose(nil, httpErr("connection-terminated"))
+		if !transmitted {
+			body.dispose(nil, errConnectionTerminated)
 		}
 		body.release()
 	})

@@ -72,6 +72,9 @@ type AsyncSource struct {
 type ReadCompletion struct {
 	completion *HostCompletion
 	inline     HostCompletion
+	resolveFn  func(*Caller) (ReadResult, error)
+	resolveVal ReadResult
+	useVal     bool
 	lease      *ByteLease
 	result     Value
 	count      uint32
@@ -108,14 +111,45 @@ func (r *ReadCompletion) ResolveWithCleanup(fn func(*Caller) (ReadResult, error)
 		}
 		return vm.ErrType
 	}
-	return r.completion.ResolveWithCleanup(func(c *Caller) (*Value, error) {
-		value, err := fn(c)
+	return r.completion.resolveReadCompletion(r, fn, ReadResult{}, false, cleanup)
+}
+
+// ResolveValue publishes an already-computed ReadResult without allocating a
+// resolution closure. If cleanup is non-nil it runs once on completion close.
+func (r *ReadCompletion) ResolveValue(value ReadResult, cleanup func()) error {
+	if r == nil || r.completion == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return vm.ErrType
+	}
+	return r.completion.resolveReadCompletion(r, nil, value, true, cleanup)
+}
+
+// CancelWithHost marks the completion to cancel automatically when the owning
+// host task receives a cancellation request, avoiding a per-read context watch.
+func (r *ReadCompletion) CancelWithHost() {
+	if r != nil && r.completion != nil {
+		r.completion.cancelWithHost = true
+	}
+}
+
+func (r *ReadCompletion) complete(c *Caller) (*Value, error) {
+	var value ReadResult
+	var err error
+	if r.useVal {
+		value = r.resolveVal
+		r.resolveVal = ReadResult{}
+	} else {
+		fn := r.resolveFn
+		r.resolveFn = nil
+		value, err = fn(c)
 		if err != nil {
 			releaseByteLease(value.Lease)
 			return nil, err
 		}
-		return r.encode(value)
-	}, cleanup)
+	}
+	return r.encode(value)
 }
 
 func (r *ReadCompletion) takeLease() *ByteLease {
@@ -347,6 +381,10 @@ func (w *asyncEnd) closeSource() {
 		r.other, w.other = nil, nil
 		if r.state != endDone && !r.waitable.pending {
 			r.notify(0)
+		}
+		if cb := r.onPeerClose; cb != nil {
+			r.onPeerClose = nil
+			cb()
 		}
 	}
 	if p := source.close(); p != nil {

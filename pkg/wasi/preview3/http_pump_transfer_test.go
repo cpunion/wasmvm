@@ -164,8 +164,7 @@ func TestHTTPPumpDirectTransferBufferLifecycle(t *testing.T) {
 }
 
 func TestHTTPPumpAbortWakesAllReaders(t *testing.T) {
-	reader, writer := io.Pipe()
-	p := &httpPump{reader: reader, writer: writer}
+	p := newHTTPPump(nil, nil)
 	started := make(chan struct{}, 2)
 	done := make(chan error, 2)
 	for range 2 {
@@ -189,4 +188,169 @@ func TestHTTPPumpAbortWakesAllReaders(t *testing.T) {
 			t.Fatal("reader blocked after abort")
 		}
 	}
+}
+
+func TestHTTPPumpSubReadsTrailingErrorAndDelayedTrailers(t *testing.T) {
+	t.Run("subreads-publishEOF-and-trailingErr", func(t *testing.T) {
+		p := newHTTPPump(nil, nil)
+		comp := component.NewHostCompletion()
+		if err := p.publishBatch([]byte("abcdefghij"), 10, false, comp); err != nil {
+			t.Fatal(err)
+		}
+		var out [4]byte
+		n, err := p.Read(out[:])
+		if err != nil || n != 4 || string(out[:n]) != "abcd" {
+			t.Fatalf("subread 1 = (%q, %v)", out[:n], err)
+		}
+		// Mark EOF while batch is partially drained; final subread returns (n, io.EOF).
+		p.publishEOF()
+		n, err = p.Read(out[:])
+		if err != nil || n != 4 || string(out[:n]) != "efgh" {
+			t.Fatalf("subread 2 = (%q, %v)", out[:n], err)
+		}
+		n, err = p.Read(out[:])
+		if err != io.EOF || n != 2 || string(out[:n]) != "ij" {
+			t.Fatalf("subread 3 = (%q, %v), want (ij, EOF)", out[:n], err)
+		}
+		// Subsequent Read returns (0, io.EOF).
+		if n, err = p.Read(out[:]); n != 0 || err != io.EOF {
+			t.Fatalf("post-EOF Read = (%d, %v)", n, err)
+		}
+
+		// Trailing error delivered after draining buffered data, and publishBatch after Close fails.
+		p2 := newHTTPPump(nil, nil)
+		comp2 := component.NewHostCompletion()
+		if err := p2.publishBatch([]byte("xyz"), 3, false, comp2); err != nil {
+			t.Fatal(err)
+		}
+		p2.setTrailingErr(io.ErrUnexpectedEOF)
+		n, err = p2.Read(out[:])
+		if n != 3 || string(out[:n]) != "xyz" || err != io.ErrUnexpectedEOF {
+			t.Fatalf("trailingErr Read = (%q, %v)", out[:n], err)
+		}
+		if n, err = p2.Read(out[:]); n != 0 || err != io.ErrUnexpectedEOF {
+			t.Fatalf("post-trailingErr Read = (%d, %v)", n, err)
+		}
+		_ = p2.Close()
+		if err := p2.publishBatch([]byte("late"), 4, false, component.NewHostCompletion()); err == nil {
+			t.Fatal("publishBatch after Close succeeded")
+		}
+	})
+
+	t.Run("zero-byte-EOF-awaits-delayed-trailers", func(t *testing.T) {
+		w := worldOwnerForTest(t, WorldConfig{})
+		p := w.HTTP()
+		in := instantiate(t, compileFixture(t, "interpreter", "http-api"), p.Imports())
+		fn, err := in.Function("types", "[constructor]fields")
+		if err != nil {
+			t.Fatal(err)
+		}
+		trailers := http.Header{}
+		readDone := make(chan error, 1)
+		var gotBody []byte
+		if _, err := fn.CallWithResultPrepared(context.Background(), component.CallOptions{}, func(c *component.Caller) ([]component.Value, error) {
+			streamVal, err := c.NewSource(component.ByteStreamType(), component.AsyncSource{
+				Read: func(*component.Caller, uint32) (*component.ReadCompletion, error) {
+					rc := component.NewReadCompletion()
+					_ = rc.ResolveValue(component.ReadResult{Closed: true}, nil)
+					return rc, nil
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			body, err := p.newBody()
+			if err != nil {
+				return nil, err
+			}
+			body.sizeFailure = "HTTP-response-body-size"
+			body.original = streamVal.Resource
+			body.hasTrailers = true
+			pump, err := body.pump(c, trailers, nil)
+			if err != nil {
+				body.release()
+				return nil, err
+			}
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				fields, ferr := p.fieldsFromHeader(http.Header{"X-Late-Trailer": []string{"ok"}})
+				body.finishTrailers(fields, ferr)
+				body.release()
+			}()
+			go func() {
+				var rerr error
+				gotBody, rerr = io.ReadAll(pump)
+				_ = pump.Close()
+				readDone <- rerr
+			}()
+			return nil, nil
+		}, func(c *component.Caller, v *component.Value) error {
+			if v != nil && v.Resource != nil {
+				_ = c.DropResource(v.Resource)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-readDone; err != nil {
+			t.Fatalf("delayed trailer ReadAll err = %v", err)
+		}
+		if len(gotBody) != 0 || trailers.Get("X-Late-Trailer") != "ok" {
+			t.Fatalf("body=%q trailers=%v", gotBody, trailers)
+		}
+	})
+
+	t.Run("peer-close-with-size-mismatch-sets-trailing-error", func(t *testing.T) {
+		w := worldOwnerForTest(t, WorldConfig{})
+		p := w.HTTP()
+		in := instantiate(t, compileFixture(t, "interpreter", "http-api"), p.Imports())
+		fn, err := in.Function("types", "[constructor]fields")
+		if err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan error, 1)
+		var gotBody []byte
+		if _, err := fn.CallWithResultPrepared(context.Background(), component.CallOptions{}, func(c *component.Caller) ([]component.Value, error) {
+			streamVal, err := c.NewSource(component.ByteStreamType(), component.AsyncSource{
+				Read: func(*component.Caller, uint32) (*component.ReadCompletion, error) {
+					rc := component.NewReadCompletion()
+					_ = rc.ResolveValue(component.ReadResult{Bytes: "short", Closed: true}, nil)
+					return rc, nil
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			body, err := p.newBody()
+			if err != nil {
+				return nil, err
+			}
+			expected := uint64(100)
+			body.sizeFailure = "HTTP-response-body-size"
+			body.original = streamVal.Resource
+			pump, err := body.pump(c, http.Header{}, &expected)
+			body.release()
+			if err != nil {
+				return nil, err
+			}
+			go func() {
+				var rerr error
+				gotBody, rerr = io.ReadAll(pump)
+				_ = pump.Close()
+				readDone <- rerr
+			}()
+			return nil, nil
+		}, func(c *component.Caller, v *component.Value) error {
+			if v != nil && v.Resource != nil {
+				_ = c.DropResource(v.Resource)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err = <-readDone
+		if err == nil || !strings.Contains(err.Error(), "HTTP-response-body-size") {
+			t.Fatalf("got body=%q err=%v, want HTTP-response-body-size", gotBody, err)
+		}
+	})
 }

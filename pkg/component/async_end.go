@@ -40,6 +40,7 @@ type asyncEnd struct {
 	waitable       waitable
 	group          *taskScheduler
 	previous, next *asyncEnd
+	onPeerClose    func()
 }
 
 func (e *asyncEnd) event(*vm.Caller) ([3]uint32, error) {
@@ -108,6 +109,10 @@ func (e *asyncEnd) detach() {
 		e.other = nil
 		if other.state != endDone && !other.waitable.pending {
 			other.notify(0)
+		}
+		if cb := other.onPeerClose; cb != nil {
+			other.onPeerClose = nil
+			cb()
 		}
 	}
 	e.clearBuffer()

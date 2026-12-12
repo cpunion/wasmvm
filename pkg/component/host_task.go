@@ -27,6 +27,7 @@ func (t *componentTask) resumeHost(c *vm.Caller) error {
 	var ready bool
 	var resolve func(*Caller) (*Value, error)
 	var pendingRead *pendingHostRead
+	var readTarget *ReadCompletion
 	var cancelled bool
 	var err error
 	if !t.started {
@@ -72,12 +73,15 @@ func (t *componentTask) resumeHost(c *vm.Caller) error {
 		if p == nil {
 			return vm.ErrType
 		}
-		if resolve, pendingRead, cancelled, ready, err = p.pollResult(t.in.scheduler().wake, true); err != nil {
+		h.completion = p
+		if h.canceled && p.cancelWithHost {
+			_ = p.Cancelled()
+		}
+		if resolve, pendingRead, readTarget, cancelled, ready, err = p.pollResult(t.in.scheduler().wake, true); err != nil {
 			return err
 		}
-		h.completion = p
 	} else {
-		resolve, pendingRead, cancelled, ready, err = t.host.completion.pollResult(nil, false)
+		resolve, pendingRead, readTarget, cancelled, ready, err = t.host.completion.pollResult(nil, false)
 		if err != nil {
 			return err
 		}
@@ -106,6 +110,8 @@ func (t *componentTask) resumeHost(c *vm.Caller) error {
 	var value *Value
 	if pendingRead != nil {
 		value, err = h.invokeRead(c, pendingRead)
+	} else if readTarget != nil {
+		value, err = h.invokeReadCompletion(c, readTarget)
 	} else {
 		value, err = h.invoke(c, resolve)
 	}
