@@ -175,9 +175,13 @@ func TestARMConstantIntegerSelectionAndColdAliases(t *testing.T) {
 				if left == 0 && tc.fused {
 					for _, registers := range []map[slots.Slot]byte{{0: 19}, {1: 20}, {}} {
 						e := functionEmitter{a: &assembler{arch: "arm64"}, f: f, unmetered: true, registers: registers}
-						if _, ok := e.combineIntegerConstant(0); ok || len(e.a.code) != 0 {
-							t.Fatal("spilled fallback emitted a partial pair", registers, e.a.code)
+						if _, ok := e.combineIntegerConstant(0); !ok || len(e.a.code) == 0 {
+							t.Fatal("arm64 spilled immediate did not fuse", registers, e.a.code)
 						}
+					}
+					e := functionEmitter{a: &assembler{arch: "arm64"}, f: f, unmetered: true, floatRegisters: map[slots.Slot]byte{0: 8}}
+					if _, ok := e.combineIntegerConstant(0); ok || len(e.a.code) != 0 {
+						t.Fatal("float-cached fallback emitted a partial pair", e.a.code)
 					}
 				}
 			}

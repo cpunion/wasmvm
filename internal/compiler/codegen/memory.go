@@ -25,7 +25,7 @@ func (e *functionEmitter) prepareMemory() {
 		e.contextLoad(0, nativeabi.MemoryBaseOffset)
 	}
 	e.test(true)
-	e.branch(e.bad, "eq")
+	e.branch(e.badExit(), "eq")
 	if e.sharedDefaultMemory {
 		e.registerMove(e.operandRegister(0), length, true)
 	} else {
@@ -36,7 +36,7 @@ func (e *functionEmitter) prepareMemory() {
 	if e.memoryMinimum != 0 {
 		e.constant(1, e.memoryMinimum)
 		e.compare(true)
-		e.branch(e.bad, "lo")
+		e.branch(e.badExit(), "lo")
 	}
 	e.contextLoad(0, nativeabi.ContinuationOffset)
 }

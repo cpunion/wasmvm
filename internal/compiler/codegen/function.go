@@ -309,7 +309,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	for i := range pcs {
 		pcs[i] = a.label()
 	}
+	hasCalls := false
 	for _, in := range f.Code {
+		if in.Op >= 0x10 && in.Op <= 0x15 {
+			hasCalls = true
+		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
 		}
@@ -331,6 +335,12 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.sharedDefaultMemory = e.sharedDefaultMemory && e.memoryViews
+	// Leaf functions with high register pressure on ARM64 can save x26-x28
+	// across the whole body and reclaim all 18 integer registers.
+	e.leafCallRegisters = arch == "arm64" && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory && len(f.Slots) > 15
+	if e.leafCallRegisters {
+		e.bodyBad = a.label()
+	}
 	e.start = a.label()
 	a.mark(e.start)
 	if e.frameRegisters {
@@ -370,12 +380,16 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		plan := e.currentRegisterPlan()
 		initialPlan = plan
 		e.useRegisterPlan(nil)
-		if e.allocationPlans == nil {
-			e.transitionRegisters(plan)
-		}
 		e.contextLoad(0, nativeabi.PayloadOffset+24)
 		e.test(true)
 		e.branch(e.bad, "ne")
+		if e.leafCallRegisters {
+			e.saveLoopCallRegisters()
+			e.leafCallSaved = true
+		}
+		if e.allocationPlans == nil {
+			e.transitionRegisters(plan)
+		}
 		e.contextLoad(0, nativeabi.ContinuationOffset)
 	}
 	entryPCs := pcs
@@ -755,6 +769,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitTrapExits()
 	e.emitLinkedDispatch(config)
 	linkedEntry := e.emitCallStart(pcs, initialPlan)
+	if e.leafCallRegisters {
+		a.mark(e.bodyBad)
+		e.restoreLoopCallRegisters()
+	}
 	a.mark(e.bad)
 	e.rawStatus(nativeabi.BadState)
 	a.mark(e.zero)

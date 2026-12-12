@@ -484,7 +484,10 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	fallback, cancelled, sources := a.label(), a.label(), a.label()
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
 	e.callBranchZero(2, fallback, false)
-	if e.frameRegisters {
+	if e.leafCallRegisters {
+		a.word(0xf9400be9) // ldr x9, [sp, #16]
+		e.callBranchZero(0, fallback, false)
+	} else if e.frameRegisters {
 		e.callBranchZero(callTop, fallback, false)
 	} else {
 		e.callTopLoad(0)
@@ -501,24 +504,28 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		scalar = typ != wasm.F32 && typ != wasm.F64 && typ != wasm.V128
 		cached, hasCached = e.registers[source]
 	}
+	needsCancelled := scalar && !e.unmetered || !scalar && in.Count != 0
 	deferred := e.callReturnSpills(in, scalar && hasCached)
 	if scalar && hasCached {
 		// Work word 5 survives parent-metadata preparation. Capture the
 		// already materialized low word without loading its spill again.
 		e.registerMove(e.callReg(5), cached, true)
 	}
+	if e.leafCallRegisters {
+		if needsCancelled {
+			a.word(0xf9400bfa) // ldr x26, [sp, #16]
+			a.word(0xa94073fb) // ldp x27, x28, [sp]
+		} else {
+			e.restoreLoopCallRegisters()
+		}
+	}
 	e.callMeta(true, true)
 	e.callLoad(4, e.callReg(3), nativeabi.CallUsedOffset)
 	e.callLoad(0, e.callContext(), uint32(nativeabi.ArenaOffset))
 	e.callAdd(4, 4, 0)
-	needsCancelled := false
 	if scalar {
-		if !e.unmetered {
-			needsCancelled = true
-		}
 		e.callScalarResult(source, hasCached, cancelled)
 	} else if in.Count != 0 {
-		needsCancelled = true
 		e.callAddress(sources, 6)
 		e.callDestinations(in.Count)
 		e.callCopy(in.Count, cancelled)
@@ -542,6 +549,9 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		e.callStore(0, e.callReg(2), nativeabi.CallTopOffset)
 	}
 	e.callLoad(0, e.callReg(3), nativeabi.CallResumeOffset)
+	if e.leafCallRegisters && needsCancelled {
+		a.word(0x910083ff) // add sp, sp, #32
+	}
 	e.callJump(0)
 	if !scalar && in.Count != 0 {
 		e.callPlan(sources, e.f.Args[in.Extra:in.Extra+in.Count])
@@ -661,6 +671,9 @@ func (e *functionEmitter) emitCallStart(pcs []int, initial *registerPlan) int {
 	defer e.useRegisterPlan(previous)
 	entry := e.a.label()
 	e.a.mark(entry)
+	if e.leafCallRegisters {
+		e.saveLoopCallRegisters()
+	}
 	e.useRegisterPlan(nil)
 	if e.allocationPlans != nil {
 		initial = e.allocationPlans[0]
@@ -800,6 +813,11 @@ func (e *functionEmitter) callReturnSpills(in slots.Instruction, scalarCarrier b
 	var work [32]bool
 	for n := byte(0); n < 8; n++ {
 		work[e.callReg(n)] = true
+	}
+	if e.leafCallRegisters && (!e.unmetered || !scalarCarrier && in.Count != 0) {
+		work[e.callReg(callUsed)] = true
+		work[e.callReg(callDepth)] = true
+		work[e.callReg(callTop)] = true
 	}
 	results := map[slots.Slot]bool{}
 	if !scalarCarrier {

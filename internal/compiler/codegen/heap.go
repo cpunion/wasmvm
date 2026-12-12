@@ -203,7 +203,7 @@ func (e *functionEmitter) heapInstruction(in slots.Instruction) bool {
 		// compares the complete reference directly in its allocated home.
 		e.slotLoad(in.A, 0, false, true)
 	}
-	e.resolveHeapHandle(a.array, e.trapExit(wasm.TrapNullReference, e.f.Sources[in.Source].Wasm.Offset), e.bad)
+	e.resolveHeapHandle(a.array, e.trapExit(wasm.TrapNullReference, e.f.Sources[in.Source].Wasm.Offset), e.badExit())
 	if cached && !bounded {
 		e.registerMove(cache.address, e.operandRegister(2), true)
 		e.registerMove(cache.key, e.operandRegister(0), true)

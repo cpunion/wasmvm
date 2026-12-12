@@ -173,7 +173,7 @@ func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot
 	return true
 }
 
-func (e *functionEmitter) frameImmediate(op uint32, dst, left slots.Slot, value uint64) bool {
+func (e *functionEmitter) canFrameImmediate(op uint32, dst, left slots.Slot, value uint64) bool {
 	if !e.unmetered || e.a.arch != "arm64" || left == slots.NoSlot || dst == slots.NoSlot {
 		return false
 	}
@@ -186,14 +186,20 @@ func (e *functionEmitter) frameImmediate(op uint32, dst, left slots.Slot, value 
 			return false
 		}
 	}
-	compare := op >= 0x46 && op <= 0x5a && op != 0x50
-	if compare {
-		if _, ok := comparisonImmediate("arm64", integerWide(op), value); !ok {
-			return false
-		}
-	} else if _, ok := armRegisterImmediate(op, 9, 9, value); !ok {
+	if op >= 0x46 && op <= 0x5a && op != 0x50 {
+		_, ok := comparisonImmediate("arm64", integerWide(op), value)
+		return ok
+	}
+	_, ok := armRegisterImmediate(op, 9, 9, value)
+	return ok
+}
+
+func (e *functionEmitter) frameImmediate(op uint32, dst, left slots.Slot, value uint64) bool {
+	if !e.canFrameImmediate(op, dst, left, value) {
 		return false
 	}
+	left = e.frameRead(left)
+	compare := op >= 0x46 && op <= 0x5a && op != 0x50
 	l, lok := e.registers[left]
 	if !lok {
 		e.slotLoad(left, 0, false, integerWide(op))

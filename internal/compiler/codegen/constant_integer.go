@@ -18,12 +18,12 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 		next := e.f.Code[pc+2]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original {
 			dst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
-			if e.canRegisterImmediate(in.Op, dst, in.A, bits) {
+			if e.canRegisterImmediate(in.Op, dst, in.A, bits) || e.canFrameImmediate(in.Op, dst, in.A, bits) {
 				in.Dst, end = dst, pc+2
 			}
 		}
 	}
-	if !e.canRegisterImmediate(in.Op, in.Dst, in.A, bits) {
+	if !e.canRegisterImmediate(in.Op, in.Dst, in.A, bits) && !e.canFrameImmediate(in.Op, in.Dst, in.A, bits) {
 		return 0, false
 	}
 	// ARM forwarding does not revive a literal overwritten by the original
@@ -34,13 +34,17 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	}
 	skip := end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
 	e.skipCompareResult = skip
-	e.registerImmediate(in.Op, in.Dst, in.A, bits)
+	if !e.registerImmediate(in.Op, in.Dst, in.A, bits) {
+		e.frameImmediate(in.Op, in.Dst, in.A, bits)
+	}
 	e.skipCompareResult = false
 	if end != pc+1 {
 		if !e.overwrittenBeforeExit(end+1, original) {
 			e.move(original, in.Dst)
 		}
-		e.move(e.f.Code[end].Dst, in.Dst)
+		if !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			e.move(e.f.Code[end].Dst, in.Dst)
+		}
 	}
 	return end, true
 }

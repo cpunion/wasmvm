@@ -35,11 +35,11 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 	} else {
 		base = amd64IntRegisterPool[:len(amd64IntRegisterPool):len(amd64IntRegisterPool)]
 	}
-	if !e.frameRegisters && len(e.constantRegisters) == 0 && len(e.runtimeRegisters) == 0 && len(e.heapCaches) == 0 {
+	if (!e.frameRegisters || e.leafCallRegisters) && len(e.constantRegisters) == 0 && len(e.runtimeRegisters) == 0 && len(e.heapCaches) == 0 {
 		return base
 	}
 	var used [32]bool
-	if e.frameRegisters {
+	if e.frameRegisters && !e.leafCallRegisters {
 		used[e.callReg(callUsed)], used[e.callReg(callDepth)] = true, true
 		used[e.callReg(callTop)] = true
 	}

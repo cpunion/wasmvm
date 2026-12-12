@@ -18,12 +18,14 @@ type functionEmitter struct {
 	a                                                            *assembler
 	f                                                            *slots.Function
 	config                                                       Config
-	exit, bad, zero, overflow                                    int
+	exit, bad, bodyBad, zero, overflow                           int
 	statusExit                                                   int // Encoded label + 1; zero means unused.
 	edgeCopies                                                   uint32
 	mixedIntegers                                                uint32
 	unmetered                                                    bool
 	frameRegisters                                               bool
+	leafCallRegisters                                            bool
+	leafCallSaved                                                bool
 	nativeFunction                                               uint64
 	nativeCallLimits                                             bool
 	x86Features                                                  X86Features
@@ -437,9 +439,18 @@ func (e *functionEmitter) publishStatusState(identity bool) {
 
 // All normal exits share state publication. BadState retains its diagnostic
 // identity, and private returns keep their result carrier without entering here.
+func (e *functionEmitter) badExit() int {
+	if e.leafCallRegisters && e.leafCallSaved {
+		return e.bodyBad
+	}
+	return e.bad
+}
 func (e *functionEmitter) emitStatusExit() {
 	if e.statusExit != 0 {
 		e.a.mark(e.statusExit - 1)
+		if e.leafCallRegisters {
+			e.restoreLoopCallRegisters()
+		}
 		e.publishStatusState(true)
 		e.registerMove(0, e.callReg(1), false)
 	}
