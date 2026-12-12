@@ -153,7 +153,9 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		}
 		r := memoryRegion{end: end - 1, proven: proven, guards: guards, guarded: guarded, addresses: addresses, scales: scales, atomics: atomics}
 		if proof := e.memoryLoop(start, r); proof != nil {
-			r.loop = &nativeLoop{yes: proof.yes, exit: proof.exit, flags: true, memory: proof}
+			prev := e.f.Code[r.end]
+			flags := prev.Op >= 0x45 && prev.Op <= 0x5a && prev.Dst == e.f.Code[r.end+1].A
+			r.loop = &nativeLoop{yes: proof.yes, exit: proof.exit, flags: flags, memory: proof}
 			r.proven, r.guards, r.addresses = proof.proven, nil, proof.addresses
 			r.elided = e.deadAddressTemps(start, end, r)
 			r.guarded = uint32(len(r.proven))

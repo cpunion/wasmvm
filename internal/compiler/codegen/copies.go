@@ -79,7 +79,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 		}
 		if copy.Op == 0x20 {
 			if !canTrap && copy.Dst != in.A && copy.Dst != in.B && copy.Dst != in.C &&
-				(copy.Dst == in.Dst || e.overwrittenBeforeExit(end+1, copy.Dst)) {
+				(copy.Dst == in.Dst || copy.Dst == original.Dst || e.overwrittenBeforeExit(end+1, copy.Dst)) {
 				continue
 			}
 			e.move(copy.Dst, slots.Slot(e.f.Sources[copy.Source].Wasm.A))
