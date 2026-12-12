@@ -490,7 +490,9 @@ func (c *slotCompiler) compileFunction(f *ir.Function, budget *budget) *Function
 		}
 	}
 	if len(c.scratch) != 0 {
-		clear(c.scratch)
+		for k := range c.scratch {
+			delete(c.scratch, k)
+		}
 	}
 	var scratchFn func(Slot) Slot
 	for bi, b := range f.Blocks {

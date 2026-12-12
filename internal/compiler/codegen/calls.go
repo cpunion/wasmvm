@@ -272,6 +272,7 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 					guardedMemory:   e.guardedMemory,
 					allocationPlans: e.allocationPlans,
 					allocationLimit: e.allocationBlockEnd(pc + 1),
+					pollCache:       e.ensurePollCache(),
 				}
 			}
 			var indirectInput slots.Slot = slots.NoSlot

@@ -14,32 +14,32 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 	}
 	e.prepareSlotLinearScan(regions, maxCells)
 	previousPlans, previousStarts := e.allocationPlans, e.allocationStarts
-	// Uncongested leaf banks already hold every slot without call-site spills.
-	// Non-leaf functions still run value linear scan so dead slots are dropped
-	// before calls instead of spilling/reloading the full global register set.
+	// Uncongested banks already hold every slot. Keep their stable mappings
+	// without constructing a full write-version CFG merely to reorder homes.
+	// Exclude reclaimed call-clobbered extras when checking non-leaf congestion
+	// so functions overflowing the core GPR bank still drop dead slots before calls.
 	if len(e.f.Handlers) == 0 && len(e.f.Prompts) == 0 {
-		hasCall := false
-		for _, in := range e.f.Code {
-			if in.Op >= 0x10 && in.Op <= 0x15 {
-				hasCall = true
-				break
-			}
-		}
-		if !hasCall {
-			integers, floats := len(e.integerRegisterPool()), len(e.floatRegisterPool())
-			for _, typ := range e.f.Slots {
-				if typ == wasm.F32 || typ == wasm.F64 || typ == wasm.V128 {
-					floats--
-				} else {
-					integers--
-				}
-				if integers < 0 || floats < 0 {
+		integers, floats := len(e.integerRegisterPool()), len(e.floatRegisterPool())
+		if len(e.leafExtraRegs) != 0 {
+			for _, in := range e.f.Code {
+				if in.Op >= 0x10 && in.Op <= 0x15 {
+					integers -= len(e.leafExtraRegs)
 					break
 				}
 			}
-			if integers >= 0 && floats >= 0 {
-				return
+		}
+		for _, typ := range e.f.Slots {
+			if typ == wasm.F32 || typ == wasm.F64 || typ == wasm.V128 {
+				floats--
+			} else {
+				integers--
 			}
+			if integers < 0 || floats < 0 {
+				break
+			}
+		}
+		if integers >= 0 && floats >= 0 {
+			return
 		}
 	}
 	starts := make([]bool, len(e.f.Code))
