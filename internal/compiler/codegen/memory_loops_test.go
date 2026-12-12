@@ -384,7 +384,7 @@ func TestMemoryLoopDynamicCountToZeroAndMultiInduction(t *testing.T) {
 			name: "dynamic-nonpow2",
 			f:    dynamicMultiFixture(3),
 			runs: [][4]uint64{
-				{0, 0, 64, 15},   // valid 5 trips (udiv/div)
+				{0, 0, 64, 15},    // valid 5 trips (udiv/div)
 				{0, 0, 65510, 15}, // OOB -> cold fallback + trap
 			},
 		},
@@ -401,9 +401,9 @@ func TestMemoryLoopDynamicCountToZeroAndMultiInduction(t *testing.T) {
 			name: "count-down-zero-pow2",
 			f:    countDownZeroFixture(4),
 			runs: [][4]uint64{
-				{100, 20, 0x55, 0},    // 5 trips
-				{65500, 20, 0x55, 0},  // OOB -> cold fallback + trap
-				{65532, 4, 0x55, 0},   // 1 trip at exact end
+				{100, 20, 0x55, 0},   // 5 trips
+				{65500, 20, 0x55, 0}, // OOB -> cold fallback + trap
+				{65532, 4, 0x55, 0},  // 1 trip at exact end
 			},
 		},
 		{

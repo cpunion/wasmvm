@@ -243,7 +243,7 @@ func (a *assembler) finish() ([]byte, error) {
 				s := min(rem>>12, 4095)
 				ins = 0x914001ad | uint32(s)<<10 // add x13, x13, #s, lsl #12
 				rem -= s << 12
-			} else if rem < -(1<<20) {
+			} else if rem < -(1 << 20) {
 				s := min((-rem)>>12, 4095)
 				ins = 0xd14001ad | uint32(s)<<10 // sub x13, x13, #s, lsl #12
 				rem += s << 12
@@ -268,7 +268,7 @@ func arm64AddressSteps(delta int64) int {
 		delta -= step
 		steps++
 	}
-	for delta < -(1<<20) {
+	for delta < -(1 << 20) {
 		delta += step
 		steps++
 	}
