@@ -39,13 +39,19 @@ func (e *functionEmitter) runtimePriorities(config Config, frequencies []uint64)
 			continue
 		}
 		source := e.f.Sources[in.Source].Wasm
-		targets := config.IndirectCallees[source.A]
 		offset, valid := nativeabi.TablePairOffset(config.FunctionCount, source.B)
-		if len(targets) == 0 || !valid {
+		if !valid {
 			continue
 		}
-		weights[offset] += 2 * w
-		weights[offset+8] += 2 * w
+		targets := config.IndirectCallees[source.A]
+		if len(targets) != 0 || len(config.LinkedSignatures) != 0 {
+			weights[offset] += 2 * w
+			weights[offset+8] += 2 * w
+		}
+		if count := uint32(len(config.LinkedSignatures)); count != 0 && count <= config.FunctionCount {
+			first := config.FunctionCount - count
+			weights[first*8] += w
+		}
 		for _, index := range targets[:min(4, len(targets))] {
 			if index < config.FunctionCount {
 				weights[index*8] += w

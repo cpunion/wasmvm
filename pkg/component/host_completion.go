@@ -15,14 +15,16 @@ type AsyncHostFunction func(*Caller, []Value) (*HostCompletion, error)
 // Resolve and Cancelled may be called from another goroutine. Resource creation
 // and guest reentry belong in Resolve's function, where Caller is valid.
 type HostCompletion struct {
-	mu          sync.Mutex
-	state       uint8
-	published   atomic.Bool
-	bound       bool
-	resolve     func(*Caller) (*Value, error)
-	pendingRead *pendingHostRead
-	wake        chan<- struct{}
-	cleanup     func()
+	mu             sync.Mutex
+	state          uint8
+	published      atomic.Bool
+	bound          bool
+	cancelWithHost bool
+	resolve        func(*Caller) (*Value, error)
+	pendingRead    *pendingHostRead
+	readTarget     *ReadCompletion
+	wake           chan<- struct{}
+	cleanup        func()
 }
 
 func NewHostCompletion() *HostCompletion { return &HostCompletion{} }
@@ -56,6 +58,36 @@ func (p *HostCompletion) ResolveWithCleanup(fn func(*Caller) (*Value, error), cl
 		return wasm.ErrClosed
 	}
 	p.resolve, p.state = fn, 1
+	if cleanup != nil {
+		prev := p.cleanup
+		if prev == nil {
+			p.cleanup = cleanup
+		} else {
+			p.cleanup = func() {
+				var guard cleanupGuard
+				guard.run(prev)
+				guard.run(cleanup)
+				guard.finish()
+			}
+		}
+	}
+	p.published.Store(true)
+	p.notify()
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *HostCompletion) resolveReadCompletion(r *ReadCompletion, fn func(*Caller) (ReadResult, error), value ReadResult, useVal bool, cleanup func()) error {
+	p.mu.Lock()
+	if p.state != 0 {
+		p.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+		return wasm.ErrClosed
+	}
+	r.resolveFn, r.resolveVal, r.useVal = fn, value, useVal
+	p.readTarget, p.state = r, 1
 	if cleanup != nil {
 		prev := p.cleanup
 		if prev == nil {
@@ -119,38 +151,42 @@ func (p *HostCompletion) ready() bool { return p.published.Load() }
 // admission it also subscribes before checking readiness, so a concurrent
 // producer either supplies the result here or sends the subscribed wake.
 func (p *HostCompletion) poll(wake chan<- struct{}, bind bool) (resolve func(*Caller) (*Value, error), cancelled, ready bool, err error) {
-	resolve, pendingRead, cancelled, ready, err := p.pollResult(wake, bind)
-	if resolve == nil && pendingRead != nil {
-		resolve = pendingRead.complete
+	resolve, pendingRead, readTarget, cancelled, ready, err := p.pollResult(wake, bind)
+	if resolve == nil {
+		if pendingRead != nil {
+			resolve = pendingRead.complete
+		} else if readTarget != nil {
+			resolve = readTarget.complete
+		}
 	}
 	return resolve, cancelled, ready, err
 }
 
-func (p *HostCompletion) pollResult(wake chan<- struct{}, bind bool) (resolve func(*Caller) (*Value, error), pendingRead *pendingHostRead, cancelled, ready bool, err error) {
+func (p *HostCompletion) pollResult(wake chan<- struct{}, bind bool) (resolve func(*Caller) (*Value, error), pendingRead *pendingHostRead, readTarget *ReadCompletion, cancelled, ready bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if bind {
 		if p.bound || p.state == 3 {
-			return nil, nil, false, false, vm.ErrType
+			return nil, nil, nil, false, false, vm.ErrType
 		}
 		p.bound, p.wake = true, wake
 	}
 	if !p.bound {
-		return nil, nil, false, false, vm.ErrType
+		return nil, nil, nil, false, false, vm.ErrType
 	}
 	if p.state != 1 && p.state != 2 {
-		return nil, nil, false, false, nil
+		return nil, nil, nil, false, false, nil
 	}
-	resolve, pendingRead, cancelled = p.resolve, p.pendingRead, p.state == 2
-	p.resolve, p.pendingRead, p.state, p.wake = nil, nil, 3, nil
+	resolve, pendingRead, readTarget, cancelled = p.resolve, p.pendingRead, p.readTarget, p.state == 2
+	p.resolve, p.pendingRead, p.readTarget, p.state, p.wake = nil, nil, nil, 3, nil
 	p.published.Store(false)
-	return resolve, pendingRead, cancelled, true, nil
+	return resolve, pendingRead, readTarget, cancelled, true, nil
 }
 func (p *HostCompletion) close() {
 	p.mu.Lock()
 	cleanup := p.cleanup
 	p.cleanup = nil
-	p.resolve, p.pendingRead, p.state, p.wake = nil, nil, 3, nil
+	p.resolve, p.pendingRead, p.readTarget, p.state, p.wake = nil, nil, nil, 3, nil
 	p.published.Store(false)
 	p.mu.Unlock()
 	if cleanup != nil {

@@ -199,7 +199,7 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	var rawBuf [4]value.Value
 	var raw []value.Value
 	var err error
-	if typesHaveReference(f.Signature.Params) {
+	if f.HasRefParams {
 		s.mu.Lock()
 		raw, err = s.decodeValuesIntoLocked(args, f.Signature.Params, rawBuf[:0])
 		s.mu.Unlock()
@@ -209,12 +209,12 @@ func (op *operation) callPublic(fn Extern, args []Value) (CallResult, error) {
 	if err != nil {
 		return CallResult{}, err
 	}
-	result, err := op.call(fn.external.Function, raw)
+	result, err := op.callFunction(f, raw)
 	if err != nil {
 		return CallResult{FuelRemaining: op.fuel}, err
 	}
 	var out []Value
-	if typesHaveReference(f.Signature.Results) {
+	if f.HasRefResults {
 		s.mu.Lock()
 		out, err = s.encodeValuesLocked(result, f.Signature.Results)
 		s.mu.Unlock()
@@ -289,6 +289,14 @@ func (s *Store) encodeValuesIntoLocked(values []value.Value, types []wasm.ValueT
 	return out, nil
 }
 func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error) {
+	fn, ok := op.store.state.Function(ref)
+	if !ok {
+		return nil, state.ErrReference
+	}
+	return op.callFunction(fn, args)
+}
+
+func (op *operation) callFunction(fn *state.Function, args []value.Value) ([]value.Value, error) {
 	if op.parentCancelable || op.background.canceled.Load() {
 		if err := op.ctx.Err(); err != nil {
 			return nil, err
@@ -323,7 +331,7 @@ func (op *operation) call(ref uint64, args []value.Value) ([]value.Value, error)
 		op.workspaceDone = false
 	}
 	e := w.execution
-	if err := e.Start(ref, args); err != nil {
+	if err := e.StartFunction(fn, args); err != nil {
 		if owned {
 			op.workspaceDone = true
 		} else {

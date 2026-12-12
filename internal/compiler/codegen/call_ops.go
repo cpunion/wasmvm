@@ -138,7 +138,34 @@ func (e *functionEmitter) callOr(dst, src byte) {
 // are copied completely before publication; clear only the remaining slots.
 // Match direct calls' 4KiB cancellation bound, including very large frames.
 func (e *functionEmitter) callZeroDynamic(parameters uint32, cancelled int) {
-	done, loop, tail := e.a.label(), e.a.label(), e.a.label()
+	done := e.a.label()
+	if e.a.arch == "arm64" {
+		if parameters == 0 {
+			e.callBranchZero(5, done, false)
+			e.callMove(3, 5)
+		} else if parameters <= 4095 {
+			e.a.word(0xf1000000 | parameters<<10 | uint32(e.callReg(5))<<5 | uint32(e.callReg(3))) // subs x14, x16, #params
+			e.branch(done, "eq")
+		} else {
+			e.callConst(0, uint64(parameters))
+			e.callSubtract(5, 0)
+			e.callBranchZero(5, done, false)
+			e.callMove(3, 5)
+		}
+		e.callZeroCursor(parameters)
+		e.a.word(0xf104001f | uint32(e.callReg(3))<<5) // cmp x14, #256
+		slow := e.a.label()
+		e.branch(slow, "hs")
+		tail := e.a.label()
+		e.a.mark(tail)
+		e.a.word(0xa8817c1f | uint32(e.callReg(6))<<5) // stp xzr, xzr, [x17], #16
+		e.a.word(0xf1000400 | uint32(e.callReg(3))<<5 | uint32(e.callReg(3)))
+		e.branch(tail, "ne")
+		e.a.mark(done)
+		e.callZeroSlows = append(e.callZeroSlows, callZeroSlow{label: slow, done: done, cancelled: cancelled})
+		return
+	}
+	loop, tail := e.a.label(), e.a.label()
 	if parameters != 0 {
 		e.callConst(0, uint64(parameters))
 		e.callSubtract(5, 0)
@@ -147,9 +174,7 @@ func (e *functionEmitter) callZeroDynamic(parameters uint32, cancelled int) {
 	e.branch(done, "eq")
 	e.callMove(3, 5)
 	e.callZeroCursor(parameters)
-	if e.a.arch == "amd64" {
-		e.registerMove(e.callReg(7), e.callContext(), true)
-	}
+	e.registerMove(e.callReg(7), e.callContext(), true)
 	e.callConst(0, 256)
 	e.callCompare(3, 0)
 	e.branch(tail, "lo")
@@ -163,22 +188,50 @@ func (e *functionEmitter) callZeroDynamic(parameters uint32, cancelled int) {
 	e.a.mark(tail)
 	e.callTest(3)
 	e.branch(done, "eq")
-	if e.a.arch == "amd64" {
-		e.registerMove(7, e.callReg(6), true)
-		e.callMove(1, 3)
-		e.callShift(1, 1)
-		e.callZeroAMD64()
-	} else {
-		e.a.word(0x4f00e400) // movi v0.16b, #0
-		last := e.a.label()
-		e.a.mark(last)
-		e.a.word(0x3d800000 | uint32(e.callReg(6))<<5) // str q0,[cursor]
-		e.callAdvance(6, 16)
-		e.callAdvance(3, -1)
-		e.callTest(3)
-		e.branch(last, "ne")
-	}
+	e.registerMove(7, e.callReg(6), true)
+	e.callMove(1, 3)
+	e.callShift(1, 1)
+	e.callZeroAMD64()
 	e.a.mark(done)
+}
+
+func (e *functionEmitter) emitCallZeroSlows() {
+	for _, z := range e.callZeroSlows {
+		e.a.mark(z.label)
+		loop := e.a.label()
+		e.a.mark(loop)
+		e.callZeroChunk(256, true)
+		e.callCancelled(z.cancelled)
+		e.a.word(0xf1040000 | uint32(e.callReg(3))<<5 | uint32(e.callReg(3))) // subs x14, x14, #256
+		e.a.word(0xf104001f | uint32(e.callReg(3))<<5)                        // cmp x14, #256
+		e.branch(loop, "hs")
+		e.callBranchZero(3, z.done, false)
+		tail := e.a.label()
+		e.a.mark(tail)
+		e.a.word(0xa8817c1f | uint32(e.callReg(6))<<5) // stp xzr, xzr, [x17], #16
+		e.a.word(0xf1000400 | uint32(e.callReg(3))<<5 | uint32(e.callReg(3)))
+		e.branch(tail, "ne")
+		e.a.branch(z.done, false, 0)
+	}
+}
+
+func (e *functionEmitter) callIndexedLoad8(idxDst, base byte) {
+	rIdx, rBase := e.callReg(idxDst), e.callReg(base)
+	if e.a.arch == "arm64" {
+		e.a.word(0xf8607800 | uint32(rIdx)<<16 | uint32(rBase)<<5 | uint32(rIdx)) // ldr xIdx, [xBase, xIdx, lsl #3]
+		return
+	}
+	// AMD64: mov rIdx, [rBase + rIdx*8] (idxDst == 0 -> rax, rBase in {rcx, rdx, r8}).
+	e.a.bytes(0x48|(rIdx>>3)<<2|(rIdx>>3)<<1|rBase>>3, 0x8b, 0x04|(rIdx&7)<<3, 0xc0|(rIdx&7)<<3|rBase&7)
+}
+
+func (e *functionEmitter) callCompareImm(left byte, v uint64) {
+	if e.a.arch == "arm64" && v <= 4095 {
+		e.a.word(0xf100001f | uint32(v)<<10 | uint32(e.callReg(left))<<5) // cmp xLeft, #v
+		return
+	}
+	e.callConst(1, v)
+	e.callCompare(left, 1)
 }
 func (e *functionEmitter) callShift(n, bits byte) {
 	r := e.callReg(n)

@@ -148,23 +148,35 @@ func TestHTTPCallAndBodyContextAfterFuncPaths(t *testing.T) {
 	if stop := call.AfterFunc(nil); stop() {
 		t.Fatal("nil callback stopped")
 	}
+	if (httpCancelToken{}).stop() {
+		t.Fatal("zero token reported stopped")
+	}
 	stop0 := call.AfterFunc(func() {})
 	if !stop0() || stop0() {
 		t.Fatal("stop0 did not stop once")
 	}
-	fired := make(chan int, 3)
+	fired := make(chan int, 6)
 	s0 := call.AfterFunc(func() { fired <- 0 })
 	s1 := call.AfterFunc(func() { fired <- 1 })
 	s2 := call.AfterFunc(func() { fired <- 2 })
+	s3 := call.AfterFunc(func() { fired <- 3 })
+	s4 := call.AfterFunc(func() { fired <- 4 })
+	extraStop := call.watchCancel(func() { fired <- 99 })
+	if !extraStop.stop() || extraStop.stop() {
+		t.Fatal("overflow extraStop did not stop once")
+	}
 	parentCancel()
-	for range 3 {
+	for range 5 {
 		select {
-		case <-fired:
+		case v := <-fired:
+			if v == 99 {
+				t.Fatal("stopped overflow watcher fired")
+			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("call watcher did not fire on parent cancel")
 		}
 	}
-	if s0() || s1() || s2() {
+	if s0() || s1() || s2() || s3() || s4() {
 		t.Fatal("fired call watchers reported stopped")
 	}
 	late := make(chan struct{})

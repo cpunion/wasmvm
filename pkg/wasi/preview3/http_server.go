@@ -46,12 +46,24 @@ func (r *httpReply) set(response *http.Response, err error) {
 	}
 	r.mu.Unlock()
 }
+func (r *httpReply) abandonNoErr() { _ = r.abandon() }
+
+type httpStreamCall struct {
+	reply    httpReply
+	callBody httpCallBody
+}
+
 func (r *httpReply) abandon() error {
 	r.mu.Lock()
 	r.abandoned = true
 	response := r.response
 	failure := r.failure
 	r.response = nil
+	if !r.ready && r.done != nil {
+		r.ready = true
+		r.readyFlag.Store(true)
+		close(r.done)
+	}
 	r.mu.Unlock()
 	if response != nil {
 		response.Body.(*httpCallBody).discard()
@@ -116,7 +128,8 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	body.mu.Lock()
 	body.reader = reader
 	if collector == nil || !isSnapshot {
-		body.networkStop = afterCancel(callCtx, func() { body.dispose(nil, callCtx.Err()) })
+		body.cancelCallCtx = callCtx
+		body.networkToken = callCtx.watchCancel(body.hooks.disposeCallCtx)
 	}
 	body.sizeFailure = "HTTP-request-body-size"
 	if !isSnapshot || len(request.Trailer) != 0 {
@@ -158,19 +171,22 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 	}
 	path := request.URL.RequestURI()
 	var reply *httpReply
+	var streamCall *httpStreamCall
 	var callDone chan struct{}
 	if collector == nil {
-		reply = &httpReply{done: make(chan struct{})}
+		streamCall = &httpStreamCall{}
+		streamCall.reply.done = make(chan struct{})
+		reply = &streamCall.reply
 		callDone = make(chan struct{})
 	} else {
 		reply = &collector.reply
 	}
 	if collector != nil {
-		p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, collector)
+		p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, nil, callDone, collector)
 	} else {
 		body.acquire()
 		if err = p.worker(func() {
-			p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, callDone, nil)
+			p.runIncoming(callCtx, function, options, fields, body, request.Method, path, scheme, authority, reply, streamCall, callDone, nil)
 		}); err != nil {
 			body.release()
 			return nil, err
@@ -188,29 +204,28 @@ func (p *HTTP) callIncoming(ctx context.Context, in *component.Instance, request
 		// no channel handoff or streaming body lifetime left to manage.
 		return reply.response, reply.failure
 	}
-	select {
-	case <-reply.done:
-		reply.mu.Lock()
-		response, failure := reply.response, reply.failure
-		reply.mu.Unlock()
-		if failure != nil {
-			callCtx.finish()
-			return nil, failure
-		}
-		return response, nil
-	case <-callCtx.Done():
-		// Worker failure publishes before cancelling, so both cases can be
-		// ready. Preserve that failure while atomically abandoning the reply.
-		failure := reply.abandon()
+	stopTok := callCtx.watchCancel(reply.abandonNoErr)
+	<-reply.done
+	stopTok.stop()
+	reply.mu.Lock()
+	response, failure, abandoned := reply.response, reply.failure, reply.abandoned
+	reply.response = nil
+	reply.mu.Unlock()
+	if abandoned {
 		callCtx.finish()
 		if failure != nil {
 			return nil, failure
 		}
 		return nil, callCtx.Err()
 	}
+	if failure != nil {
+		callCtx.finish()
+		return nil, failure
+	}
+	return response, nil
 }
 
-func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Function, options component.CallOptions, fields *host.HTTPFields, body *httpBody, method, path, scheme, authority string, reply *httpReply, callDone chan struct{}, collector *httpCollector) {
+func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Function, options component.CallOptions, fields *host.HTTPFields, body *httpBody, method, path, scheme, authority string, reply *httpReply, streamCall *httpStreamCall, callDone chan struct{}, collector *httpCollector) {
 	if callDone != nil {
 		defer close(callDone)
 		defer body.release()
@@ -276,13 +291,16 @@ func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Functio
 				return failed
 			}
 			message.body.handled()
-			response.Body = &httpCallBody{
-				ReadCloser: stream,
-				body:       message.body,
-				callCtx:    callCtx,
-				done:       callDone,
-				interrupt:  afterCancel(callCtx, func() { message.body.dispose(nil, callCtx.Err()) }),
-			}
+			message.body.mu.Lock()
+			message.body.cancelCallCtx = callCtx
+			message.body.mu.Unlock()
+			cb := &streamCall.callBody
+			cb.ReadCloser = stream
+			cb.body = message.body
+			cb.callCtx = callCtx
+			cb.done = callDone
+			cb.interruptToken = callCtx.watchCancel(message.body.hooks.disposeCallCtx)
+			response.Body = cb
 			owned = false
 			reply.set(response, nil)
 			return nil
@@ -316,17 +334,17 @@ func (p *HTTP) runIncoming(callCtx *httpCallContext, function *component.Functio
 
 type httpCallBody struct {
 	io.ReadCloser
-	body      *httpBody
-	callCtx   *httpCallContext
-	once      sync.Once
-	done      <-chan struct{}
-	eof       atomic.Bool
-	interrupt func() bool
+	body           *httpBody
+	callCtx        *httpCallContext
+	once           sync.Once
+	done           <-chan struct{}
+	eof            atomic.Bool
+	interruptToken httpCancelToken
 }
 
 func (b *httpCallBody) discard() (err error) {
 	b.once.Do(func() {
-		if b.interrupt != nil && !b.interrupt() && b.body != nil {
+		if b.interruptToken.ctx != nil && !b.interruptToken.stop() && b.body != nil {
 			b.body.markUnpooled()
 		}
 		err = b.ReadCloser.Close()

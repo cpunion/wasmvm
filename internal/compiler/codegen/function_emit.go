@@ -90,6 +90,7 @@ type functionEmitter struct {
 	sharedSizeReloads                                            []sharedSizeReload
 	callExits                                                    []nativeCallExit
 	linkedCallExits                                              []linkedCallExit
+	callZeroSlows                                                []callZeroSlow
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
 	loopDeadOnBackedge                                           map[slots.Slot]bool
@@ -101,7 +102,7 @@ type functionEmitter struct {
 	allocationTypes                                              []module.TypeDef
 	hasAllocations                                               bool
 	allocationBatch                                              uint32
-	inlineSlots, inlineFrames                                    uint32
+	inlineSlots, inlineFrames, inlinedOps                        uint32
 	start                                                        int
 	callResumes                                                  []nativeCallResume
 	linkedStart                                                  int
@@ -119,6 +120,10 @@ type pollCompare struct {
 	active bool
 	slot   slots.Slot
 	op     uint32
+}
+
+type callZeroSlow struct {
+	label, done, cancelled int
 }
 
 type memoryFallback struct {

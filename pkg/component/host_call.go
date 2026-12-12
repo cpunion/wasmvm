@@ -118,6 +118,11 @@ func (h *hostCall) invokeRead(core *vm.Caller, r *pendingHostRead) (*Value, erro
 	defer h.expire(c)
 	return r.complete(c)
 }
+func (h *hostCall) invokeReadCompletion(core *vm.Caller, r *ReadCompletion) (*Value, error) {
+	c := h.caller(core)
+	defer h.expire(c)
+	return r.complete(c)
+}
 func (h *hostCall) invokeDone(core *vm.Caller, done func(*Caller, bool) error, cancelled bool) error {
 	c := h.caller(core)
 	defer h.expire(c)
@@ -144,6 +149,9 @@ func (h *hostCall) cancelHost() {
 	h.canceled = true
 	if h.callCtx != nil {
 		h.callCtx.cancel()
+	}
+	if h.completion != nil && h.completion.cancelWithHost {
+		_ = h.completion.Cancelled()
 	}
 	for _, r := range h.reads {
 		r.resolve()

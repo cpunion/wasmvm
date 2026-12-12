@@ -323,3 +323,118 @@ func TestReadyTypedSourceOwnedTransfers(t *testing.T) {
 		}
 	}
 }
+
+func TestReadCompletionResolveValueCancelWithHostAndStreamWatch(t *testing.T) {
+	// ResolveValue edge cases: nil receiver and double resolve cleanup.
+	nilCleaned := 0
+	var nilRC *ReadCompletion
+	if err := nilRC.ResolveValue(ReadResult{}, func() { nilCleaned++ }); !errors.Is(err, vm.ErrType) || nilCleaned != 1 {
+		t.Fatalf("nil ResolveValue = %v, cleaned=%d", err, nilCleaned)
+	}
+	nilRC.CancelWithHost()
+
+	in, typ := sourceType(t, "interpreter", "host-source-future-u32")
+	cleanedA, cleanedB := 0, 0
+	v, err := in.NewSource(nil, typ, AsyncSource{
+		Read: func(*Caller, uint32) (*ReadCompletion, error) {
+			p := NewReadCompletionWithCleanup(func() { cleanedA++ })
+			if err := p.ResolveValue(ReadResult{Values: []Value{{Bits: 77}}, Closed: true}, func() { cleanedB++ }); err != nil {
+				t.Errorf("first ResolveValue err = %v", err)
+			}
+			dupCleaned := 0
+			if err := p.ResolveValue(ReadResult{Values: []Value{{Bits: 88}}, Closed: true}, func() { dupCleaned++ }); !errors.Is(err, wasm.ErrClosed) || dupCleaned != 1 {
+				t.Errorf("second ResolveValue err = %v, dupCleaned=%d", err, dupCleaned)
+			}
+			return p, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := in.ReadAsync(nil, v.Resource, 1, CallOptions{})
+	if err != nil || len(got.Values) != 1 || got.Values[0].Bits != 77 || cleanedA != 1 || cleanedB != 1 {
+		t.Fatalf("ResolveValue result=%+v err=%v cleaned=(%d,%d)", got, err, cleanedA, cleanedB)
+	}
+	if _, err := in.DropAsync(nil, v.Resource, CallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// CancelWithHost cancels a pending read without allocating a hostCallContext.
+	inCancel, cancelTyp := sourceType(t, "interpreter", "host-source-stream-u8")
+	cancelCleaned := 0
+	var cancelHeld *ReadCompletion
+	cv, err := inCancel.NewSource(nil, cancelTyp, AsyncSource{
+		Read: func(*Caller, uint32) (*ReadCompletion, error) {
+			p := NewReadCompletionWithCleanup(func() { cancelCleaned++ })
+			p.CancelWithHost()
+			cancelHeld = p
+			return p, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancelFn := context.WithCancel(context.Background())
+	go func() {
+		cancelFn()
+	}()
+	_, _ = inCancel.ReadAsync(cancelCtx, cv.Resource, 8, CallOptions{})
+	if cancelHeld != nil && cancelCleaned != 1 {
+		t.Fatalf("CancelWithHost cleanup = %d, want 1", cancelCleaned)
+	}
+	_, _ = inCancel.DropAsync(nil, cv.Resource, CallOptions{})
+
+	// WatchStreamClosed + StreamCloseWatch.Clear on open, cleared, and already-closed streams.
+	inWatch, streamTyp := sourceType(t, "interpreter", "host-source-stream-u8")
+	sv, err := inWatch.NewSource(nil, streamTyp, AsyncSource{
+		Read: func(*Caller, uint32) (*ReadCompletion, error) {
+			p := NewReadCompletion()
+			_ = p.ResolveValue(ReadResult{Bytes: "hi", Closed: true}, nil)
+			return p, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expired *Caller
+	if _, err := inWatch.WithCaller(nil, CallOptions{}, func(c *Caller) error {
+		expired = c
+		// Invalid resource error path.
+		if _, _, err := c.WatchStreamClosed(nil, func() {}); err == nil {
+			t.Fatal("expected error for nil resource")
+		}
+		// Install then Clear before peer detaches.
+		clearedFired := false
+		closed, watch, err := c.WatchStreamClosed(sv.Resource, func() { clearedFired = true })
+		if err != nil || closed {
+			t.Fatalf("first WatchStreamClosed closed=%v err=%v", closed, err)
+		}
+		watch.Clear()
+		watch.Clear() // idempotent
+
+		// Re-install and observe peer detach when the source closes on EOF read.
+		peerFired := 0
+		closed, watch, err = c.WatchStreamClosed(sv.Resource, func() { peerFired++ })
+		if err != nil || closed {
+			t.Fatalf("second WatchStreamClosed closed=%v err=%v", closed, err)
+		}
+		r, err := c.ReadAsync(sv.Resource, 4)
+		if err != nil || r.Bytes != "hi" || !r.Closed {
+			t.Fatalf("ReadAsync = %+v, err=%v", r, err)
+		}
+		if clearedFired || peerFired != 1 {
+			t.Fatalf("watch fired cleared=%v peer=%d", clearedFired, peerFired)
+		}
+		// Already-closed stream reports peerClosed=true immediately.
+		closed, _, err = c.WatchStreamClosed(sv.Resource, func() { t.Fatal("unexpected callback on closed stream") })
+		if err != nil || !closed {
+			t.Fatalf("closed WatchStreamClosed closed=%v err=%v", closed, err)
+		}
+		return c.DropAsync(sv.Resource)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := expired.WatchStreamClosed(sv.Resource, func() {}); !errors.Is(err, wasm.ErrClosed) {
+		t.Fatalf("expired WatchStreamClosed err = %v", err)
+	}
+}

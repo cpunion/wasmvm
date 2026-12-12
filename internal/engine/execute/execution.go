@@ -102,6 +102,22 @@ func (e *Execution) Start(ref uint64, args []value.Value) error {
 	if !ok {
 		return state.ErrReference
 	}
+	return e.startResolved(fn, args)
+}
+
+// StartFunction starts a function already resolved from the execution's store,
+// avoiding a duplicate store table lookup on hot host->guest calls.
+func (e *Execution) StartFunction(fn *state.Function, args []value.Value) error {
+	if e.status == Running || e.status == HostRequest {
+		return errors.New("execution already active")
+	}
+	if fn == nil || fn.Owner != e.store {
+		return state.ErrReference
+	}
+	return e.startResolved(fn, args)
+}
+
+func (e *Execution) startResolved(fn *state.Function, args []value.Value) error {
 	if len(args) != len(fn.Signature.Params) {
 		return errors.New("function argument count")
 	}

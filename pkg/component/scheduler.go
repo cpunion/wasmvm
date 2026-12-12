@@ -49,6 +49,7 @@ type taskScheduler struct {
 	subtasks   *componentSubtask
 	sets       *waitableSet
 	wake       chan struct{}
+	wakeNotify func()
 }
 
 func (in *Instance) scheduler() *taskScheduler {
@@ -61,6 +62,15 @@ func (in *Instance) scheduler() *taskScheduler {
 			in.taskWake = make(chan struct{}, 1)
 		}
 		in.tasks.wake = in.taskWake
+	}
+	if in.tasks.wakeNotify == nil {
+		wake := in.tasks.wake
+		in.tasks.wakeNotify = func() {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	return in.tasks
 }
@@ -624,7 +634,20 @@ func (in *Instance) awaitTasksContext(c *vm.Caller, ctx context.Context, ready f
 // Context channels are needed only while actually blocking; ready transfers
 // do not allocate a child context or register propagation callbacks.
 func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context, parentHost *hostCall, ready func() bool, signal <-chan struct{}) error {
-	for !ready() {
+	var watched bool
+	var stopCtx, stopParent, stopCaller func() bool
+	defer func() {
+		if stopCaller != nil {
+			stopCaller()
+		}
+		if stopParent != nil {
+			stopParent()
+		}
+		if stopCtx != nil {
+			stopCtx()
+		}
+	}()
+	checkCanceled := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -639,6 +662,12 @@ func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context
 		if err := c.Context().Err(); err != nil {
 			return err
 		}
+		return nil
+	}
+	for !ready() {
+		if err := checkCanceled(); err != nil {
+			return err
+		}
 		progress, err := in.stepTasks(c)
 		if err != nil {
 			return err
@@ -650,20 +679,32 @@ func (in *Instance) awaitTasksContexts(c *vm.Caller, ctx, parent context.Context
 			if signal == nil && !in.externalProgressPossible() {
 				return fmt.Errorf("%w: component deadlock: no runnable task or external producer", wasm.ErrTrap)
 			}
-			var parentDone <-chan struct{}
-			if parent != nil {
-				parentDone = parent.Done()
+			sched := in.scheduler()
+			if !watched {
+				watched = true
+				notify := sched.wakeNotify
+				callerCtx := c.Context()
+				stopCtx = afterCancel(ctx, notify)
+				if parent != nil && parent != ctx {
+					stopParent = afterCancel(parent, notify)
+				}
+				if callerCtx != ctx && callerCtx != parent {
+					stopCaller = afterCancel(callerCtx, notify)
+				}
+				// Re-check after subscribing so cancellation racing before
+				// registration cannot strand the wait.
+				if err := checkCanceled(); err != nil {
+					return err
+				}
 			}
-			select {
-			case <-parentDone:
-				return parent.Err()
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-c.Context().Done():
-				return c.Context().Err()
-			case <-signal:
-				return nil
-			case <-in.scheduler().wake:
+			if signal != nil {
+				select {
+				case <-signal:
+					return nil
+				case <-sched.wake:
+				}
+			} else {
+				<-sched.wake
 			}
 		}
 	}

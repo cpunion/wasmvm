@@ -46,11 +46,11 @@ void wasmvm_shared_store(uintptr_t address, uint32_t width, uint64_t value);
 void wasmvm_shared_transfer(void *destination, const void *source, size_t size, uint32_t mode);
 void wasmvm_shared_fill(uintptr_t destination, size_t size, uint8_t byte);
 void wasmvm_shared_fence(void);
-void wasmvm_cancel(struct wasmvm_record *ctx);
-uint32_t wasmvm_enter(const void *entry, struct wasmvm_record *ctx);
-uint32_t wasmvm_enter_integer(const void *entry, struct wasmvm_record *ctx);
-uint32_t wasmvm_enter_trapped(const void *entry, struct wasmvm_record *ctx,
-                              const struct wasmvm_trap_table *traps, uint32_t integer_only);
+void wasmvm_cancel(uintptr_t ctx);
+uint32_t wasmvm_enter(uintptr_t entry, uintptr_t ctx);
+uint32_t wasmvm_enter_integer(uintptr_t entry, uintptr_t ctx);
+uint32_t wasmvm_enter_trapped(uintptr_t entry, uintptr_t ctx,
+                              uintptr_t traps, uint32_t integer_only);
 uint64_t wasmvm_layout(uint32_t field);
 /* Raw CPU/OS capabilities; all zero on other targets. */
 void wasmvm_cpu_probe(uint32_t *ecx1, uint32_t *ebx7, uint32_t *ecx7, uint64_t *xcr0);

@@ -46,6 +46,7 @@ type functionEntries struct {
 	globals                     []uint32
 	allocationBatch             uint32
 	nativeMemory                bool
+	integerOnly                 bool
 }
 
 // Compile prepares both policy tiers within one aggregate code-byte budget.
@@ -210,20 +211,83 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	var linkedSignatures []uint32
 	var wantExpansion map[*slots.Function]bool
 	if hasCalls {
-		// Index structurally identical types once. Bound code expansion per type,
-		// independently of map iteration order and table contents at instantiation.
+		// Index structurally identical types once. Prefer functions referenced
+		// by tables, ref.func, or exports so indirect devirtualization targets
+		// real table entries without depending on map iteration order.
 		keys = m.IR.Validated.TypeLabels()
+		referenced := map[uint32]bool{}
+		for _, elem := range definition.Elements {
+			for _, fnIdx := range elem.Functions {
+				referenced[fnIdx] = true
+			}
+			for _, expr := range elem.Expressions {
+				for _, ins := range expr {
+					if ins.Op == 0xd2 {
+						referenced[ins.A] = true
+					}
+				}
+			}
+		}
+		for _, exp := range definition.Exports {
+			if exp.Kind == 0 {
+				referenced[exp.Index] = true
+			}
+		}
+		for _, f := range m.Functions {
+			for _, ins := range f.Code {
+				if ins.Op == 0xd2 {
+					referenced[f.Sources[ins.Source].Wasm.A] = true
+				}
+			}
+		}
 		bySignature := map[uint32][]uint32{}
 		leafCandidates = map[uint32]bool{}
+		refTotal := map[uint32]int{}
+		var fallbackBySig map[uint32][]uint32
 		for i, f := range m.Functions {
+			fnIdx := importedFunctions + uint32(i)
 			key := keys[definition.Functions[i].Type]
+			if referenced[fnIdx] {
+				refTotal[key]++
+			}
 			if codegen.CanExpandLeaf(f, callees) {
-				leafCandidates[importedFunctions+uint32(i)] = true
-				if len(bySignature[key]) < 4 {
-					bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
+				leafCandidates[fnIdx] = true
+				if referenced[fnIdx] {
+					if len(bySignature[key]) < 4 {
+						bySignature[key] = append(bySignature[key], fnIdx)
+					}
+				} else if len(bySignature[key]) < 4 {
+					if fallbackBySig == nil {
+						fallbackBySig = map[uint32][]uint32{}
+					}
+					if len(fallbackBySig[key]) < 4 {
+						fallbackBySig[key] = append(fallbackBySig[key], fnIdx)
+					}
 				}
 			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
-				leafCandidates[importedFunctions+uint32(i)] = true
+				leafCandidates[fnIdx] = true
+				if referenced[fnIdx] && len(bySignature[key]) < 4 && codegen.CanExpandGuardedReadOnlyLeaf(f, callees) {
+					bySignature[key] = append(bySignature[key], fnIdx)
+				}
+			}
+		}
+		// Only emit inline indirect dispatch for signatures whose table-referenced
+		// targets are all covered by the <=4 inline leaf candidates; otherwise go
+		// straight to the linked indirect dispatch table without stub checks.
+		for key, total := range refTotal {
+			if total > 4 || len(bySignature[key]) != total {
+				delete(bySignature, key)
+			}
+		}
+		for key, list := range fallbackBySig {
+			if refTotal[key] != 0 {
+				continue
+			}
+			for _, fnIdx := range list {
+				if len(bySignature[key]) >= 4 {
+					break
+				}
+				bySignature[key] = append(bySignature[key], fnIdx)
 			}
 		}
 		indirect = map[uint32][]uint32{}
@@ -290,7 +354,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			var newDispatchBytes uint64
 			if err == nil {
 				if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
-					newDispatchBytes = uint64(len(linkedSignatures)) * 32
+					newDispatchBytes = uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
 				}
 				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
 					err = wasm.ErrLimit
@@ -317,7 +381,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				if body.Calls != 0 {
 					for _, instruction := range f.Code {
 						source := f.Sources[instruction.Source].Wasm
-						if instruction.Op == 0x10 && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
+						if (instruction.Op == 0x10 || instruction.Op == 0x12) && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
 							wantExpansion[f] = true
 							break
 						}
@@ -415,9 +479,14 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		return nil, err
 	}
 	if len(entries) != 0 {
-		integerOnly, err := integerModule(ctx, m)
+		integerOnly, perFunc, err := integerFunctions(ctx, m, importedFunctions, out.linked)
 		if err != nil {
 			return nil, err
+		}
+		for i := range out.entries {
+			if i < len(perFunc) {
+				out.entries[i].integerOnly = perFunc[i]
+			}
 		}
 		if len(trapSites) != 0 {
 			if integerOnly {

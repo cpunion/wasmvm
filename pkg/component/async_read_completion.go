@@ -25,6 +25,38 @@ func (c *Caller) AwaitReadChecked(ctx context.Context, ref *Resource, limit uint
 	return c.awaitRead(ctx, ref, limit, check, nil, false, consume)
 }
 
+// StreamCloseWatch detaches an installed peer-close callback from a readable stream.
+type StreamCloseWatch struct {
+	end *asyncEnd
+}
+
+// Clear removes the peer-close callback if it has not already fired.
+func (w *StreamCloseWatch) Clear() {
+	if w.end != nil {
+		w.end.onPeerClose = nil
+		w.end = nil
+	}
+}
+
+// WatchStreamClosed observes when a readable stream's writable peer detaches
+// without starting a second read or allocating an extra buffer. Must be called
+// on the Store thread; fn runs synchronously on the Store thread upon peer drop.
+func (c *Caller) WatchStreamClosed(ref *Resource, fn func()) (bool, StreamCloseWatch, error) {
+	if err := c.enter(); err != nil {
+		return false, StreamCloseWatch{}, err
+	}
+	defer c.mu.Unlock()
+	e, err := c.instance.readable(ref)
+	if err != nil {
+		return false, StreamCloseWatch{}, err
+	}
+	if e.other == nil {
+		return true, StreamCloseWatch{}, nil
+	}
+	e.onPeerClose = fn
+	return false, StreamCloseWatch{end: e}, nil
+}
+
 // AwaitReadInto starts a native stream<u8> read into caller-supplied storage
 // without retaining the callback stack. destination receives the cumulative
 // batch size after source bounds and copy budgets are checked, and must

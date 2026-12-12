@@ -179,7 +179,7 @@ void wasmvm_unreserve(void *p, size_t maximum) {
     size_t rounded = page > 0 ? wasmvm_page_round(maximum ? maximum : 1, (size_t)page) : 0;
     if (rounded) munmap(p, rounded);
 }
-void wasmvm_cancel(struct wasmvm_record *ctx) { __atomic_store_n(&ctx->control, 1, __ATOMIC_RELEASE); }
+void wasmvm_cancel(uintptr_t ctx) { __atomic_store_n(&((struct wasmvm_record *)ctx)->control, 1, __ATOMIC_RELEASE); }
 
 #ifdef __aarch64__
 struct wasmvm_fp_environment { uint64_t control, status; };
@@ -252,11 +252,11 @@ static uint32_t wasmvm_enter_impl(const void *entry, struct wasmvm_record *ctx, 
     return result;
 #endif
 }
-uint32_t wasmvm_enter(const void *entry, struct wasmvm_record *ctx) {
-    return wasmvm_enter_impl(entry, ctx, 0);
+uint32_t wasmvm_enter(uintptr_t entry, uintptr_t ctx) {
+    return wasmvm_enter_impl((const void *)entry, (struct wasmvm_record *)ctx, 0);
 }
-uint32_t wasmvm_enter_integer(const void *entry, struct wasmvm_record *ctx) {
-    return wasmvm_enter_impl(entry, ctx, 1);
+uint32_t wasmvm_enter_integer(uintptr_t entry, uintptr_t ctx) {
+    return wasmvm_enter_impl((const void *)entry, (struct wasmvm_record *)ctx, 1);
 }
 
 struct wasmvm_trap_table {
@@ -272,15 +272,23 @@ struct wasmvm_active_trap {
 };
 
 static pthread_once_t wasmvm_trap_once = PTHREAD_ONCE_INIT;
+#ifdef __linux__
+static __thread struct wasmvm_active_trap *wasmvm_tls_trap = NULL;
+#else
 static pthread_key_t wasmvm_trap_key;
+#endif
 static int wasmvm_trap_ready = 0;
 static struct sigaction wasmvm_prev_segv;
 static struct sigaction wasmvm_prev_bus;
 
 static void wasmvm_trap_signal_handler(int sig, siginfo_t *si, void *uap) {
     if (__atomic_load_n(&wasmvm_trap_ready, __ATOMIC_ACQUIRE) && si != NULL && uap != NULL) {
+#ifdef __linux__
+        struct wasmvm_active_trap *active = wasmvm_tls_trap;
+#else
         struct wasmvm_active_trap *active =
             (struct wasmvm_active_trap *)pthread_getspecific(wasmvm_trap_key);
+#endif
         if (active != NULL && active->table != NULL && active->ctx != NULL) {
             const struct wasmvm_trap_table *table = active->table;
             ucontext_t *uc = (ucontext_t *)uap;
@@ -340,12 +348,16 @@ static void wasmvm_install_trap_handlers(void) {
     if (!wasmvm_guard_pages_supported()) {
         return;
     }
+#ifndef __linux__
     if (pthread_key_create(&wasmvm_trap_key, NULL) != 0) {
         return;
     }
+#endif
     if (sigaction(SIGSEGV, NULL, &wasmvm_prev_segv) != 0 ||
         sigaction(SIGBUS, NULL, &wasmvm_prev_bus) != 0) {
+#ifndef __linux__
         pthread_key_delete(wasmvm_trap_key);
+#endif
         return;
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -355,12 +367,16 @@ static void wasmvm_install_trap_handlers(void) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, NULL) != 0) {
+#ifndef __linux__
         pthread_key_delete(wasmvm_trap_key);
+#endif
         return;
     }
     if (sigaction(SIGBUS, &sa, NULL) != 0) {
         sigaction(SIGSEGV, &wasmvm_prev_segv, NULL);
+#ifndef __linux__
         pthread_key_delete(wasmvm_trap_key);
+#endif
         return;
     }
     __atomic_store_n(&wasmvm_trap_ready, 1, __ATOMIC_RELEASE);
@@ -394,22 +410,32 @@ void wasmvm_trap_table_destroy(struct wasmvm_trap_table *table) {
     free(table);
 }
 
-uint32_t wasmvm_enter_trapped(const void *entry, struct wasmvm_record *ctx,
-                              const struct wasmvm_trap_table *traps, uint32_t integer_only) {
-    if (traps == NULL) {
-        return wasmvm_enter_impl(entry, ctx, integer_only);
+uint32_t wasmvm_enter_trapped(uintptr_t entry, uintptr_t ctx,
+                              uintptr_t traps, uint32_t integer_only) {
+    const void *entry_ptr = (const void *)entry;
+    struct wasmvm_record *rec = (struct wasmvm_record *)ctx;
+    const struct wasmvm_trap_table *table = (const struct wasmvm_trap_table *)traps;
+    if (table == NULL) {
+        return wasmvm_enter_impl(entry_ptr, rec, integer_only);
     }
-    if (!__atomic_load_n(&wasmvm_trap_ready, __ATOMIC_ACQUIRE)) {
-        return 0;
-    }
+    struct wasmvm_active_trap active = { table, rec };
+#ifdef __linux__
+    struct wasmvm_active_trap *prev = wasmvm_tls_trap;
+    wasmvm_tls_trap = &active;
+    __asm__ volatile("" ::: "memory");
+    uint32_t result = wasmvm_enter_impl(entry_ptr, rec, integer_only);
+    __asm__ volatile("" ::: "memory");
+    wasmvm_tls_trap = prev;
+    return result;
+#else
     void *prev = pthread_getspecific(wasmvm_trap_key);
-    struct wasmvm_active_trap active = { traps, ctx };
     pthread_setspecific(wasmvm_trap_key, &active);
     __asm__ volatile("" ::: "memory");
-    uint32_t result = wasmvm_enter_impl(entry, ctx, integer_only);
+    uint32_t result = wasmvm_enter_impl(entry_ptr, rec, integer_only);
     __asm__ volatile("" ::: "memory");
     pthread_setspecific(wasmvm_trap_key, prev);
     return result;
+#endif
 }
 
 uint64_t wasmvm_layout(uint32_t field) {
@@ -484,7 +510,7 @@ uint32_t wasmvm_probe_registers(const void *entry, struct wasmvm_record *ctx) {
     register double v6 __asm__("d14") = 14, v7 __asm__("d15") = 15;
     __asm__ volatile("" : "+r"(a),"+r"(b),"+r"(c),"+r"(d),"+r"(e),"+r"(f),"+r"(g),"+r"(h),"+r"(i),"+r"(j));
     __asm__ volatile("" : "+w"(v0),"+w"(v1),"+w"(v2),"+w"(v3),"+w"(v4),"+w"(v5),"+w"(v6),"+w"(v7));
-    uint32_t status = wasmvm_enter(entry,ctx);
+    uint32_t status = wasmvm_enter_impl(entry, ctx, 0);
     __asm__ volatile("" : "+r"(a),"+r"(b),"+r"(c),"+r"(d),"+r"(e),"+r"(f),"+r"(g),"+r"(h),"+r"(i),"+r"(j));
     __asm__ volatile("" : "+w"(v0),"+w"(v1),"+w"(v2),"+w"(v3),"+w"(v4),"+w"(v5),"+w"(v6),"+w"(v7));
     return status == 1 && a==19 && b==20 && c==21 && d==22 && e==23 && f==24 && g==25 && h==26 && i==27 && j==28
@@ -493,7 +519,7 @@ uint32_t wasmvm_probe_registers(const void *entry, struct wasmvm_record *ctx) {
     register uint64_t a __asm__("rbx") = 11, b __asm__("r12") = 12;
     register uint64_t c __asm__("r13") = 13, d __asm__("r14") = 14, e __asm__("r15") = 15;
     __asm__ volatile("" : "+r"(a),"+r"(b),"+r"(c),"+r"(d),"+r"(e));
-    uint32_t status = wasmvm_enter(entry,ctx);
+    uint32_t status = wasmvm_enter_impl(entry, ctx, 0);
     __asm__ volatile("" : "+r"(a),"+r"(b),"+r"(c),"+r"(d),"+r"(e));
     return status == 1 && a==11 && b==12 && c==13 && d==14 && e==15;
 #endif

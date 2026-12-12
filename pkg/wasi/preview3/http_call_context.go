@@ -19,7 +19,6 @@ func afterCancel(ctx context.Context, fn func()) func() bool {
 	return context.AfterFunc(ctx, fn)
 }
 
-func noopStop() bool      { return true }
 func noopStopFalse() bool { return false }
 
 // httpCallTimer wraps a reusable time.Timer. It is returned to HTTP.freeTimers
@@ -39,23 +38,51 @@ type callCancelEntry struct {
 	fn func()
 }
 
+type httpCancelToken struct {
+	ctx   *httpCallContext
+	slot  int8
+	entry *callCancelEntry
+}
+
+func (t httpCancelToken) stop() bool {
+	if t.ctx == nil {
+		return false
+	}
+	c := t.ctx
+	c.mu.Lock()
+	var stopped bool
+	if c.err.Load() == nil {
+		if t.entry != nil {
+			if t.entry.fn != nil {
+				t.entry.fn = nil
+				stopped = true
+			}
+		} else if t.slot >= 0 && int(t.slot) < len(c.slots) && c.slots[t.slot] != nil {
+			c.slots[t.slot] = nil
+			stopped = true
+		}
+	}
+	c.mu.Unlock()
+	return stopped
+}
+
 // httpCallContext implements a per-call timeout and owner-shutdown context
 // without eager context.WithTimeout / Done-channel allocations. Slots are
 // allocated consume-once so retained contexts never revive after finish.
 type httpCallContext struct {
-	owner        *HTTP
-	parent       context.Context
-	deadline     time.Time
-	err          atomic.Pointer[error]
-	mu           sync.Mutex
-	done         chan struct{}
-	timer        *httpCallTimer
-	parentStop   func() bool
-	slot0, slot1 func()
-	extra        []*callCancelEntry
-	prevCall     *httpCallContext
-	nextCall     *httpCallContext
-	linked       bool
+	owner      *HTTP
+	parent     context.Context
+	deadline   time.Time
+	err        atomic.Pointer[error]
+	mu         sync.Mutex
+	done       chan struct{}
+	timer      *httpCallTimer
+	parentStop func() bool
+	slots      [4]func()
+	extra      []*callCancelEntry
+	prevCall   *httpCallContext
+	nextCall   *httpCallContext
+	linked     bool
 }
 
 func (p *HTTP) allocCallContextLocked() *httpCallContext {
@@ -154,7 +181,7 @@ func (c *httpCallContext) cancelAndUnlink(err error, unlink bool) {
 	c.mu.Lock()
 	var timer *httpCallTimer
 	var parentStop func() bool
-	var s0, s1 func()
+	var slots [4]func()
 	var extra []*callCancelEntry
 	if c.err.Load() == nil {
 		copied := err
@@ -164,8 +191,8 @@ func (c *httpCallContext) cancelAndUnlink(err error, unlink bool) {
 		}
 		timer, parentStop = c.timer, c.parentStop
 		c.timer, c.parentStop = nil, nil
-		s0, s1, extra = c.slot0, c.slot1, c.extra
-		c.slot0, c.slot1, c.extra = nil, nil, nil
+		slots, extra = c.slots, c.extra
+		c.slots, c.extra = [4]func(){}, nil
 	}
 	c.mu.Unlock()
 	var reusableTimer *httpCallTimer
@@ -198,11 +225,10 @@ func (c *httpCallContext) cancelAndUnlink(err error, unlink bool) {
 	if parentStop != nil {
 		parentStop()
 	}
-	if s0 != nil {
-		go s0()
-	}
-	if s1 != nil {
-		go s1()
+	for _, fn := range slots {
+		if fn != nil {
+			go fn()
+		}
 	}
 	for _, e := range extra {
 		if e.fn != nil {
@@ -244,40 +270,37 @@ func (c *httpCallContext) Value(key any) any {
 	return nil
 }
 
-func (c *httpCallContext) AfterFunc(fn func()) func() bool {
+func (c *httpCallContext) watchCancel(fn func()) httpCancelToken {
 	if fn == nil {
-		return noopStopFalse
+		return httpCancelToken{}
 	}
 	if c.err.Load() != nil {
 		go fn()
-		return noopStopFalse
+		return httpCancelToken{}
 	}
 	c.mu.Lock()
 	if c.err.Load() != nil {
 		c.mu.Unlock()
 		go fn()
+		return httpCancelToken{}
+	}
+	for i := range c.slots {
+		if c.slots[i] == nil {
+			c.slots[i] = fn
+			c.mu.Unlock()
+			return httpCancelToken{ctx: c, slot: int8(i)}
+		}
+	}
+	entry := &callCancelEntry{fn: fn}
+	c.extra = append(c.extra, entry)
+	c.mu.Unlock()
+	return httpCancelToken{ctx: c, slot: -1, entry: entry}
+}
+
+func (c *httpCallContext) AfterFunc(fn func()) func() bool {
+	tok := c.watchCancel(fn)
+	if tok.ctx == nil {
 		return noopStopFalse
 	}
-	var slot *func()
-	if c.slot0 == nil {
-		slot = &c.slot0
-	} else if c.slot1 == nil {
-		slot = &c.slot1
-	} else {
-		entry := &callCancelEntry{fn: fn}
-		c.extra = append(c.extra, entry)
-		slot = &entry.fn
-	}
-	*slot = fn
-	c.mu.Unlock()
-	return func() bool {
-		c.mu.Lock()
-		if c.err.Load() == nil && *slot != nil {
-			*slot = nil
-			c.mu.Unlock()
-			return true
-		}
-		c.mu.Unlock()
-		return false
-	}
+	return tok.stop
 }

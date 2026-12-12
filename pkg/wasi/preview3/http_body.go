@@ -23,7 +23,6 @@ type httpCell struct {
 	value     component.Value
 	resultVal [1]component.Value
 	pending   *component.ReadCompletion
-	stop      func() bool
 }
 
 func (s *httpCell) isReady() bool { return s.readyFlag.Load() }
@@ -38,11 +37,11 @@ func (s *httpCell) set(value component.Value) {
 	s.value = value
 	s.resultVal[0] = value
 	s.readyFlag.Store(true)
-	pending, stop := s.pending, s.stop
-	s.pending, s.stop = nil, nil
+	pending := s.pending
+	s.pending = nil
 	s.mu.Unlock()
-	if pending != nil && stop() {
-		resolveCellCompletion(pending, value)
+	if pending != nil {
+		_ = pending.ResolveValue(component.ReadResult{Values: s.resultVal[:1], Closed: true}, nil)
 	}
 }
 
@@ -53,22 +52,23 @@ func (s *httpCell) readReady(*component.Caller, uint32) (component.ReadResult, b
 	return component.ReadResult{Values: s.resultVal[:1], Closed: true}, true, nil
 }
 
-func resolveCellCompletion(completion *component.ReadCompletion, value component.Value) {
-	_ = completion.Resolve(func(*component.Caller) (component.ReadResult, error) {
-		return component.ReadResult{Values: []component.Value{value}, Closed: true}, nil
-	})
+func (b *httpBody) txCleanup() {
+	s := &b.tx
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
+	b.release()
 }
 
 // A message publishes one transmit future. Its read consumes a subscription
 // under the Store lease, and the producer may publish from any goroutine.
-func (b *httpBody) txRead(c *component.Caller, _ uint32) (*component.ReadCompletion, error) {
+func (b *httpBody) txRead(*component.Caller, uint32) (*component.ReadCompletion, error) {
 	s := &b.tx
 	s.mu.Lock()
 	if s.ready {
-		value := s.value
 		s.mu.Unlock()
 		completion := component.NewReadCompletion()
-		resolveCellCompletion(completion, value)
+		_ = completion.ResolveValue(component.ReadResult{Values: s.resultVal[:1], Closed: true}, nil)
 		return completion, nil
 	}
 	if s.pending != nil {
@@ -76,35 +76,21 @@ func (b *httpBody) txRead(c *component.Caller, _ uint32) (*component.ReadComplet
 		return nil, wasm.ErrTrap
 	}
 	b.acquire()
-	var completion *component.ReadCompletion
-	completion = component.NewReadCompletionWithCleanup(func() {
-		s.mu.Lock()
-		if s.pending == completion {
-			stop := s.stop
-			s.pending, s.stop = nil, nil
-			s.mu.Unlock()
-			stop()
-		} else {
-			s.mu.Unlock()
-		}
-		b.release()
-	})
+	completion := component.NewReadCompletionWithCleanup(b.hooks.txCleanup)
+	completion.CancelWithHost()
 	s.pending = completion
-	if stop := afterCancel(c.Context(), func() { _ = completion.Cancelled() }); stop != nil {
-		s.stop = stop
-	} else {
-		s.stop = noopStop
-	}
 	s.mu.Unlock()
 	return completion, nil
 }
 
 type httpBodyHooks struct {
 	release              func()
+	disposeCallCtx       func()
 	stopCancel0          func() bool
 	stopCancel1          func() bool
 	txReadReady          func(*component.Caller, uint32) (component.ReadResult, bool, error)
 	txRead               func(*component.Caller, uint32) (*component.ReadCompletion, error)
+	txCleanup            func()
 	watchTrailersWork    component.AsyncWork
 	watchTrailersConsume func(*component.Caller, component.ReadResult, error) (*component.Value, error)
 	consumeBodyWork      component.AsyncWork
@@ -196,12 +182,16 @@ type httpBody struct {
 	readerOnce                 sync.Once
 	readerMu                   sync.Mutex
 	trailerDone                chan struct{}
+	trailerWaiter              func()
+	trailerNotifyPump          bool
 	trailerReady               bool
 	trailersValue              *host.HTTPFields
 	responseHeaders            *host.HTTPFields
 	trailerSnapshot            func() (*host.HTTPFields, error)
 	networkCancel              context.CancelFunc
 	networkStop                func() bool
+	networkToken               httpCancelToken
+	cancelCallCtx              *httpCallContext
 	pumpHook                   *httpPump
 }
 
@@ -236,10 +226,12 @@ func (p *HTTP) newBody() (*httpBody, error) {
 func (b *httpBody) initHooks() {
 	b.hooks = &httpBodyHooks{
 		release:              b.release,
+		disposeCallCtx:       b.disposeOnCallCtx,
 		stopCancel0:          b.clearCancelSlot0,
 		stopCancel1:          b.clearCancelSlot1,
 		txReadReady:          b.tx.readReady,
 		txRead:               b.txRead,
+		txCleanup:            b.txCleanup,
 		watchTrailersWork:    component.AsyncWork{Prompt: true, Start: b.watchTrailersStart, Cleanup: b.watchTrailersCleanup},
 		watchTrailersConsume: b.watchTrailersConsume,
 		consumeBodyWork:      component.AsyncWork{Start: b.consumeBodyStart, Cleanup: b.consumeBodyCleanup},
@@ -252,6 +244,15 @@ func (b *httpBody) initHooks() {
 		trailerSourceReady:   b.trailerSourceReadReady,
 		trailerSourceOwned:   b.trailerSourceReadOwned,
 		trailerResolve:       b.resolveTrailerBuf,
+	}
+}
+
+func (b *httpBody) disposeOnCallCtx() {
+	b.mu.Lock()
+	ctx := b.cancelCallCtx
+	b.mu.Unlock()
+	if ctx != nil {
+		b.dispose(nil, ctx.Err())
 	}
 }
 
@@ -363,19 +364,19 @@ func (b *httpBody) release() {
 		b.dispose(nil, errConnectionTerminated)
 	}
 	b.mu.Lock()
-	reader, requestBody, closed, queued, netStop, unpooled := b.reader, b.requestBody, b.readerClosed, b.closeQueued, b.networkStop, b.unpooled
+	reader, requestBody, closed, queued, netStop, netToken, unpooled := b.reader, b.requestBody, b.readerClosed, b.closeQueued, b.networkStop, b.networkToken, b.unpooled
 	b.mu.Unlock()
 	if reader != nil && !closed && !queued && requestBody == nil && isInlineCloseReader(reader) {
 		b.closeReader()
 		b.mu.Lock()
-		closed, netStop, unpooled = b.readerClosed, b.networkStop, b.unpooled
+		closed, netStop, netToken, unpooled = b.readerClosed, b.networkStop, b.networkToken, b.unpooled
 		b.mu.Unlock()
 	}
 	if reader == nil || closed && !queued {
 		owner := b.owner
 		owner.mu.Lock()
 		delete(owner.bodies, b)
-		if !owner.closed && netStop == nil && !unpooled && len(owner.freeBodies) < 8 {
+		if !owner.closed && netStop == nil && netToken.ctx == nil && !unpooled && len(owner.freeBodies) < 8 {
 			hooks := b.hooks
 			*b = httpBody{hooks: hooks}
 			owner.freeBodies = append(owner.freeBodies, b)
@@ -431,10 +432,10 @@ func (b *httpBody) closeReader() {
 			b.mu.Unlock()
 		}()
 		b.mu.Lock()
-		reader, requestBody, cancel, stop := b.reader, b.requestBody, b.networkCancel, b.networkStop
-		b.networkStop = nil
+		reader, requestBody, cancel, stop, token := b.reader, b.requestBody, b.networkCancel, b.networkStop, b.networkToken
+		b.networkStop, b.networkToken = nil, httpCancelToken{}
 		b.mu.Unlock()
-		if stop != nil && !stop() {
+		if (stop != nil && !stop()) || (token.ctx != nil && !token.stop()) {
 			// The callback can still hold the body after the reader closes.
 			b.mu.Lock()
 			b.unpooled = true
@@ -542,6 +543,9 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 	cancel := b.networkCancel
 	pump := b.pumpHook
 	b.pumpHook = nil
+	trailerWaiter := b.trailerWaiter
+	b.trailerWaiter = nil
+	b.trailerNotifyPump = false
 	if n := len(b.controls); n != 0 {
 		if n <= len(localControls) {
 			copy(localControls[:n], b.controls)
@@ -551,6 +555,9 @@ func (b *httpBody) dispose(c *component.Caller, err error) {
 		}
 	}
 	b.mu.Unlock()
+	if trailerWaiter != nil {
+		trailerWaiter()
+	}
 	if first {
 		if err != nil {
 			b.end(err)
@@ -739,7 +746,7 @@ func resolveBorrowedHTTPRead(completion *component.ReadCompletion, buffered *htt
 
 func resolveReadyHTTPResult(completion *component.ReadCompletion, result component.ReadResult) {
 	if result.Lease == nil || result.Lease.Release == nil {
-		completion.Resolve(func(*component.Caller) (component.ReadResult, error) { return result, nil })
+		_ = completion.ResolveValue(result, nil)
 		return
 	}
 	pending := result.Lease.Release
@@ -819,10 +826,18 @@ func (b *httpBody) byteSourceReadBytes(limit uint32) (component.ReadResult, bool
 		return result, true, nil
 	}
 	b.mu.Lock()
-	reader, failure := b.reader, b.failure
+	reader, failure, hasTrailerSnap := b.reader, b.failure, b.trailerSnapshot != nil
 	b.mu.Unlock()
 	if reader == nil || failure != nil {
 		b.end(failure)
+		return component.ReadResult{Closed: true}, true, nil
+	}
+	if reader == http.NoBody && !hasTrailerSnap && b.contextErr() == nil {
+		if b.expected != nil && *b.expected != 0 {
+			b.end(httpSizeError(b.sizeFailure, 0))
+		} else {
+			b.end(nil)
+		}
 		return component.ReadResult{Closed: true}, true, nil
 	}
 	if limit != 0 && b.contextErr() == nil {
@@ -1206,6 +1221,8 @@ func (b *httpBody) watchTrailers(c *component.Caller) error {
 	return nil
 }
 func (b *httpBody) finishTrailers(fields *host.HTTPFields, err error) {
+	var waiter func()
+	var notifyPump *httpPump
 	b.mu.Lock()
 	if !b.trailerReady {
 		b.trailerReady = true
@@ -1216,11 +1233,74 @@ func (b *httpBody) finishTrailers(fields *host.HTTPFields, err error) {
 		if b.trailerDone != nil {
 			close(b.trailerDone)
 		}
+		waiter = b.trailerWaiter
+		b.trailerWaiter = nil
+		if b.trailerNotifyPump {
+			b.trailerNotifyPump = false
+			notifyPump = b.pumpHook
+		}
 	}
 	b.mu.Unlock()
+	if waiter != nil {
+		waiter()
+	}
+	if notifyPump != nil {
+		if err != nil {
+			notifyPump.setTrailingErr(err)
+		} else {
+			notifyPump.publishEOF()
+		}
+	}
 	if err != nil {
 		b.dispose(nil, err)
 	}
+}
+func (b *httpBody) checkTrailerReady() (bool, error) {
+	b.mu.Lock()
+	if !b.hasTrailers || b.trailerReady || b.closed {
+		err := b.failure
+		if err == nil && b.closed && b.hasTrailers && !b.trailerReady {
+			err = errConnectionTerminated
+		}
+		b.mu.Unlock()
+		return true, err
+	}
+	b.mu.Unlock()
+	return false, nil
+}
+func (b *httpBody) awaitTrailer(fn func()) (bool, error) {
+	b.mu.Lock()
+	if !b.hasTrailers || b.trailerReady || b.closed {
+		err := b.failure
+		if err == nil && b.closed && b.hasTrailers && !b.trailerReady {
+			err = errConnectionTerminated
+		}
+		b.mu.Unlock()
+		return true, err
+	}
+	b.trailerWaiter = fn
+	b.mu.Unlock()
+	return false, nil
+}
+func (b *httpBody) awaitTrailerPump() (bool, error) {
+	b.mu.Lock()
+	if !b.hasTrailers || b.trailerReady || b.closed {
+		err := b.failure
+		if err == nil && b.closed && b.hasTrailers && !b.trailerReady {
+			err = errConnectionTerminated
+		}
+		b.mu.Unlock()
+		return true, err
+	}
+	b.trailerNotifyPump = true
+	b.mu.Unlock()
+	return false, nil
+}
+func (b *httpBody) clearTrailerWaiter() {
+	b.mu.Lock()
+	b.trailerWaiter = nil
+	b.trailerNotifyPump = false
+	b.mu.Unlock()
 }
 func (b *httpBody) trailerDoneChan() chan struct{} {
 	b.mu.Lock()

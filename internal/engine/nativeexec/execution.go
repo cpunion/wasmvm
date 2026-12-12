@@ -17,6 +17,9 @@ type Execution struct {
 	ctx             context.Context
 	native          *native.Context
 	modules         map[*slots.Module]*Lease
+	lastCompiled    *slots.Module
+	lastModule      *Lease
+	lastModulesLen  int
 	maximum         uint64
 	maxFrames       uint64
 	metered         bool
@@ -116,6 +119,24 @@ func (e *Execution) Interrupt() {
 // instance memory. Only a callback stopped before it started permits reuse;
 // the native context's sticky control word is never cleared.
 func (e *Execution) Suspend() bool {
+	return e.suspend(true)
+}
+
+// SuspendKeepMemory suspends a Store-owned workspace without unbinding its
+// current native memory. The owning Store must call UnbindMemory before GC or
+// Store closure releases any instance memory.
+func (e *Execution) SuspendKeepMemory() bool {
+	return e.suspend(false)
+}
+
+// UnbindMemory releases any retained native memory binding on an idle workspace.
+func (e *Execution) UnbindMemory() {
+	if e.native != nil {
+		_ = e.native.BindOwnedMemory(nil)
+	}
+}
+
+func (e *Execution) suspend(unbindMemory bool) bool {
 	if e.native == nil {
 		return false
 	}
@@ -129,15 +150,18 @@ func (e *Execution) Suspend() bool {
 	e.stop, e.ctx, e.cancelFlag, e.runtimeInstance = nil, nil, nil, nil
 	owned := e.owned
 	e.owned = false
-	e.entryState = native.State{}
 	e.resetCalls()
 	e.resetRuntimeGlobals()
 	e.resetScalarStorage()
 	var unbindErr error
-	if owned {
-		unbindErr = e.native.BindOwnedMemory(nil)
-	} else {
-		unbindErr = e.native.BindMemory(nil)
+	if unbindMemory {
+		e.entryState = native.State{}
+		e.lastCompiled, e.lastModule, e.lastModulesLen = nil, nil, 0
+		if owned {
+			unbindErr = e.native.BindOwnedMemory(nil)
+		} else {
+			unbindErr = e.native.BindMemory(nil)
+		}
 	}
 	e.reusable = unbindErr == nil && stopped
 	return e.reusable
@@ -175,6 +199,7 @@ func (e *Execution) Close() {
 		e.stop()
 		e.stop = nil
 	}
+	e.lastCompiled, e.lastModule = nil, nil
 	e.values = nil
 	if e.native != nil {
 		e.native.Close()
@@ -249,7 +274,15 @@ func (e *Execution) runFrames(fn *state.Function, base, depth int, pc uint32, fu
 	if uint64(depth) > maxFrames || uint64(base)+uint64(len(fn.Code.Slots)) > maxSlots {
 		return 0, fuel, wasm.ErrLimit
 	}
-	module := e.modules[fn.Instance.Compiled]
+	var module *Lease
+	if fn.Instance.Compiled == e.lastCompiled && len(e.modules) == e.lastModulesLen {
+		module = e.lastModule
+	} else {
+		module = e.modules[fn.Instance.Compiled]
+		if module != nil {
+			e.lastCompiled, e.lastModule, e.lastModulesLen = fn.Instance.Compiled, module, len(e.modules)
+		}
+	}
 	if module == nil {
 		return 0, fuel, wasm.ErrUnsupported
 	}
@@ -269,15 +302,20 @@ func (e *Execution) runFrames(fn *state.Function, base, depth int, pc uint32, fu
 		if !entries.nativeMemory {
 			// Preserve ownership/retirement validation without binding data that
 			// the selected artifact cannot access.
-			if _, err := memory.Size(); err != nil {
+			if e.owned && memory.OwnedOpen() {
+				memory = nil
+			} else if _, err := memory.Size(); err != nil {
 				return 0, fuel, err
+			} else {
+				memory = nil
 			}
-			memory = nil
 		}
 	}
 	var bindErr error
 	if e.owned {
-		bindErr = e.native.BindOwnedMemory(memory)
+		if memory != nil || entries.nativeMemory {
+			bindErr = e.native.BindOwnedMemory(memory)
+		}
 	} else {
 		bindErr = e.native.BindMemory(memory)
 	}
@@ -306,8 +344,10 @@ func (e *Execution) runAllocations(module *Lease, entries *functionEntries, fn *
 func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
 	entry := entries.ordinary
 	needsData := entries.directRuntimeData
-	e.entryState = native.State{Used: uint64(base) * 16, Depth: uint64(depth), Function: uint64(fn.Index), Continuation: uint64(pc), Fuel: fuel, Budget: 64}
 	s := &e.entryState
+	s.Used, s.Depth, s.Function, s.Continuation = uint64(base)*16, uint64(depth), uint64(fn.Index), uint64(pc)
+	s.Fuel, s.Budget = fuel, 64
+	s.Payload[1], s.Payload[2], s.Payload[3] = 0, 0, 0
 	if e.metered {
 		entry = entries.metered
 		s.Payload[3] = 1
@@ -358,7 +398,7 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 		var exit native.Exit
 		var err error
 		if e.owned {
-			exit, err = e.native.RunOwnedState(module.code, entry, s)
+			exit, err = e.native.RunOwnedEntry(module.code, entry, s, entries.integerOnly, entries.nativeMemory)
 		} else {
 			exit, err = e.native.RunState(module.code, entry, s)
 		}
@@ -398,6 +438,17 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			entry = active.ordinary
 			if e.metered {
 				entry = active.metered
+			} else if active.hasExpansion && s.Depth <= maxFrames &&
+				uint64(active.inlineFrames) <= maxFrames-s.Depth &&
+				uint64(base)+uint64(len(fn.Code.Slots))+uint64(active.inlineSlots) <= maxSlots {
+				if active.usesRuntimeData && s.Payload[2] == 0 {
+					var err error
+					s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, nil, active.globals)
+					if err != nil {
+						return 0, s.Fuel, err
+					}
+				}
+				entry = active.expanded
 			}
 		}
 		switch exit {

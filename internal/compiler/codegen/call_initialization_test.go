@@ -30,6 +30,7 @@ func TestChildInitializationPreservesParametersAndFrameBoundaries(t *testing.T) 
 				e.rawStatus(nativeabi.Return)
 				a.mark(cancelled)
 				e.rawStatus(nativeabi.Poll)
+				e.emitCallZeroSlows()
 				a.mark(e.exit)
 				body, err := a.finish()
 				if err != nil {
