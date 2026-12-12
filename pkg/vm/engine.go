@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/lower"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/internal/core/decode"
@@ -88,20 +89,33 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 	if err != nil {
 		return nil, err
 	}
-	ir, err := lower.Compile(v, e.config.Lower)
+	def := v.Definition()
+	stream, err := slots.NewStreamCompiler(len(def.Functions), e.config.Slots)
+	if err != nil {
+		return nil, err
+	}
+	// Stream lowering into slot compilation per function so decoded bodies,
+	// SSA IR graphs, and temporary slot maps are released before native codegen.
+	irMod, err := lower.CompileStream(v, e.config.Lower, func(index int, f *ir.Function, _ *lower.Module) error {
+		if err := e.check(ctx); err != nil {
+			return err
+		}
+		fn, err := stream.CompileVerified(index, f)
+		if err != nil {
+			return err
+		}
+		fn.ValueSlots, fn.BlockPC = nil, nil
+		fn.CompactSources()
+		def.Functions[index].Body, def.Functions[index].Locals = nil, nil
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	if err = e.check(ctx); err != nil {
 		return nil, err
 	}
-	code, err := slots.Compile(ir, e.config.Slots)
-	if err != nil {
-		return nil, err
-	}
-	if err = e.check(ctx); err != nil {
-		return nil, err
-	}
+	code := stream.Finish(irMod)
 	out := &CompiledModule{engine: e, code: code}
 	if e.config.Backend == "native" {
 		out.native, err = nativeexec.Compile(ctx, code, e.config.Native)
@@ -112,17 +126,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 			out.Close()
 			return nil, err
 		}
-	}
-	// SSA blocks and slot-allocation maps belong to compilation. Runtime code
-	// retains its validated definition, source/fuel metadata and frame layout.
-	code.IR.Functions = nil
-	for i := range code.IR.Validated.Definition().Functions {
-		definition := &code.IR.Validated.Definition().Functions[i]
-		definition.Body, definition.Locals = nil, nil
-	}
-	for _, function := range code.Functions {
-		function.ValueSlots, function.BlockPC = nil, nil
-		if e.config.Backend == "native" {
+		for _, function := range code.Functions {
 			if err := function.FreezeSources(ctx); err != nil {
 				out.Close()
 				return nil, err

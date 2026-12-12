@@ -37,10 +37,6 @@ type compilationJob struct {
 	result  chan functionCompileResult
 }
 
-var compilerPool = sync.Pool{
-	New: func() any { return new(codegen.Compiler) },
-}
-
 const parallelInstructionThreshold = 512
 const parallelFunctionThreshold = 8
 
@@ -70,7 +66,7 @@ func (p *functionCompiler) functionConfig(index int) codegen.Config {
 	return config
 }
 
-func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limits codegen.Limits, config codegen.Config, optional bool, wanted map[*slots.Function]bool) *functionCompiler {
+func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limits codegen.Limits, config codegen.Config, optional bool, wanted map[*slots.Function]bool, compilers ...*codegen.Compiler) *functionCompiler {
 	p := &functionCompiler{ctx: ctx, functions: functions, limits: limits, config: config}
 	var totalInstrs int
 	for i, f := range functions {
@@ -82,9 +78,18 @@ func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limit
 		}
 	}
 	workers := min(4, runtime.GOMAXPROCS(0), len(p.indices))
+	if totalInstrs < 16384 && workers > 2 {
+		workers = 2
+	}
+	getCompiler := func(slot int) *codegen.Compiler {
+		if slot < len(compilers) && compilers[slot] != nil {
+			return compilers[slot]
+		}
+		return new(codegen.Compiler)
+	}
 	if workers <= 1 || (len(p.indices) < parallelFunctionThreshold && totalInstrs < parallelInstructionThreshold) {
 		if len(p.indices) != 0 {
-			p.serial = compilerPool.Get().(*codegen.Compiler)
+			p.serial = getCompiler(0)
 		}
 		return p
 	}
@@ -96,10 +101,9 @@ func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limit
 	}
 	p.joined.Add(workers)
 	for i := 0; i < workers; i++ {
+		compiler := getCompiler(i)
 		go func() {
 			defer p.joined.Done()
-			compiler := compilerPool.Get().(*codegen.Compiler)
-			defer compilerPool.Put(compiler)
 			for job := range p.jobs {
 				bounded := p.limits
 				bounded.MaxCodeBytes = job.maximum
@@ -134,9 +138,6 @@ func (p *functionCompiler) close() {
 			close(p.jobs)
 			p.joined.Wait()
 		}
-		if p.serial != nil {
-			compilerPool.Put(p.serial)
-			p.serial = nil
-		}
+		p.serial = nil
 	})
 }

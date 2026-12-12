@@ -1,5 +1,7 @@
 package codegen
 
+import "github.com/cpunion/wasmvm/internal/compiler/slots"
+
 // Select a shifted second operand after a constant shift. A live intermediate
 // is computed after the consumer, outside its dependency chain, only if the
 // original source survives. Independent PCs retain the original sequence.
@@ -42,7 +44,7 @@ func (e *functionEmitter) combineShiftedInteger(pc int) (int, bool) {
 	if left == shift.Dst {
 		return 0, false
 	}
-	keepShift := shift.Dst != in.Dst && !e.overwrittenBeforeExit(pc+3, shift.Dst)
+	keepShift := shift.Dst != in.Dst && !e.isDeadTemp(pc+1, shift.Dst, 1) && !e.overwrittenBeforeExit(pc+3, shift.Dst)
 	l, lok := e.registers[left]
 	r, rok := e.registers[shift.A]
 	d, dok := e.registers[in.Dst]
@@ -62,7 +64,7 @@ func (e *functionEmitter) combineShiftedInteger(pc int) (int, bool) {
 	if kind == 3 {
 		count = (width - count) & (width - 1)
 	}
-	if left == constant.Dst || constant.Dst != shift.Dst && constant.Dst != in.Dst && !e.overwrittenBeforeExit(pc+3, constant.Dst) {
+	if left == constant.Dst || constant.Dst != shift.Dst && constant.Dst != in.Dst && !e.isDeadTemp(pc, constant.Dst, 1) && !e.overwrittenBeforeExit(pc+3, constant.Dst) {
 		e.literal(constant)
 	}
 	e.a.arm(wide, word|mode<<22|uint32(r)<<16|count<<10|uint32(l)<<5|uint32(d))
@@ -73,4 +75,62 @@ func (e *functionEmitter) combineShiftedInteger(pc int) (int, bool) {
 		e.a.word(instruction)
 	}
 	return pc + 2, true
+}
+
+// combineExtendedInteger fuses i64.extend_i32_{s,u} followed by i64.{add,sub}
+// into a single ARM64 extended-register ADD/SUB xD, xA, wB, {sxtw|uxtw}.
+func (e *functionEmitter) combineExtendedInteger(pc int) (int, bool) {
+	if !e.unmetered || e.a.arch != "arm64" || pc+1 >= e.codeLimit() || pc/256 != (pc+1)/256 {
+		return 0, false
+	}
+	ext, in := e.f.Code[pc], e.f.Code[pc+1]
+	if (ext.Op != 0xac && ext.Op != 0xad) || (in.Op != 0x7c && in.Op != 0x7d) {
+		return 0, false
+	}
+	left := in.A
+	if in.B != ext.Dst {
+		if in.Op != 0x7c || in.A != ext.Dst {
+			return 0, false
+		}
+		left = in.B
+	}
+	if left == ext.Dst {
+		return 0, false
+	}
+	end, dst := pc+1, in.Dst
+	if pc+2 < e.codeLimit() && pc/256 == (pc+2)/256 {
+		next := e.f.Code[pc+2]
+		if (next.Op == 0x21 || next.Op == 0x22) && next.A == in.Dst {
+			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			if _, ok := e.registers[local]; ok {
+				dst, end = local, pc+2
+			}
+		}
+	}
+	if ext.Dst != in.Dst && ext.Dst != dst && !e.isDeadTemp(pc, ext.Dst, 1) && !e.overwrittenBeforeExit(end+1, ext.Dst) {
+		return 0, false
+	}
+	l, lok := e.registers[left]
+	r, rok := e.registers[ext.A]
+	d, dok := e.registers[dst]
+	if !lok || !rok || !dok {
+		return 0, false
+	}
+	ins := uint32(0x8b204000) // add xD, xL, wR, uxtw
+	if in.Op == 0x7d {
+		ins = 0xcb204000 // sub xD, xL, wR, uxtw
+	}
+	if ext.Op == 0xac {
+		ins |= 1 << 15 // sxtw
+	}
+	e.a.word(ins | uint32(r)<<16 | uint32(l)<<5 | uint32(d))
+	if end != pc+1 {
+		if !e.isDeadTemp(pc+1, in.Dst, 1) && !e.overwrittenBeforeExit(end+1, in.Dst) {
+			e.move(in.Dst, dst)
+		}
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			e.move(e.f.Code[end].Dst, dst)
+		}
+	}
+	return end, true
 }

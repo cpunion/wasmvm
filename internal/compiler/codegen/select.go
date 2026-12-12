@@ -9,12 +9,17 @@ import (
 // Read every operand before writing the destination so aliases remain valid.
 func (e *functionEmitter) scalarSelect(in slots.Instruction) {
 	if e.unmetered && e.f.Slots[in.Dst] != wasm.F32 && e.f.Slots[in.Dst] != wasm.F64 {
+		e.flushDeadTempReg(11)
 		left := e.selectOperand(in.A, 0)
 		right := e.selectOperand(in.B, 1)
 		condition := e.selectOperand(in.C, 2)
 		dst, cached := e.registers[in.Dst]
 		if !cached {
-			dst = e.operandRegister(0)
+			if reg, ok := e.tryAllocDeadTemp(e.currentPC, in.Dst); ok {
+				dst, cached = reg, true
+			} else {
+				dst = e.operandRegister(0)
+			}
 		}
 		e.selectCondition(condition)
 		e.selectBits(dst, left, right)
@@ -44,7 +49,7 @@ func (e *functionEmitter) scalarSelect(in slots.Instruction) {
 
 func (e *functionEmitter) selectOperand(slot slots.Slot, scratch byte) byte {
 	slot = e.frameRead(slot)
-	if r, ok := e.registers[slot]; ok {
+	if r, ok := e.readIntegerHome(slot); ok {
 		return r
 	}
 	e.slotLoad(slot, scratch, false, true)
@@ -179,9 +184,10 @@ func (e *functionEmitter) combineCompareSelect(pc int) (int, bool) {
 	}
 	// Emit comparison flags first so scratch registers are completely free for
 	// loading select operands (slotLoad preserves CPU flags on arm64 and amd64).
+	e.flushDeadTempReg(11)
 	cmpWide := integerWide(cmp.Op)
 	cmpA := e.frameRead(cmp.A)
-	leftCmp, ok := e.registers[cmpA]
+	leftCmp, ok := e.readIntegerHome(cmpA)
 	if !ok {
 		e.slotLoad(cmpA, 0, false, cmpWide)
 		leftCmp = e.operandRegister(0)
@@ -192,7 +198,7 @@ func (e *functionEmitter) combineCompareSelect(pc int) (int, bool) {
 		e.registerCompareImmediateFlags(leftCmp, cmp.Op, 0)
 	} else {
 		cmpB := e.frameRead(cmp.B)
-		rightCmp, ok := e.registers[cmpB]
+		rightCmp, ok := e.readIntegerHome(cmpB)
 		if !ok {
 			e.slotLoad(cmpB, 1, false, cmpWide)
 			rightCmp = e.operandRegister(1)
@@ -203,7 +209,14 @@ func (e *functionEmitter) combineCompareSelect(pc int) (int, bool) {
 	right := e.selectOperand(sel.B, 1)
 	dst, cached := e.registers[dstSlot]
 	if !cached {
-		dst = e.operandRegister(0)
+		if end == selPC {
+			if reg, ok := e.tryAllocDeadTemp(selPC, dstSlot); ok {
+				dst, cached = reg, true
+			}
+		}
+		if !cached {
+			dst = e.operandRegister(0)
+		}
 	}
 	e.selectBitsCond(dst, left, right, cmp.Op)
 	if !cached {

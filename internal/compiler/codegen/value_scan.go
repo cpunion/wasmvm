@@ -16,8 +16,18 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 	previousPlans, previousStarts := e.allocationPlans, e.allocationStarts
 	// Uncongested banks already hold every slot. Keep their stable mappings
 	// without constructing a full write-version CFG merely to reorder homes.
+	// Exclude reclaimed call-clobbered extras when checking non-leaf congestion
+	// so functions overflowing the core GPR bank still drop dead slots before calls.
 	if len(e.f.Handlers) == 0 && len(e.f.Prompts) == 0 {
 		integers, floats := len(e.integerRegisterPool()), len(e.floatRegisterPool())
+		if len(e.leafExtraRegs) != 0 {
+			for _, in := range e.f.Code {
+				if in.Op >= 0x10 && in.Op <= 0x15 {
+					integers -= len(e.leafExtraRegs)
+					break
+				}
+			}
+		}
 		for _, typ := range e.f.Slots {
 			if typ == wasm.F32 || typ == wasm.F64 || typ == wasm.V128 {
 				floats--
@@ -69,7 +79,7 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 		if pc%256 == 0 {
 			starts[pc] = true
 		}
-		if !plainOpcode(in.Op) && pc+1 < len(starts) {
+		if !e.inlineRegisterOpcode(in) && pc+1 < len(starts) {
 			starts[pc+1] = true
 		}
 	}
@@ -85,12 +95,12 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 			blocks = append(blocks, pc)
 		}
 	}
-	frequencies := instructionFrequencies(e.f)
-	flow := buildValueFlow(e.f, blocks, regions, frequencies, maxCells)
+	frequencies := e.instructionFrequencies()
+	flow := buildValueFlowScratch(e.f, blocks, regions, frequencies, maxCells, e.scratch)
 	if flow == nil {
 		return
 	}
-	intervals := flow.intervals()
+	intervals := flow.intervalsScratch(e.scratch)
 	// Ordinary cold mappings stay stable around cycles. The private emitter
 	// may split the raw value ranges with explicit backedge transfers; arbitrary
 	// checked continuations keep the existing stable SCC contract.

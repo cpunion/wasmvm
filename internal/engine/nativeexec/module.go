@@ -9,7 +9,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sync"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
@@ -64,39 +63,20 @@ func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Modu
 	return compiled, err
 }
 
-var codeBufferPool = sync.Pool{}
-
-const maxRetainedModuleCodeBytes = 1 << 20
-
 func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink bool) (*Module, error) {
 	out := &Module{}
 	var totalInstrs uint64
 	for _, f := range m.Functions {
 		totalInstrs += uint64(len(f.Code))
 	}
-	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(16<<20))
-	if est := totalInstrs * 256; est < codeCap {
+	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(2<<20))
+	if est := totalInstrs * 160; est < codeCap {
 		codeCap = est
 	}
 	var code []byte
-	var pooled *[]byte
 	if codeCap > 0 {
-		if raw := codeBufferPool.Get(); raw != nil {
-			pooled = raw.(*[]byte)
-			code = (*pooled)[:0]
-		} else {
-			code = make([]byte, 0, int(codeCap))
-		}
+		code = make([]byte, 0, int(codeCap))
 	}
-	defer func() {
-		if cap(code) > 0 && cap(code) <= maxRetainedModuleCodeBytes {
-			if pooled == nil {
-				pooled = new([]byte)
-			}
-			*pooled = code[:0]
-			codeBufferPool.Put(pooled)
-		}
-	}()
 	entries := make([]uint32, 0, len(m.Functions)*2)
 	definition := m.IR.Validated.Definition()
 	var minimum uint32
@@ -308,7 +288,17 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	if hasCalls {
 		tiers = 3
 	}
+	workerCount := min(4, runtime.GOMAXPROCS(0), len(m.Functions))
+	compilers := make([]*codegen.Compiler, workerCount)
+	for i := range compilers {
+		compilers[i] = new(codegen.Compiler)
+	}
 	for tier := 0; tier < tiers; tier++ {
+		if tier == 1 {
+			for _, c := range compilers {
+				c.ResetValueFlow()
+			}
+		}
 		if tier == 2 && len(wantExpansion) == 0 {
 			continue
 		}
@@ -322,6 +312,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		config.NativeCallLimits = config.NativeFrameRegisters
 		config.GuardedMemory = tier != 1 && guardedMemory0
 		config.SharedDispatch = true
+		config.OmitOffsets = true
 		if linkedCallees != nil {
 			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
 		}
@@ -329,100 +320,105 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			config.DirectCallees = callees
 			config.IndirectCallees = indirect
 		}
-		compiler := newFunctionCompiler(ctx, m.Functions, bounded, config, tier == 2, wantExpansion)
-		defer compiler.close()
-		for functionIndex, f := range m.Functions {
-			row := functionIndex
-			indexes := out.entries[row]
-			indexes.function = f
-			if tier == 2 && !wantExpansion[f] {
-				continue
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			remaining := min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
-			result := compiler.next(remaining)
-			if result.panicked {
-				panic(result.panicValue)
-			}
-			body, err := result.body, result.err
-			policy := 0
-			if tier == 1 {
-				policy = 1
-			}
-			var newDispatchBytes uint64
-			if err == nil {
-				if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
-					newDispatchBytes = uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+		if err := func() error {
+			compiler := newFunctionCompiler(ctx, m.Functions, bounded, config, tier == 2, wantExpansion, compilers...)
+			defer compiler.close()
+			for functionIndex, f := range m.Functions {
+				row := functionIndex
+				indexes := out.entries[row]
+				indexes.function = f
+				if tier == 2 && !wantExpansion[f] {
+					continue
 				}
-				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
-					err = wasm.ErrLimit
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-			}
-			if tier == 2 && errors.Is(err, wasm.ErrLimit) {
-				// The optional expansion cannot consume the ordinary tiers'
-				// code budget or make an otherwise valid module unavailable.
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("native function %d tier %d (%d instructions, %d slots, %d/%d code bytes): %w", importedFunctions+uint32(functionIndex), tier, len(f.Code), len(f.Slots), len(code), limits.MaxCodeBytes, err)
-			}
-			if tier == 2 && body.InlinedCalls == 0 {
-				continue
-			}
-			index := uint32(len(entries))
-			switch tier {
-			case 0:
-				indexes.ordinary = index
-				indexes.globals = body.GlobalIndices
-				indexes.directRuntimeData = body.UsesRuntimeData
-				indexes.allocationBatch = body.NativeAllocationBatch
-				if body.Calls != 0 {
-					for _, instruction := range f.Code {
-						source := f.Sources[instruction.Source].Wasm
-						if (instruction.Op == 0x10 || instruction.Op == 0x12) && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
-							wantExpansion[f] = true
-							break
-						}
+				remaining := min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
+				result := compiler.next(remaining)
+				if result.panicked {
+					panic(result.panicValue)
+				}
+				body, err := result.body, result.err
+				policy := 0
+				if tier == 1 {
+					policy = 1
+				}
+				var newDispatchBytes uint64
+				if err == nil {
+					if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
+						newDispatchBytes = uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+					}
+					if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
+						err = wasm.ErrLimit
 					}
 				}
-			case 1:
-				indexes.metered = index
-			case 2:
-				indexes.expanded, indexes.inlineSlots, indexes.hasExpansion = index, body.InlineSlots, true
-				indexes.inlineFrames = body.InlineFrames
-				indexes.usesRuntimeData = body.UsesRuntimeData
-				out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
-				out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
+				if tier == 2 && errors.Is(err, wasm.ErrLimit) {
+					// The optional expansion cannot consume the ordinary tiers'
+					// code budget or make an otherwise valid module unavailable.
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("native function %d tier %d (%d instructions, %d slots, %d/%d code bytes): %w", importedFunctions+uint32(functionIndex), tier, len(f.Code), len(f.Slots), len(code), limits.MaxCodeBytes, err)
+				}
+				if tier == 2 && body.InlinedCalls == 0 {
+					continue
+				}
+				index := uint32(len(entries))
+				switch tier {
+				case 0:
+					indexes.ordinary = index
+					indexes.globals = body.GlobalIndices
+					indexes.directRuntimeData = body.UsesRuntimeData
+					indexes.allocationBatch = body.NativeAllocationBatch
+					if body.Calls != 0 {
+						for _, instruction := range f.Code {
+							source := f.Sources[instruction.Source].Wasm
+							if (instruction.Op == 0x10 || instruction.Op == 0x12) && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
+								wantExpansion[f] = true
+								break
+							}
+						}
+					}
+				case 1:
+					indexes.metered = index
+				case 2:
+					indexes.expanded, indexes.inlineSlots, indexes.hasExpansion = index, body.InlineSlots, true
+					indexes.inlineFrames = body.InlineFrames
+					indexes.usesRuntimeData = body.UsesRuntimeData
+					out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
+					out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
+				}
+				indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
+				usesMemory = usesMemory || body.UsesMemory
+				dispatchBytes += newDispatchBytes
+				for _, site := range body.DispatchRelocations {
+					dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
+				}
+				if out.linked && (tier != 2 || policy == 0) {
+					targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
+				}
+				for _, relocation := range body.CallRelocations {
+					relocation.Offset += uint32(len(code))
+					relocations[policy] = append(relocations[policy], relocation)
+				}
+				baseOffset := uint32(len(code))
+				for _, site := range body.TrapSites {
+					trapSites = append(trapSites, native.TrapSite{
+						PCOffset:      baseOffset + site.PCOffset,
+						HandlerOffset: baseOffset + site.HandlerOffset,
+						Source:        site.Source,
+					})
+				}
+				entries = append(entries, baseOffset)
+				code = append(code, body.Entry.Code...)
+				out.entries[row] = indexes
 			}
-			indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
-			usesMemory = usesMemory || body.UsesMemory
-			dispatchBytes += newDispatchBytes
-			for _, site := range body.DispatchRelocations {
-				dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
-			}
-			if out.linked && (tier != 2 || policy == 0) {
-				targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
-			}
-			for _, relocation := range body.CallRelocations {
-				relocation.Offset += uint32(len(code))
-				relocations[policy] = append(relocations[policy], relocation)
-			}
-			baseOffset := uint32(len(code))
-			for _, site := range body.TrapSites {
-				trapSites = append(trapSites, native.TrapSite{
-					PCOffset:      baseOffset + site.PCOffset,
-					HandlerOffset: baseOffset + site.HandlerOffset,
-					Source:        site.Source,
-				})
-			}
-			entries = append(entries, baseOffset)
-			code = append(code, body.Entry.Code...)
-			out.entries[row] = indexes
+			return nil
+		}(); err != nil {
+			return nil, err
 		}
-		compiler.close()
 	}
+	compilers = nil
 	for policy, sites := range dispatchSites {
 		if len(sites) == 0 {
 			continue

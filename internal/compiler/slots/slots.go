@@ -135,6 +135,53 @@ func Compile(m *lower.Module, limits Limits) (result *Module, err error) {
 	return result, nil
 }
 
+// StreamCompiler lowers freshly verified IR functions one at a time while
+// enforcing module-wide slot and node budgets without retaining the full IR.
+type StreamCompiler struct {
+	budget   budget
+	compiler slotCompiler
+	result   *Module
+}
+
+func NewStreamCompiler(functionCount int, limits Limits) (*StreamCompiler, error) {
+	if functionCount < 0 {
+		return nil, wasm.ErrInvalid
+	}
+	sc := &StreamCompiler{
+		budget: budget{limits.MaxNodes, limits.MaxSlots},
+	}
+	if uint64(functionCount) > sc.budget.nodes {
+		return nil, &wasm.Error{Kind: wasm.ErrLimit, Detail: "slot nodes"}
+	}
+	sc.budget.nodes -= uint64(functionCount)
+	sc.result = &Module{Functions: make([]*Function, functionCount)}
+	return sc, nil
+}
+
+// CompileVerified compiles one already-verified IR function at index.
+func (s *StreamCompiler) CompileVerified(index int, f *ir.Function) (fn *Function, err error) {
+	if index < 0 || index >= len(s.result.Functions) || f == nil {
+		return nil, wasm.ErrInvalid
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*wasm.Error); ok {
+				fn, err = nil, e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	fn = s.compiler.compileFunction(f, &s.budget)
+	s.result.Functions[index] = fn
+	return fn, nil
+}
+
+func (s *StreamCompiler) Finish(irMod *lower.Module) *Module {
+	s.result.IR = irMod
+	return s.result
+}
+
 type slotCompiler struct {
 	defs       []int
 	pinned     []bool
@@ -443,7 +490,9 @@ func (c *slotCompiler) compileFunction(f *ir.Function, budget *budget) *Function
 		}
 	}
 	if len(c.scratch) != 0 {
-		clear(c.scratch)
+		for k := range c.scratch {
+			delete(c.scratch, k)
+		}
 	}
 	var scratchFn func(Slot) Slot
 	for bi, b := range f.Blocks {
@@ -559,4 +608,51 @@ func (c *slotCompiler) compileFunction(f *ir.Function, budget *budget) *Function
 		budget.charge(1)
 	}
 	return out
+}
+
+// CompactSources drops unreferenced decoded instruction schemas (such as block,
+// loop, end, else, nop, and coalesced local.get entries) and renumbers Code
+// and Prompts source indices into a dense slice before native codegen.
+func (f *Function) CompactSources() {
+	if f == nil || f.image != nil || len(f.Sources) == 0 {
+		return
+	}
+	remap := make([]uint32, len(f.Sources))
+	var used uint32
+	for _, in := range f.Code {
+		if int(in.Source) < len(remap) && remap[in.Source] == 0 {
+			used++
+			remap[in.Source] = used
+		}
+	}
+	for src := range f.Prompts {
+		if int(src) < len(remap) && remap[src] == 0 {
+			used++
+			remap[src] = used
+		}
+	}
+	if int(used)*4 > len(f.Sources)*3 {
+		return
+	}
+	compacted := make([]ir.Source, used)
+	for oldIdx, assigned := range remap {
+		if assigned != 0 {
+			compacted[assigned-1] = f.Sources[oldIdx]
+		}
+	}
+	for i := range f.Code {
+		if int(f.Code[i].Source) < len(remap) {
+			f.Code[i].Source = remap[f.Code[i].Source] - 1
+		}
+	}
+	if len(f.Prompts) != 0 {
+		prompts := make(map[uint32][]Catch, len(f.Prompts))
+		for src, hs := range f.Prompts {
+			if int(src) < len(remap) {
+				prompts[remap[src]-1] = hs
+			}
+		}
+		f.Prompts = prompts
+	}
+	f.Sources = compacted
 }

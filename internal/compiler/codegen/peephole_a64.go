@@ -12,16 +12,30 @@ type arm64FrameEntry struct {
 	zero32  bool
 }
 
-// peepholeARM64 eliminates straight-line frame store-to-load forwarding stalls
-// and redundant frame reloads ([x12, #off]) inside basic blocks before branch
-// compaction. Every label, branch, relocation, data word, or unrecognized
-// instruction resets the cache so no cross-block or aliasing assumption is made.
+type arm64PendingStore struct {
+	offset uint32
+	pos    int32
+}
+
+// peepholeARM64 eliminates straight-line frame store-to-load forwarding stalls,
+// redundant frame reloads, and dead overwritten frame stores ([x12, #off])
+// inside basic blocks before branch compaction. Every branch label, branch,
+// relocation, data word, or unrecognized instruction resets the cache; every
+// non-branch trap label clears pending stores so trap handlers observe exact
+// frame state while retaining store-to-load forwarding across guarded accesses.
 func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 	if !a.peephole || a.arch != "arm64" || len(a.code) == 0 {
 		return
 	}
 	nWords := len(a.code) / 4
-	barriers := make([]uint64, nWords/64+1)
+	needBarriers := nWords/64 + 1
+	if cap(a.peepholeBarriers) >= needBarriers {
+		a.peepholeBarriers = a.peepholeBarriers[:needBarriers]
+		clear(a.peepholeBarriers)
+	} else {
+		a.peepholeBarriers = make([]uint64, needBarriers)
+	}
+	barriers := a.peepholeBarriers
 	markBarrier := func(pos int) {
 		if pos >= 0 && pos < len(a.code) && pos%4 == 0 {
 			w := pos / 4
@@ -33,13 +47,41 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 		return barriers[w/64]&(uint64(1)<<(w%64)) != 0
 	}
 	var nonBranch []bool
+	var traps []uint64
 	if len(a.nonBranchLabels) != 0 {
-		nonBranch = make([]bool, len(a.labels))
+		if cap(a.nonBranch) >= len(a.labels) {
+			a.nonBranch = a.nonBranch[:len(a.labels)]
+			clear(a.nonBranch)
+		} else {
+			a.nonBranch = make([]bool, len(a.labels))
+		}
+		nonBranch = a.nonBranch
+		if cap(a.peepholeTraps) >= needBarriers {
+			a.peepholeTraps = a.peepholeTraps[:needBarriers]
+			clear(a.peepholeTraps)
+		} else {
+			a.peepholeTraps = make([]uint64, needBarriers)
+		}
+		traps = a.peepholeTraps
 		for _, l := range a.nonBranchLabels {
 			if l > 0 && l < len(nonBranch) {
 				nonBranch[l] = true
+				if encoded := a.labels[l]; encoded != 0 {
+					pos := encoded - 1
+					if pos >= 0 && pos < len(a.code) && pos%4 == 0 {
+						w := pos / 4
+						traps[w/64] |= uint64(1) << (w % 64)
+					}
+				}
 			}
 		}
+	}
+	isTrapPos := func(pos int) bool {
+		if traps == nil {
+			return false
+		}
+		w := pos / 4
+		return traps[w/64]&(uint64(1)<<(w%64)) != 0
 	}
 	for id, encoded := range a.labels {
 		if encoded != 0 && (nonBranch == nil || !nonBranch[id]) {
@@ -68,11 +110,29 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 
 	var cache [16]arm64FrameEntry
 	cacheLen := 0
+	var pending [32]arm64PendingStore
+	pendingLen := 0
 	var zeroExt32 uint32 // bit r set iff xR's upper 32 bits are known zero
+	var memBaseValid bool
+	var memBaseSrc byte
+	var memConstValid bool
+	var memConstImm uint32
 
 	flush := func() {
 		cacheLen = 0
+		pendingLen = 0
 		zeroExt32 = 0
+		memBaseValid = false
+		memConstValid = false
+	}
+	clearPendingOffset := func(off uint32) {
+		for i := 0; i < pendingLen; i++ {
+			if pending[i].offset == off {
+				pending[i] = pending[pendingLen-1]
+				pendingLen--
+				return
+			}
+		}
 	}
 	killReg := func(r byte) {
 		if r >= 31 {
@@ -81,6 +141,12 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 		if r == 12 {
 			flush()
 			return
+		}
+		if r == 9 || r == 16 || (memBaseValid && r == memBaseSrc) {
+			memBaseValid = false
+		}
+		if r == 9 || r == 16 {
+			memConstValid = false
 		}
 		bit := uint32(1) << r
 		out := 0
@@ -125,6 +191,22 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 	removeAt := func(pos int) {
 		blocks[pos/256].removed |= uint64(1) << ((pos / 4) % 64)
 	}
+	recordPendingStore := func(off uint32, pos int) {
+		for i := 0; i < pendingLen; i++ {
+			if pending[i].offset == off {
+				removeAt(int(pending[i].pos))
+				pending[i].pos = int32(pos)
+				return
+			}
+		}
+		if pendingLen < len(pending) {
+			pending[pendingLen] = arm64PendingStore{offset: off, pos: int32(pos)}
+			pendingLen++
+		} else {
+			copy(pending[:], pending[1:])
+			pending[len(pending)-1] = arm64PendingStore{offset: off, pos: int32(pos)}
+		}
+	}
 
 	for pos := 0; pos < len(a.code); pos += 4 {
 		if blocks[pos/256].removed&(uint64(1)<<((pos/4)%64)) != 0 {
@@ -134,15 +216,24 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 			flush()
 			continue
 		}
+		if isTrapPos(pos) {
+			pendingLen = 0
+		}
 		w := binary.LittleEndian.Uint32(a.code[pos:])
 		// str xS, [x12, #off]
 		if w&0xffc003e0 == 0xf9000180 {
 			off := ((w >> 10) & 0xfff) * 8
 			rs := byte(w & 31)
 			if rs < 31 {
+				if idx := findOffset(off); idx >= 0 && cache[idx].full64 && cache[idx].regMask&(uint32(1)<<rs) != 0 {
+					removeAt(pos)
+					continue
+				}
+				recordPendingStore(off, pos)
 				setEntry(off, rs, true, zeroExt32&(uint32(1)<<rs) != 0)
 			} else {
 				// str xzr, [x12, #off]: drop stale cache entry for off.
+				recordPendingStore(off, pos)
 				if idx := findOffset(off); idx >= 0 {
 					cache[idx] = cache[cacheLen-1]
 					cacheLen--
@@ -178,6 +269,7 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 				}
 				continue
 			}
+			clearPendingOffset(off)
 			killReg(rd)
 			zeroExt32 &^= uint32(1) << rd
 			setEntry(off, rd, true, false)
@@ -209,6 +301,7 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 				}
 				continue
 			}
+			clearPendingOffset(off &^ 7)
 			killReg(rd)
 			zeroExt32 |= uint32(1) << rd
 			setEntry(off, rd, false, true)
@@ -270,10 +363,41 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 			}
 			continue
 		}
-		writes, rd, wide, safe := decodeARM64StraightLine(w)
+		// add x9, x16, wR, uxtw: host-pointer CSE for sibling field offsets.
+		if w&0xffe0ffff == 0x8b204209 {
+			src := byte((w >> 16) & 31)
+			if memBaseValid && memBaseSrc == src {
+				removeAt(pos)
+				continue
+			}
+			killReg(9)
+			zeroExt32 &^= uint32(1) << 9
+			if src != 9 && src < 31 {
+				memBaseValid = true
+				memBaseSrc = src
+			}
+			continue
+		}
+		// add x9, x16, #imm12: host-pointer CSE for repeated unaligned offsets.
+		if w&0xffc003ff == 0x91000209 {
+			imm := (w >> 10) & 0xfff
+			if memConstValid && memConstImm == imm {
+				removeAt(pos)
+				continue
+			}
+			killReg(9)
+			zeroExt32 &^= uint32(1) << 9
+			memConstValid = true
+			memConstImm = imm
+			continue
+		}
+		writes, rd, wide, readsFrame, safe := decodeARM64StraightLine(w)
 		if !safe {
 			flush()
 			continue
+		}
+		if readsFrame {
+			pendingLen = 0
 		}
 		if writes {
 			killReg(rd)
@@ -289,7 +413,7 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 // decodeARM64StraightLine is a strict whitelist of non-branching ARM64
 // instructions that cannot alias the frame arena ([x12, #off]). Unrecognized
 // opcodes return safe=false so the caller conservatively flushes its cache.
-func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, safe bool) {
+func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, readsFrame bool, safe bool) {
 	// Data processing (immediate): bits[28:26] == 100.
 	if (w>>26)&7 == 4 {
 		op0 := (w >> 23) & 7
@@ -300,27 +424,27 @@ func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, safe bo
 			setFlags := (w>>29)&1 != 0
 			if r == 31 {
 				if !setFlags {
-					return false, 0, false, false // modifies SP
+					return false, 0, false, false, false // modifies SP
 				}
-				return false, 0, false, true // CMP/CMN
+				return false, 0, false, false, true // CMP/CMN
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		case 4: // AND/ORR/EOR/ANDS (immediate)
 			setFlags := (w>>29)&3 == 3
 			if r == 31 {
 				if !setFlags {
-					return false, 0, false, false // modifies SP
+					return false, 0, false, false, false // modifies SP
 				}
-				return false, 0, false, true // TST
+				return false, 0, false, false, true // TST
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		case 5, 6, 7: // MOVN/MOVZ/MOVK, SBFM/BFM/UBFM, EXTR
 			if r == 31 {
-				return false, 0, false, true
+				return false, 0, false, false, true
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		}
-		return false, 0, false, false
+		return false, 0, false, false, false
 	}
 	// Data processing (register): bits[27:25] == 101.
 	if (w>>25)&7 == 5 {
@@ -331,45 +455,45 @@ func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, safe bo
 			// Logical shifted reg (bit24==0) or add/sub shifted/extended reg (bit24==1).
 			if (w>>24)&1 == 0 {
 				if r == 31 {
-					return false, 0, false, true
+					return false, 0, false, false, true
 				}
-				return true, r, sf, true
+				return true, r, sf, false, true
 			}
 			if (w>>21)&1 == 1 && (w>>22)&3 != 0 {
-				return false, 0, false, false
+				return false, 0, false, false, false
 			}
 			setFlags := (w>>29)&1 != 0
 			if r == 31 {
 				if !setFlags {
-					return false, 0, false, false // modifies SP
+					return false, 0, false, false, false // modifies SP
 				}
-				return false, 0, false, true // CMP/CMN
+				return false, 0, false, false, true // CMP/CMN
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		}
 		// op1 == 1:
 		// Conditional select: bits[28:21] == 1_0_1_0_1_0_0_0 (0x1a800000 masked 0x1fe00800).
 		if w&0x1fe00800 == 0x1a800000 {
 			if r == 31 {
-				return false, 0, false, true
+				return false, 0, false, false, true
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		}
 		// Data-processing 2-source (udiv/sdiv/lslv/lsrv/asrv/rorv) or 1-source (rbit/rev/clz/cls).
 		if w&0x1fe00000 == 0x1ac00000 {
 			if r == 31 {
-				return false, 0, false, true
+				return false, 0, false, false, true
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		}
 		// Data-processing 3-source (madd/msub/mul/umaddl/smaddl).
 		if w&0x1f000000 == 0x1b000000 {
 			if r == 31 {
-				return false, 0, false, true
+				return false, 0, false, false, true
 			}
-			return true, r, sf, true
+			return true, r, sf, false, true
 		}
-		return false, 0, false, false
+		return false, 0, false, false, false
 	}
 	// Scalar loads/stores: unsigned offset (0x39000000) or register offset (0x38200800).
 	if w&0x3b000000 == 0x39000000 || w&0x3b200c00 == 0x38200800 {
@@ -380,26 +504,33 @@ func decodeARM64StraightLine(w uint32) (writes bool, rd byte, wide bool, safe bo
 		size := (w >> 30) & 3
 		if isVec {
 			if opc&1 == 1 {
-				return false, 0, false, true // FP/SIMD load: does not write GPR or frame
+				return false, 0, false, rn == 12, true // FP/SIMD load: does not write GPR
 			}
 			// FP/SIMD store: safe only if base cannot alias [x12, #off].
-			if rn == 16 || rn == 9 || rn == 0 || rn == 31 {
-				return false, 0, false, true
+			if rn == 16 || rn == 11 || rn == 9 || rn == 0 || rn == 31 {
+				return false, 0, false, false, true
 			}
-			return false, 0, false, false
+			return false, 0, false, false, false
 		}
 		if opc == 0 {
 			// GPR store: safe only if base cannot alias [x12, #off].
-			if rn == 16 || rn == 9 || rn == 0 || rn == 31 {
-				return false, 0, false, true
+			if rn == 16 || rn == 11 || rn == 9 || rn == 0 || rn == 31 {
+				return false, 0, false, false, true
 			}
-			return false, 0, false, false
+			return false, 0, false, false, false
 		}
 		// GPR load (non-x12 already fell through here, or non-scaled x12):
 		if rt == 31 {
-			return false, 0, false, true
+			return false, 0, false, rn == 12, true
 		}
-		return true, rt, size == 3 || opc == 2, true
+		return true, rt, size == 3 || opc == 2, rn == 12, true
 	}
-	return false, 0, false, false
+	// Stack-only STP (signed offset, no writeback): safe, writes neither GPR nor frame.
+	if w&0x3bc00000 == 0x29000000 {
+		rn := byte((w >> 5) & 31)
+		if rn == 31 {
+			return false, 0, false, false, true
+		}
+	}
+	return false, 0, false, false, false
 }

@@ -165,18 +165,43 @@ type Config struct {
 	// GuardedMemory enables hardware signal-trapping bounds checks against a
 	// 6 GiB PROT_NONE virtual reservation for single private 32-bit 64-KiB memory.
 	GuardedMemory bool
+	// OmitOffsets skips computing the per-PC machine offset table on
+	// CompiledFunction when the caller only needs entry/relocation metadata.
+	OmitOffsets bool
 }
 
 const (
-	maxRetainedCodeBytes   = 1 << 20
-	maxRetainedLabels      = 1 << 16
-	maxRetainedRelocations = 1 << 15
+	maxRetainedCodeBytes   = 128 << 10
+	maxRetainedLabels      = 8 << 10
+	maxRetainedRelocations = 4 << 10
+	maxRetainedVFTable     = 16 << 10
 )
+
+// ResetValueFlow releases pooled SSA value-flow buffers between compilation
+// tiers that do not run unmetered linear scan.
+func (c *Compiler) ResetValueFlow() {
+	if c == nil {
+		return
+	}
+	c.vfNodes = nil
+	c.vfInputs = nil
+	c.vfAccesses = nil
+	c.vfOps = nil
+	c.vfBlocks = nil
+	c.vfEdges = nil
+	c.vfEdgeVals = nil
+	c.vfPending = nil
+	c.vfDefNode = nil
+	c.vfCurrent = nil
+	c.vfEntry = nil
+	c.vfIntervals = nil
+}
 
 // Compiler reuses bounded assembler scratch buffers across sequential function
 // compilations on one worker. It must not be shared concurrently.
 type Compiler struct {
 	code                []byte
+	alignBuf            []byte
 	labels              []int
 	fixups              []relocation
 	tables              []tableRelocation
@@ -186,7 +211,26 @@ type Compiler struct {
 	dataPositions       []int
 	nonBranchLabels     []int
 	loopLabels          []int
+	peepholeBarriers    []uint64
+	peepholeTraps       []uint64
+	nonBranch           []bool
 	pcs                 []int
+	frequencies         []uint64
+	freqEnds            []uint32
+	freqDelta           []int32
+	pollCache           []int8
+	vfNodes             []valueFlowNode
+	vfInputs            []int
+	vfAccesses          []valueFlowAccess
+	vfOps               []valueFlowOperation
+	vfBlocks            []valueFlowBlock
+	vfEdges             []valueFlowEdge
+	vfEdgeVals          []slotNodePair
+	vfPending           []int
+	vfDefNode           []int32
+	vfCurrent           []int32
+	vfEntry             []int32
+	vfIntervals         []registerInterval
 }
 
 func retainScratch[T any](buf []T, maxCap int) []T {
@@ -289,6 +333,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		a.dataPositions = scratch.dataPositions[:0]
 		a.nonBranchLabels = scratch.nonBranchLabels[:0]
 		a.loopLabels = scratch.loopLabels[:0]
+		a.alignBuf = scratch.alignBuf[:0]
+		a.peepholeBarriers = scratch.peepholeBarriers[:0]
+		a.peepholeTraps = scratch.peepholeTraps[:0]
+		a.nonBranch = scratch.nonBranch[:0]
 		if cap(scratch.pcs) >= len(f.Code) {
 			pcs = scratch.pcs[:len(f.Code)]
 		} else {
@@ -297,6 +345,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		defer func() {
 			clear(a.labels)
 			scratch.code = retainScratch(a.code, maxRetainedCodeBytes)
+			scratch.alignBuf = retainScratch(a.alignBuf, maxRetainedCodeBytes)
 			scratch.labels = retainScratch(a.labels, maxRetainedLabels)
 			scratch.fixups = retainScratch(a.fixups, maxRetainedRelocations)
 			scratch.tables = retainScratch(a.tables, maxRetainedRelocations)
@@ -306,13 +355,32 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			scratch.dataPositions = retainScratch(a.dataPositions, maxRetainedRelocations)
 			scratch.nonBranchLabels = retainScratch(a.nonBranchLabels, maxRetainedRelocations)
 			scratch.loopLabels = retainScratch(a.loopLabels, maxRetainedRelocations)
+			scratch.peepholeBarriers = retainScratch(a.peepholeBarriers, maxRetainedLabels)
+			scratch.peepholeTraps = retainScratch(a.peepholeTraps, maxRetainedLabels)
+			scratch.nonBranch = retainScratch(a.nonBranch, maxRetainedLabels)
 			scratch.pcs = retainScratch(pcs, maxRetainedLabels)
+			scratch.frequencies = retainScratch(scratch.frequencies, maxRetainedLabels)
+			scratch.freqEnds = retainScratch(scratch.freqEnds, maxRetainedLabels)
+			scratch.freqDelta = retainScratch(scratch.freqDelta, maxRetainedLabels)
+			scratch.pollCache = retainScratch(scratch.pollCache, maxRetainedLabels)
+			scratch.vfNodes = retainScratch(scratch.vfNodes, maxRetainedLabels)
+			scratch.vfInputs = retainScratch(scratch.vfInputs, maxRetainedLabels)
+			scratch.vfAccesses = retainScratch(scratch.vfAccesses, maxRetainedLabels)
+			scratch.vfOps = retainScratch(scratch.vfOps, maxRetainedLabels)
+			scratch.vfBlocks = retainScratch(scratch.vfBlocks, maxRetainedRelocations)
+			scratch.vfEdges = retainScratch(scratch.vfEdges, maxRetainedRelocations)
+			scratch.vfEdgeVals = retainScratch(scratch.vfEdgeVals, maxRetainedRelocations)
+			scratch.vfPending = retainScratch(scratch.vfPending, maxRetainedLabels)
+			scratch.vfDefNode = retainScratch(scratch.vfDefNode, maxRetainedLabels)
+			scratch.vfCurrent = retainScratch(scratch.vfCurrent, maxRetainedVFTable)
+			scratch.vfEntry = retainScratch(scratch.vfEntry, maxRetainedVFTable)
+			scratch.vfIntervals = retainScratch(scratch.vfIntervals, maxRetainedLabels)
 		}()
 	} else {
 		a.labels = make([]int, 1, len(f.Code)+8)
 		pcs = make([]int, len(f.Code))
 	}
-	e := functionEmitter{a: &a, f: f, config: config, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
+	e := functionEmitter{a: &a, f: f, config: config, scratch: scratch, currentPC: -1, exit: a.label(), bad: a.label(), zero: a.label(), overflow: a.label(), unmetered: unmetered, memoryMinimum: uint64(config.MemoryMinimumPages) * pageSize, memoryPageSizes: config.MemoryPageSizes}
 	e.frameRegisters = config.NativeFrameRegisters
 	e.nativeFunction = config.NativeFunction
 	e.nativeCallLimits = config.NativeCallLimits
@@ -326,13 +394,28 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		pcs[i] = a.label()
 	}
 	hasCalls := false
+	hasIndirectCalls := false
 	hasBulk := false
 	hasAtomics := false
 	hasMemSizeOrGrow := false
 	hasSoftwareMem := false
+	maxTables := uint64(config.TableCount)
+	maxFuncs := uint64(config.FunctionCount)
 	for _, in := range f.Code {
 		if in.Op >= 0x10 && in.Op <= 0x15 {
 			hasCalls = true
+			if in.Op == 0x11 || in.Op == 0x13 || in.Op == 0x14 || in.Op == 0x15 {
+				hasIndirectCalls = true
+			}
+			if in.Op == 0x11 {
+				maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.B)+1)
+			}
+		}
+		if in.Op == 0x25 || in.Op == 0x26 {
+			maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.A)+1)
+		}
+		if in.Op == 0xd2 {
+			maxFuncs = max(maxFuncs, uint64(f.Sources[in.Source].Wasm.A)+1)
 		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
@@ -377,9 +460,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.guardedMemory = config.GuardedMemory && unmetered && e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
-	// Leaf functions with high register pressure on ARM64 can save x26-x28
-	// across the whole body and reclaim all 18 integer registers.
-	e.leafCallRegisters = arch == "arm64" && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory && len(f.Slots) > 15
+	// Leaf functions with high register pressure save the three persistent
+	// call-state registers across the body to expand the integer pool
+	// (x26-x28 -> 18 base GPRs on ARM64; r13-r15 -> 6 GPRs on AMD64).
+	e.leafCallRegisters = unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory &&
+		(arch == "arm64" && len(f.Slots) > 15 || arch == "amd64" && len(f.Slots) > 3)
 	if e.leafCallRegisters {
 		e.bodyBad = a.label()
 	}
@@ -417,7 +502,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.usesMemoryLength = e.usesMemory
-	if e.leafCallRegisters && !hasBulk && !hasAtomics {
+	if arch == "arm64" && unmetered && !hasBulk && !hasAtomics && !e.memoryViews && !e.sharedDefaultMemory {
 		hasMemLoop := false
 		for _, r := range regions {
 			if len(r.guards) != 0 || r.loop != nil && r.loop.memory != nil {
@@ -426,21 +511,25 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			}
 		}
 		if !e.hasAllocations && len(e.heapAccesses) == 0 {
-			e.leafExtraRegs = append(e.leafExtraRegs, 14)
-			if len(f.Slots) < 1024 && !usesRuntimeData {
+			if !hasIndirectCalls {
+				e.leafExtraRegs = append(e.leafExtraRegs, 14)
+			}
+			maxRuntimeOffset := (maxFuncs + maxTables*2 + uint64(len(config.Globals)) + uint64(len(globalIndices)) + uint64(config.MemoryCount)*2 + 4) * 8
+			if len(f.Slots) < 1024 && maxRuntimeOffset < 32768 {
 				e.leafExtraRegs = append(e.leafExtraRegs, 15)
 			}
 		}
-		if !e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop {
+		if !hasIndirectCalls && (!e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop) {
 			e.usesMemoryLength = false
 			e.leafExtraRegs = append(e.leafExtraRegs, 17)
 		}
 	}
 	var initialPlan *registerPlan
 	if unmetered {
+		e.selectVectorConstants()
 		e.selectRegisters(config, regions)
 		regions = e.addStructLoops(regions)
-		e.prepareVectorConstants()
+		e.reloadVectorConstants()
 		e.prepareConstants()
 		e.prepareRuntimeRegisters(config)
 		e.prepareHeapCaches()
@@ -475,7 +564,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	a.dispatch(entryPCs)
-	out = &CompiledFunction{Function: originalFunction, Offsets: make([]uint32, len(pcs)), UsesMemory: e.usesMemory, GlobalIndices: globalIndices, UsesRuntimeData: usesRuntimeData}
+	var offsets []uint32
+	if !config.OmitOffsets {
+		offsets = make([]uint32, len(pcs))
+	}
+	out = &CompiledFunction{Function: originalFunction, Offsets: offsets, UsesMemory: e.usesMemory, GlobalIndices: globalIndices, UsesRuntimeData: usesRuntimeData}
 	out.HeapCaches = uint32(len(e.heapCaches))
 	out.NativeAllocationBatch = e.allocationBatch
 	out.AllocationBlocks = uint32(len(e.allocationStarts))
@@ -500,7 +593,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	var independentEntries []int
 	var omitPCLabel []bool
 	var isLoopHeader []bool
-	if arch == "arm64" && unmetered && len(f.Code) <= 8192 {
+	if arch == "arm64" && unmetered {
 		isTarget := make([]bool, len(f.Code))
 		isTarget[0] = true
 		for pc, in := range f.Code {
@@ -522,7 +615,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				if int(edge.PC) < len(isTarget) {
 					isTarget[edge.PC] = true
 				}
-				if (kind == ir.Jump || kind == ir.If) && int(edge.PC) <= pc && int(edge.PC) < len(f.Code) && f.Code[edge.PC].Op < slots.ControlBase {
+				if len(f.Code) <= 8192 && (kind == ir.Jump || kind == ir.If) && int(edge.PC) <= pc && int(edge.PC) < len(f.Code) && f.Code[edge.PC].Op < slots.ControlBase {
 					if edge.PC/256 != uint32(pc)/256 || e.intraBucketReaches(int(edge.PC), pc, uint32(pc)/256) {
 						if isLoopHeader == nil {
 							isLoopHeader = make([]bool, len(f.Code))
@@ -546,7 +639,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				}
 			}
 		}
-		omitPCLabel = e.planOmitPCLabels(isTarget)
+		e.branchTargets = isTarget
+		e.slotZeroExt32 = e.computeSlotZeroExt32()
+		if len(f.Code) <= 8192 {
+			omitPCLabel = e.planOmitPCLabels(isTarget)
+		}
 	}
 	var regionStarts []int
 	for pc := range regions {
@@ -560,6 +657,12 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if pc <= combinedThrough {
 			continue
 		}
+		e.currentPC = pc
+		if e.hasDeadTemps() {
+			if pc%256 == 0 || e.regionStarts[pc] || (e.branchTargets != nil && e.branchTargets[pc]) {
+				e.flushDeadTemps()
+			}
+		}
 		for regionPosition < len(regionStarts) && regionStarts[regionPosition] <= pc {
 			regionPosition++
 		}
@@ -568,6 +671,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.nativeRegionLimit = regionStarts[regionPosition]
 		}
 		if edge, ok := e.loopBackedges[pc]; ok {
+			e.flushDeadTemps()
 			e.frameAliases = edge.aliases
 			e.pollSnapshot = edge.snapshot
 			if edge.branch != nil {
@@ -641,6 +745,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			if pc == 0 {
 				e.useRegisterPlan(e.allocationPlans[pc])
 			} else {
+				if e.hasDeadTemps() && e.currentRegisterPlan() != e.allocationPlans[pc] {
+					e.flushDeadTemps()
+				}
 				e.transitionRegistersAt(e.allocationPlans[pc], pc)
 			}
 		}
@@ -649,16 +756,23 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if regions[pc].heap == nil && unmetered && pc > 0 && pc%256 != 0 {
 			previous := f.Code[pc-1]
 			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot {
+				if e.hasDeadTemps() && canRegisterDivRemImmediate(arch, in.Op, f.Sources[previous.Source].Wasm.Bits) {
+					e.flushDeadTempReg(11)
+				}
 				e.skippedCompare = pollCompare{}
 				e.skipCompareResult, e.skipCompareSlot = e.canSkipCompareResult(pc, in.Dst), in.Dst
 				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) ||
 					e.frameImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits)
 				e.skipCompareResult = false
 				if ok {
+					e.retireDeadTemps(pc)
 					independentEntries = append(independentEntries, pc)
 					continue
 				}
 			}
+		}
+		if e.hasDeadTemps() && in.Op == slots.ControlBase+uint32(ir.If) {
+			e.flushDeadTemps()
 		}
 		if e.compareBranchFallthrough(pc, pcs) {
 			out.ForwardedPredicates++
@@ -669,6 +783,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if omitPCLabel != nil && omitPCLabel[pc] {
 			independentEntries = append(independentEntries, pc)
 		} else if isLoopHeader != nil && isLoopHeader[pc] {
+			e.flushDeadTemps()
 			a.markLoopHeader(pcs[pc])
 		} else {
 			a.mark(pcs[pc])
@@ -677,12 +792,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		isControl := in.Op >= slots.ControlBase
 		if unmetered {
 			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && e.needsControlPoll(pc) {
+				e.flushDeadTemps()
 				e.interrupt(uint32(pc))
 			}
 		} else {
 			e.boundary(uint32(pc), src, in.Op >= 0x10 && in.Op <= 0x15 || isControl)
 		}
 		if region, ok := regions[pc]; ok {
+			e.flushDeadTemps()
 			e.emitMemoryRegion(pc, region, pcs, out)
 			for entry := pc + 1; entry <= region.end; entry++ {
 				independentEntries = append(independentEntries, entry)
@@ -691,11 +808,25 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			continue
 		}
 		if end, ok := e.combinePlain(pc, 0, out); ok {
+			e.retireDeadTemps(end)
 			for entry := pc + 1; entry <= end; entry++ {
 				independentEntries = append(independentEntries, entry)
 			}
 			combinedThrough = end
 			continue
+		}
+		if e.hasDeadTemps() {
+			safe, clob11 := e.deadTempOpSafe(in, true)
+			if !safe {
+				e.flushDeadTemps()
+			} else {
+				if clob11 {
+					e.flushDeadTempReg(11)
+				}
+				if isScalarIntegerLoad(in.Op) || isScalarIntegerStore(in.Op) {
+					e.flushDeadTempsAfter(pc)
+				}
+			}
 		}
 		if e.atomicInstruction(in, uint32(pc)) {
 			out.NativeAtomics++
@@ -768,8 +899,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.skipCompareResult, e.skipCompareSlot = e.canSkipCompareResult(pc, in.Dst), in.Dst
 			e.plain(in, false)
 			e.skipCompareResult = false
+			e.retireDeadTemps(pc)
 		case (op == 0x23 || op == 0x24) && e.globalInstruction(in, config):
 			out.NativeGlobals++
+			e.retireDeadTemps(pc)
 		case (op == 0x25 || op == 0x26 || op == 0xd2) && e.referenceInstruction(in, config):
 			if op == 0xd2 {
 				out.NativeFunctions++
@@ -877,6 +1010,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			return nil, wasm.ErrUnsupported
 		}
 	}
+	e.flushDeadTemps()
+	e.currentPC = -1
+	e.inColdEntry = true
 	// A validated function never falls through its final terminator.
 	for _, pc := range independentEntries {
 		if e.allocationPlans != nil {
@@ -950,9 +1086,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	linkedPosition, _ := a.labelAt(linkedEntry)
 	out.LinkedEntry = out.Entry.BodyOffset + uint32(linkedPosition)
-	for i, l := range pcs {
-		position, _ := a.labelAt(l)
-		out.Offsets[i] = out.Entry.BodyOffset + uint32(position)
+	if !config.OmitOffsets {
+		for i, l := range pcs {
+			position, _ := a.labelAt(l)
+			out.Offsets[i] = out.Entry.BodyOffset + uint32(position)
+		}
 	}
 	for _, label := range e.privatePollLabels {
 		position, _ := a.labelAt(label)

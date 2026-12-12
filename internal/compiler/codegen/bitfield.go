@@ -16,6 +16,9 @@ func (e *functionEmitter) combineMaskShift(pc int) (int, bool) {
 	if end, ok := e.combineShiftMask(pc); ok {
 		return end, true
 	}
+	if end, ok := e.combineSignedBitfield(pc); ok {
+		return end, true
+	}
 	mask, and, amount, shift := e.f.Code[pc], e.f.Code[pc+1], e.f.Code[pc+2], e.f.Code[pc+3]
 	if (mask.Op != 0x41 && mask.Op != 0x42) || amount.Op != mask.Op {
 		return 0, false
@@ -168,6 +171,79 @@ func (e *functionEmitter) combineShiftMask(pc int) (int, bool) {
 	if end != pc+3 {
 		if !e.isDeadTemp(pc+3, and.Dst, 1) && !e.overwrittenBeforeExit(end+1, and.Dst) {
 			e.move(and.Dst, dst)
+		}
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			e.move(e.f.Code[end].Dst, dst)
+		}
+	}
+	return end, true
+}
+
+// combineSignedBitfield selects ARM64 SBFX/SXTB/SXTH for (x << L) >>_s R
+// when 0 < L <= R < width.
+func (e *functionEmitter) combineSignedBitfield(pc int) (int, bool) {
+	c1, shl, c2, shr := e.f.Code[pc], e.f.Code[pc+1], e.f.Code[pc+2], e.f.Code[pc+3]
+	if (c1.Op != 0x41 && c1.Op != 0x42) || c2.Op != c1.Op {
+		return 0, false
+	}
+	wide := c1.Op == 0x42
+	shlOp, shrOp, width := uint32(0x74), uint32(0x75), uint32(32)
+	if wide {
+		shlOp, shrOp, width = 0x86, 0x87, 64
+	}
+	if shl.Op != shlOp || shr.Op != shrOp ||
+		shl.B != c1.Dst || shl.A == c1.Dst ||
+		shr.A != shl.Dst || shr.B != c2.Dst || c2.Dst == shl.Dst {
+		return 0, false
+	}
+	leftShift := uint32(e.f.Sources[c1.Source].Wasm.Bits) & (width - 1)
+	rightShift := uint32(e.f.Sources[c2.Source].Wasm.Bits) & (width - 1)
+	if leftShift == 0 || leftShift > rightShift || rightShift >= width {
+		return 0, false
+	}
+	end, dst := pc+3, shr.Dst
+	if end+1 < e.codeLimit() && (end+1)/256 == pc/256 {
+		next := e.f.Code[end+1]
+		if (next.Op == 0x21 || next.Op == 0x22) && next.A == shr.Dst {
+			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			if _, ok := e.registers[local]; ok {
+				end++
+				dst = local
+			}
+		}
+	}
+	l, lok := e.registers[shl.A]
+	d, dok := e.registers[dst]
+	if !lok || !dok {
+		return 0, false
+	}
+	overwrites := func(start int, slot slots.Slot) bool {
+		for _, in := range e.f.Code[start : end+1] {
+			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == slot {
+				return true
+			}
+		}
+		return e.overwrittenBeforeExit(end+1, slot)
+	}
+	if !overwrites(pc+3, shl.Dst) && !e.isDeadTemp(pc+1, shl.Dst, 1) {
+		return 0, false
+	}
+	immr := rightShift - leftShift
+	imms := width - 1 - leftShift
+	word := uint32(0x13000000) | immr<<16 | imms<<10
+	if wide {
+		word |= 1<<31 | 1<<22
+	}
+	e.a.word(word | uint32(l)<<5 | uint32(d))
+	if !overwrites(pc+1, c1.Dst) && !e.isDeadTemp(pc, c1.Dst, 1) {
+		e.literal(c1)
+	}
+	if !overwrites(pc+3, c2.Dst) && !e.isDeadTemp(pc+2, c2.Dst, 1) {
+		e.literal(c2)
+	}
+	if end != pc+3 {
+		if !e.isDeadTemp(pc+3, shr.Dst, 1) && !e.overwrittenBeforeExit(end+1, shr.Dst) {
+			e.move(shr.Dst, dst)
 		}
 		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 			e.move(e.f.Code[end].Dst, dst)

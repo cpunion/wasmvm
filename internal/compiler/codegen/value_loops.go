@@ -133,19 +133,15 @@ func (e *functionEmitter) loopValuePlans(start int, r memoryRegion, exit *regist
 		intChanged := integers.advance(pc, inInteger)
 		floatChanged := floats.advance(pc, inFloat)
 		var plan *registerPlan
-		if previous != nil && !intChanged && !floatChanged {
+		if previous != nil && (!intChanged && !floatChanged || sameBankPlan(e.f, previous, &integers, &floats, pinned)) {
 			plan = previous
 		} else {
 			plan = registerBankPlan(e.f, &integers, &floats, pinned)
-			if equalRegisterPlans(plan, previous) {
-				plan = previous
-			} else {
-				remaining -= len(plan.slots) + 1
-				if remaining < 0 {
-					return nil
-				}
-				result.usesCallRegs = result.usesCallRegs || e.usesLoopCallRegisters(plan)
+			remaining -= len(plan.slots) + 1
+			if remaining < 0 {
+				return nil
 			}
+			result.usesCallRegs = result.usesCallRegs || e.usesLoopCallRegisters(plan)
 		}
 		result.plans[pc-start], previous = plan, plan
 	}

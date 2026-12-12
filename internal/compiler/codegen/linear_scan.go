@@ -156,7 +156,7 @@ func (e *functionEmitter) prepareSlotLinearScan(regions map[int]memoryRegion, ma
 		if pc%256 == 0 {
 			starts[pc] = true
 		}
-		if !plainOpcode(in.Op) && pc+1 < len(starts) {
+		if !e.inlineRegisterOpcode(in) && pc+1 < len(starts) {
 			starts[pc+1] = true
 		}
 	}
@@ -309,7 +309,7 @@ func (e *functionEmitter) installRegisterPlans(order []registerInterval, blocks 
 		intChanged := integers.advance(start, inInteger)
 		floatChanged := floats.advance(start, inFloat)
 		var plan *registerPlan
-		if previous != nil && !intChanged && !floatChanged {
+		if previous != nil && (!intChanged && !floatChanged || sameBankPlan(e.f, previous, &integers, &floats, nil)) {
 			plan = previous
 		} else {
 			plan = registerBankPlan(e.f, &integers, &floats, nil)
@@ -322,13 +322,9 @@ func (e *functionEmitter) installRegisterPlans(order []registerInterval, blocks 
 					}
 				}
 			}
-			if equalRegisterPlans(previous, plan) {
-				plan = previous
-			} else {
-				remainingCells -= len(plan.slots) + 1
-				if remainingCells < 0 {
-					return
-				}
+			remainingCells -= len(plan.slots) + 1
+			if remainingCells < 0 {
+				return
 			}
 		}
 		end := len(plans)

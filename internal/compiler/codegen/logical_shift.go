@@ -33,7 +33,7 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 			}
 		}
 	}
-	if shift.Dst != e.f.Code[pc].Dst && !e.overwrittenBeforeExit(pc+3, e.f.Code[pc].Dst) {
+	if shift.Dst != e.f.Code[pc].Dst && !e.isDeadTemp(pc, e.f.Code[pc].Dst, 1) && !e.overwrittenBeforeExit(end+1, e.f.Code[pc].Dst) {
 		return 0, false
 	}
 	l, lok := e.registers[in.A]
@@ -47,7 +47,7 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 		width = 64
 	}
 	count := uint32(e.f.Sources[constant.Source].Wasm.Bits) & (width - 1)
-	deadConst := constant.Dst == dstSlot || constant.Dst == shift.Dst || (end == pc+3 && constant.Dst == e.f.Code[end].Dst) || e.overwrittenBeforeExit(end+1, constant.Dst)
+	deadConst := constant.Dst == dstSlot || constant.Dst == shift.Dst || (end == pc+3 && constant.Dst == e.f.Code[end].Dst) || e.isDeadTemp(pc+1, constant.Dst, 1) || e.overwrittenBeforeExit(end+1, constant.Dst)
 	if e.a.arch == "amd64" {
 		e.registerInteger(in.Op, dstSlot, in.A, in.B)
 		if count != 0 {
@@ -57,10 +57,10 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 			e.literal(constant)
 		}
 		if end == pc+3 {
-			if !e.overwrittenBeforeExit(end+1, shift.Dst) {
+			if !e.isDeadTemp(pc+2, shift.Dst, 1) && !e.overwrittenBeforeExit(end+1, shift.Dst) {
 				e.move(shift.Dst, dstSlot)
 			}
-			if !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 				e.move(e.f.Code[end].Dst, dstSlot)
 			}
 		}
@@ -95,10 +95,10 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 		e.literal(constant)
 	}
 	if end == pc+3 {
-		if !e.overwrittenBeforeExit(end+1, shift.Dst) {
+		if !e.isDeadTemp(pc+2, shift.Dst, 1) && !e.overwrittenBeforeExit(end+1, shift.Dst) {
 			e.move(shift.Dst, dstSlot)
 		}
-		if !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 			e.move(e.f.Code[end].Dst, dstSlot)
 		}
 	}

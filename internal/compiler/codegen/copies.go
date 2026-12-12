@@ -186,7 +186,10 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 	if in.Op == 0x41 || in.Op == 0x42 {
 		forwarded := in
 		forwarded.Dst = dst
+		savedPC := e.currentPC
+		e.currentPC = -1
 		e.literal(forwarded)
+		e.currentPC = savedPC
 		if !e.isDeadTemp(pc, in.Dst, 1) && !e.overwrittenBeforeExit(pc+2, in.Dst) {
 			e.move(in.Dst, dst)
 		}
@@ -203,7 +206,15 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 	if !e.canRegisterScalar(forwarded, pc) {
 		return false
 	}
+	if isMemoryAccess(in.Op) {
+		e.flushDeadTempsAfter(pc)
+	} else if !isInteger(in.Op) {
+		e.flushDeadTemps()
+	}
+	savedPC := e.currentPC
+	e.currentPC = -1
 	e.registerScalar(forwarded, pc)
+	e.currentPC = savedPC
 	if !e.isDeadTemp(pc, in.Dst, 1) && !e.overwrittenBeforeExit(pc+2, in.Dst) {
 		e.move(in.Dst, dst)
 	}

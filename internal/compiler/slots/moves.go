@@ -32,8 +32,12 @@ func (p *movePlanner) order(input []Move, scratch func(Slot) Slot) []Move {
 		p.pending = make(map[Slot]Slot, len(input))
 		p.used = make(map[Slot]int, len(input))
 	} else {
-		clear(p.pending)
-		clear(p.used)
+		for k := range p.pending {
+			delete(p.pending, k)
+		}
+		for k := range p.used {
+			delete(p.used, k)
+		}
 	}
 	pending, used := p.pending, p.used
 	for _, m := range input {

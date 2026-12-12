@@ -38,8 +38,10 @@ type literalPool struct {
 
 func (p *literalPool) reset() {
 	if len(p.values) != 0 {
-		clear(p.values)
-		clear(p.slots)
+		for _, e := range p.entries {
+			delete(p.values, e.value)
+			delete(p.slots, e.slot)
+		}
 	}
 	p.entries = p.entries[:0]
 }

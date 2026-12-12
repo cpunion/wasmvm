@@ -8,15 +8,84 @@ import (
 )
 
 var (
-	arm64FloatRegisterPool = [...]byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+	arm64FloatRegisterPool = [...]byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
 	amd64FloatRegisterPool = [...]byte{3, 4, 5, 6, 7, 8, 9, 10}
 )
 
 func (e *functionEmitter) floatRegisterPool() []byte {
 	if e.a.arch == "arm64" {
-		return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
+		if len(e.vectorConstants) == 0 {
+			return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
+		}
+		var used [32]bool
+		for _, r := range e.vectorConstants {
+			used[r] = true
+		}
+		n := 0
+		for _, r := range arm64FloatRegisterPool {
+			if !used[r] {
+				e.floatPoolBuf[n] = r
+				n++
+			}
+		}
+		return e.floatPoolBuf[:n:n]
 	}
 	return amd64FloatRegisterPool[:len(amd64FloatRegisterPool):len(amd64FloatRegisterPool)]
+}
+
+func sameBankPlan(f *slots.Function, plan *registerPlan, integers, floats *scanBank, pinned *registerPlan) bool {
+	if plan == nil {
+		return false
+	}
+	intCount, floatCount, vecCount := 0, 0, 0
+	if pinned != nil {
+		for s, r := range pinned.homes {
+			if other, ok := plan.homes[s]; !ok || other != r {
+				return false
+			}
+			intCount++
+		}
+		for s, r := range pinned.floats {
+			if other, ok := plan.floats[s]; !ok || other != r {
+				return false
+			}
+			floatCount++
+		}
+		for s, r := range pinned.vectors {
+			if other, ok := plan.vectors[s]; !ok || other != r {
+				return false
+			}
+			vecCount++
+		}
+	}
+	for i, resident := range integers.resident {
+		if resident.valid {
+			if other, ok := plan.homes[resident.interval.slot]; !ok || other != integers.pool[i] {
+				return false
+			}
+			intCount++
+		}
+	}
+	if intCount != len(plan.homes) {
+		return false
+	}
+	for i, resident := range floats.resident {
+		if resident.valid {
+			s := resident.interval.slot
+			if f.Slots[s] == wasm.V128 {
+				if other, ok := plan.vectors[s]; !ok || other != floats.pool[i] {
+					return false
+				}
+				vecCount++
+			} else {
+				if other, ok := plan.floats[s]; !ok || other != floats.pool[i] {
+					return false
+				}
+				floatCount++
+			}
+		}
+	}
+	return floatCount == len(plan.floats) && vecCount == len(plan.vectors)
 }
 
 func registerBankPlan(f *slots.Function, integers, floats *scanBank, pinned *registerPlan) *registerPlan {

@@ -7,6 +7,34 @@ import (
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 )
 
+// arm64ConstWords returns the exact instruction count emitted by a.aconst for
+// v (with wide = v > math.MaxUint32) without allocating a scratch assembler.
+func arm64ConstWords(v uint64) uint64 {
+	count := 2
+	if v > math.MaxUint32 {
+		count = 4
+	}
+	zeros, ones := 0, 0
+	for i := 0; i < count; i++ {
+		part := uint16(v >> (16 * i))
+		if part == 0 {
+			zeros++
+		}
+		if part == 0xffff {
+			ones++
+		}
+	}
+	skip := zeros
+	if ones > zeros {
+		skip = ones
+	}
+	words := count - skip
+	if words == 0 {
+		return 1
+	}
+	return uint64(words)
+}
+
 // Score literal materialization savings in native instructions. Leaf analysis
 // is bounded separately; exhausting it only loses optional cache candidates.
 func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64) map[uint64]uint64 {
@@ -18,10 +46,8 @@ func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64
 		if op == 0x41 {
 			v = uint64(uint32(v))
 		}
-		probe := assembler{arch: "arm64"}
-		probe.aconst(1, v, v > math.MaxUint32)
-		if len(probe.code) > 4 {
-			weights[v] += uint64(len(probe.code)/4-1) * w
+		if words := arm64ConstWords(v); words > 1 {
+			weights[v] += (words - 1) * w
 		}
 	}
 	for pc, in := range e.f.Code {

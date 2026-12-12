@@ -3,7 +3,30 @@ package codegen
 import (
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/core/module"
 )
+
+// inlineRegisterOpcode reports whether in executes inline without spilling
+// allocated registers on its normal path.
+func (e *functionEmitter) inlineRegisterOpcode(in slots.Instruction) bool {
+	op := in.Op
+	if plainOpcode(op) || module.IsWideArithmetic(op) {
+		return true
+	}
+	if op == 0x23 || op == 0x24 {
+		_, _, ok := globalCell(e.f, in, e.config)
+		return ok
+	}
+	if op == 0x25 || op == 0x26 || op == 0xd2 {
+		_, ok := referenceCell(e.f, in, e.config)
+		return ok
+	}
+	if op>>16 == 0xfb && e.heapAccesses != nil && int(in.Source) < len(e.f.Sources) && in.Op == e.f.Sources[in.Source].Wasm.Op {
+		_, ok := e.heapAccesses[in.Source]
+		return ok
+	}
+	return false
+}
 
 // Compare the complete ordinary CFG, not just shorter interval lengths. Both
 // candidates use the same physical maps and selector boundaries. Transfers
@@ -34,13 +57,23 @@ func (e *functionEmitter) valueAllocationCost(plans []*registerPlan, regions map
 				cost += weight * 2 * valuePlanTransitionCost(at(pc-1), plan)
 			}
 		}
-		if in.Op == slots.ControlBase+uint32(ir.Return) || in.Op < slots.ControlBase && !plainOpcode(in.Op) {
+		spills := in.Op == slots.ControlBase+uint32(ir.Return) && e.config.LinkedCallees == nil
+		if !spills && in.Op < slots.ControlBase && !e.inlineRegisterOpcode(in) {
+			spills = true
+			if in.Op == 0x10 && e.config.DirectCallees != nil {
+				if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
+					(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
+					spills = false
+				}
+			}
+		}
+		if spills {
 			cost += weight * 2 * valuePlanTransitionCost(plan, nil)
 		}
 	}
 	for _, edge := range e.valueFlow.edges {
-		pc := e.valueFlow.blocks[edge.from].end - 1
-		to := e.valueFlow.blocks[edge.to].first
+		pc := int(e.valueFlow.blocks[edge.from].end) - 1
+		to := int(e.valueFlow.blocks[edge.to].first)
 		// Fallthrough transfers were counted in the instruction walk.
 		if to == pc+1 && !registerBranch(e.f.Code[pc].Op) {
 			continue
