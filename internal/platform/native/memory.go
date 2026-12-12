@@ -265,6 +265,12 @@ func (m *Memory) releaseAndUnlock() {
 	m.release()
 }
 
+// OwnedOpen reports whether an exclusively-owned non-shared memory still holds
+// live backing storage without taking the memory mutex.
+func (m *Memory) OwnedOpen() bool {
+	return m != nil && m.sharedSize == nil && m.data != nil
+}
+
 // BindMemory replaces the current Core 2.0 memory while idle. Multiple contexts
 // can bind the same owner, but only one may execute against it at a time. Pass
 // nil to release a binding. Entry refreshes the record after any intervening
@@ -276,6 +282,7 @@ func (c *Context) BindMemory(m *Memory) error {
 		return err
 	}
 	if c.memory == m {
+		c.memoryOwned = false
 		c.mu.Unlock()
 		return nil
 	}
@@ -295,6 +302,7 @@ func (c *Context) replaceMemoryLocked(m *Memory) error {
 		c.memory.drop()
 	}
 	c.memory = m
+	c.memoryOwned = false
 	c.record.MemoryBase, c.record.MemorySize = 0, 0
 	c.mu.Unlock()
 	return nil

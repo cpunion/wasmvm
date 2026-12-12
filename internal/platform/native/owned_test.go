@@ -88,3 +88,85 @@ func TestOwnedEntryKeepsSchedulerProgressAndDrainsClosedLease(t *testing.T) {
 		t.Fatal("retired code survived its final owned entry")
 	}
 }
+
+func TestOwnedEntryFastPathAndErrors(t *testing.T) {
+	if !Available {
+		return
+	}
+	ret1 := []byte{0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3} // amd64: mov eax, 1; ret
+	if runtime.GOARCH == "arm64" {
+		ret1 = armWords(0x52800020, 0xd65f03c0) // arm64: mov w0, #1; ret
+	}
+	code, err := Publish(ret1, []uint32{0}, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(code.Close)
+	lease, err := code.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Close)
+	ctx, err := NewContext(64, 64, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ctx.Close)
+	mem, err := NewMemory(65536, 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mem.Close)
+	if !mem.OwnedOpen() {
+		t.Fatal("expected live non-shared memory to report OwnedOpen")
+	}
+	if err := ctx.BindOwnedMemory(mem); err != nil {
+		t.Fatal(err)
+	}
+	// Rebinding identical memory keeps owned fast path intact.
+	if err := ctx.BindOwnedMemory(mem); err != nil {
+		t.Fatal(err)
+	}
+	state := State{Depth: 1, Fuel: 7}
+	if exit, err := ctx.RunOwnedEntry(lease, 0, &state, true, true); err != nil || exit != Return {
+		t.Fatalf("RunOwnedEntry with owned memory failed: exit=%v err=%v", exit, err)
+	}
+	if exit, err := ctx.RunOwnedEntry(lease, 0, &state, false, false); err != nil || exit != Return {
+		t.Fatalf("RunOwnedEntry without needsMemory failed: exit=%v err=%v", exit, err)
+	}
+	if _, err := ctx.RunOwnedEntry(nil, 0, &state, true, false); err != ErrInvalid {
+		t.Fatalf("nil lease: got %v want ErrInvalid", err)
+	}
+	if _, err := ctx.RunOwnedEntry(lease, 0, nil, true, false); err != ErrInvalid {
+		t.Fatalf("nil state: got %v want ErrInvalid", err)
+	}
+	bad := State{Depth: 10}
+	if _, err := ctx.RunOwnedEntry(lease, 0, &bad, true, false); err != ErrLimit {
+		t.Fatalf("depth limit: got %v want ErrLimit", err)
+	}
+	if GuardPagesSupported() {
+		probeCode, traps := guardedMemoryProbe()
+		tCode, err := PublishTrapped(probeCode, []uint32{0}, traps, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tCode.Close)
+		tLease, err := tCode.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tLease.Close)
+		gmem, err := NewGuardedMemory(65536, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(gmem.Close)
+		if err := ctx.BindOwnedMemory(gmem); err != nil {
+			t.Fatal(err)
+		}
+		tState := State{Depth: 1}
+		if exit, err := ctx.RunOwnedEntry(tLease, 0, &tState, true, true); err != nil || exit != Return {
+			t.Fatalf("RunOwnedEntry trapped failed: exit=%v err=%v", exit, err)
+		}
+	}
+}

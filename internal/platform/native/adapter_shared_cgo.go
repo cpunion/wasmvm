@@ -4,6 +4,15 @@ package native
 
 /*
 #include "adapter.h"
+#cgo nocallback wasmvm_atomic_access
+#cgo nocallback wasmvm_shared_load
+#cgo nocallback wasmvm_shared_store
+#cgo nocallback wasmvm_shared_fill
+#cgo nocallback wasmvm_shared_fence
+#cgo nocallback wasmvm_cancel
+#cgo nocallback wasmvm_enter
+#cgo nocallback wasmvm_enter_integer
+#cgo nocallback wasmvm_enter_trapped
 */
 import "C"
 
@@ -84,17 +93,17 @@ func sharedFill(dst unsafe.Pointer, size uint64, byte byte) {
 	C.wasmvm_shared_fill(C.uintptr_t(uintptr(dst)), C.size_t(size), C.uint8_t(byte))
 }
 func sharedFence()            { C.wasmvm_shared_fence() }
-func cancel(p unsafe.Pointer) { C.wasmvm_cancel((*C.struct_wasmvm_record)(p)) }
+func cancel(p unsafe.Pointer) { C.wasmvm_cancel(C.uintptr_t(uintptr(p))) }
 func enter(p, ctx unsafe.Pointer, integerOnly bool) Exit {
 	if integerOnly {
-		return Exit(C.wasmvm_enter_integer(p, (*C.struct_wasmvm_record)(ctx)))
+		return Exit(C.wasmvm_enter_integer(C.uintptr_t(uintptr(p)), C.uintptr_t(uintptr(ctx))))
 	}
-	return Exit(C.wasmvm_enter(p, (*C.struct_wasmvm_record)(ctx)))
+	return Exit(C.wasmvm_enter(C.uintptr_t(uintptr(p)), C.uintptr_t(uintptr(ctx))))
 }
 func enterTrapped(p, ctx, traps unsafe.Pointer, integerOnly bool) Exit {
 	var intOnly C.uint32_t
 	if integerOnly {
 		intOnly = 1
 	}
-	return Exit(C.wasmvm_enter_trapped(p, (*C.struct_wasmvm_record)(ctx), (*C.struct_wasmvm_trap_table)(traps), intOnly))
+	return Exit(C.wasmvm_enter_trapped(C.uintptr_t(uintptr(p)), C.uintptr_t(uintptr(ctx)), C.uintptr_t(uintptr(traps)), intOnly))
 }

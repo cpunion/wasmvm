@@ -211,6 +211,7 @@ type Context struct {
 	record         *record
 	arena          unsafe.Pointer
 	memory         *Memory
+	memoryOwned    bool
 	size           uint64
 	active, closed bool
 }

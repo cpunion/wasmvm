@@ -116,7 +116,17 @@ func (s *Store) AllocateContext(ctx context.Context, compiled *slots.Module, res
 		id := uint64(len(s.functions))
 		index := uint32(len(instance.Functions))
 		instance.Functions = append(instance.Functions, id)
-		s.functions = append(s.functions, &Function{Owner: s, Signature: s.registry.Types[instance.Types[f.Type]].Function, TypeID: instance.Types[f.Type], Instance: instance, Code: compiled.Functions[i], Index: index})
+		sig := s.registry.Types[instance.Types[f.Type]].Function
+		s.functions = append(s.functions, &Function{
+			Owner:         s,
+			Signature:     sig,
+			TypeID:        instance.Types[f.Type],
+			Instance:      instance,
+			Code:          compiled.Functions[i],
+			Index:         index,
+			HasRefParams:  typesHaveReference(sig.Params),
+			HasRefResults: typesHaveReference(sig.Results),
+		})
 		s.usage.Functions++
 	}
 

@@ -46,6 +46,7 @@ type functionEntries struct {
 	globals                     []uint32
 	allocationBatch             uint32
 	nativeMemory                bool
+	integerOnly                 bool
 }
 
 // Compile prepares both policy tiers within one aggregate code-byte budget.
@@ -478,9 +479,14 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		return nil, err
 	}
 	if len(entries) != 0 {
-		integerOnly, err := integerModule(ctx, m)
+		integerOnly, perFunc, err := integerFunctions(ctx, m, importedFunctions, out.linked)
 		if err != nil {
 			return nil, err
+		}
+		for i := range out.entries {
+			if i < len(perFunc) {
+				out.entries[i].integerOnly = perFunc[i]
+			}
 		}
 		if len(trapSites) != 0 {
 			if integerOnly {

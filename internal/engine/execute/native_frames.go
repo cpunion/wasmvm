@@ -27,7 +27,9 @@ func (e *Execution) runBackend(backend Backend, fn *state.Function, base int, pc
 	if err == nil {
 		e.nativeResume = e.nativeFrames.Resume
 	}
-	e.nativeFrames = state.NativeFrames{}
+	e.nativeFrames.Function = nil
+	e.nativeFrames.Values = nil
+	e.nativeFrames.Frames = nil
 	return pc, err
 }
 

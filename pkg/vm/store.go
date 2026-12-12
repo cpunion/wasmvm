@@ -146,8 +146,12 @@ func (s *Store) beginWithWorkspace(ctx context.Context, options CallOptions, gra
 	op.parentCancelable = !isBackground
 	op.background.parent = ctx
 	op.background.hasParent = !isBackground
-	op.background.state.Store(0)
-	op.background.canceled.Store(false)
+	if op.background.state.Load() != 0 {
+		op.background.state.Store(0)
+	}
+	if op.background.canceled.Load() {
+		op.background.canceled.Store(false)
+	}
 	op.background.fired = false
 	op.ctx = &op.background
 	if grabWorkspace && s.workspace != nil {
@@ -234,16 +238,16 @@ func (op *operation) finish() {
 	}
 	if len(op.continuations) != 0 {
 		op.finishContinuations()
+		op.continuations = nil
+		op.inlineConts = [4]*Continuation{}
 	}
-	op.continuations = nil
-	op.inlineConts = [4]*Continuation{}
 	cached := false
 	s.mu.Lock()
 	if w != nil {
 		op.removeFrameLocked(w.execution)
 		reusable := true
 		if w.native != nil {
-			reusable = w.native.Suspend()
+			reusable = w.native.SuspendKeepMemory()
 		}
 		w.execution.Quiesce()
 		cached = reusable && !s.closing && s.workspace == nil
@@ -371,6 +375,12 @@ func (s *Store) Collect() error {
 	return nil
 }
 func (s *Store) collectLocked(op *operation) {
+	if s.workspace != nil && s.workspace.native != nil {
+		s.workspace.native.UnbindMemory()
+	}
+	if op != nil && op.workspace != nil && op.workspace.native != nil {
+		op.workspace.native.UnbindMemory()
+	}
 	var roots []state.ReferenceValue
 	var active []*state.Instance
 	visit := func(t wasm.ValueType, v value.Value) {

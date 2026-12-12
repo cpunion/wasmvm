@@ -122,14 +122,26 @@ func (s *Store) TypeID(t module.FuncType) uint32 {
 // Host requests are returned by the interpreter to its driver. Guest calls do
 // not invoke Go callbacks or recurse through the Go stack inside dispatch.
 type Function struct {
-	Owner     *Store
-	Signature module.FuncType
-	TypeID    uint32
-	Instance  *Instance
-	Code      *slots.Function
-	Index     uint32
-	Host      any
+	Owner         *Store
+	Signature     module.FuncType
+	TypeID        uint32
+	Instance      *Instance
+	Code          *slots.Function
+	Index         uint32
+	Host          any
+	HasRefParams  bool
+	HasRefResults bool
 }
+
+func typesHaveReference(types []wasm.ValueType) bool {
+	for _, t := range types {
+		if t.IsReference() {
+			return true
+		}
+	}
+	return false
+}
+
 type Global struct {
 	OwnerInstance *Instance
 	Owner         *Store
@@ -192,7 +204,14 @@ func (s *Store) NewHost(t module.FuncType, host any, referenceType ...wasm.Value
 		return Extern{}, err
 	}
 	id := uint64(len(s.functions))
-	s.functions = append(s.functions, &Function{Owner: s, Signature: t, TypeID: typeID, Host: host})
+	s.functions = append(s.functions, &Function{
+		Owner:         s,
+		Signature:     t,
+		TypeID:        typeID,
+		Host:          host,
+		HasRefParams:  typesHaveReference(t.Params),
+		HasRefResults: typesHaveReference(t.Results),
+	})
 	s.usage.Functions++
 	return Extern{Owner: s, Kind: 0, Function: id}, nil
 }

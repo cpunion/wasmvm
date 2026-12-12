@@ -10,6 +10,7 @@ import (
 	"github.com/cpunion/wasmvm/internal/compiler/lower"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/internal/core/decode"
+	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/internal/core/validate"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
@@ -166,6 +167,45 @@ func TestIntegerProofCancellationDuringEachScan(t *testing.T) {
 		cancel()
 		if !errors.Is(err, context.Canceled) || probe.polls != 5 {
 			t.Fatal(kind, "proof ignored cancellation", probe.polls, err)
+		}
+	}
+}
+
+func TestIntegerFunctionsPerFunctionReachability(t *testing.T) {
+	// fn 0: pure integer leaf
+	// fn 1: pure integer calling fn 0 (stays integerOnly)
+	// fn 2: FP function
+	// fn 3: integer calling fn 2 (tainted via direct call)
+	// fn 4: integer calling fn 3 (transitively tainted)
+	// fn 5: integer with call_indirect (conservatively tainted in mixed module)
+	m := &slots.Module{Functions: []*slots.Function{
+		{Slots: []wasm.ValueType{wasm.I32}, Code: []slots.Instruction{{Op: 0x41}, {Op: slots.ControlBase + uint32(ir.Return)}}},
+		{Slots: []wasm.ValueType{wasm.I32}, Sources: []ir.Source{{Wasm: module.Instr{Op: 0x10, A: 1}}}, Code: []slots.Instruction{{Op: 0x10, Source: 0}}},
+		{Slots: []wasm.ValueType{wasm.F64}, Code: []slots.Instruction{{Op: 0x44}}},
+		{Slots: []wasm.ValueType{wasm.I32}, Sources: []ir.Source{{Wasm: module.Instr{Op: 0x10, A: 3}}}, Code: []slots.Instruction{{Op: 0x10, Source: 0}}},
+		{Slots: []wasm.ValueType{wasm.I32}, Sources: []ir.Source{{Wasm: module.Instr{Op: 0x12, A: 4}}}, Code: []slots.Instruction{{Op: 0x12, Source: 0}}},
+		{Slots: []wasm.ValueType{wasm.I32}, Sources: []ir.Source{{Wasm: module.Instr{Op: 0x11, A: 0}}}, Code: []slots.Instruction{{Op: 0x11, Source: 0}}},
+	}}
+	// With 1 imported function (first = 1): module funcs are indices 1..6.
+	allInt, perFunc, err := integerFunctions(context.Background(), m, 1, true)
+	if err != nil || allInt {
+		t.Fatalf("expected mixed module, got allInt=%v err=%v", allInt, err)
+	}
+	want := []bool{true, true, false, false, false, false}
+	for i, w := range want {
+		if perFunc[i] != w {
+			t.Fatalf("fn %d: got %v want %v (all=%v)", i, perFunc[i], w, perFunc)
+		}
+	}
+	// When unlinked, direct calls exit to Go, so fn 3/4/5 only check their own bodies.
+	allInt, perFunc, err = integerFunctions(context.Background(), m, 1, false)
+	if err != nil || allInt {
+		t.Fatalf("expected mixed unlinked module, got allInt=%v err=%v", allInt, err)
+	}
+	wantUnlinked := []bool{true, true, false, true, true, true}
+	for i, w := range wantUnlinked {
+		if perFunc[i] != w {
+			t.Fatalf("unlinked fn %d: got %v want %v", i, perFunc[i], w)
 		}
 	}
 }

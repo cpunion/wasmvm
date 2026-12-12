@@ -12,56 +12,122 @@ import (
 // environment policy. Keep the entire image conservative, including cold and
 // unreachable code. Floating-point, saturating SIMD (which writes FPSR.QC on
 // ARM64), relaxed SIMD, and unknown/new operations retain the full transition.
-func integerModule(ctx context.Context, m *slots.Module) (bool, error) {
+// integerFunction reports whether a single function body contains only integer
+// types and strictly non-FP, non-saturating opcodes, plus whether it executes
+// any indirect call (0x11/0x13/0x14/0x15) that could reach arbitrary targets.
+func integerFunction(ctx context.Context, f *slots.Function) (intOnly, hasIndirect bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, false, err
 	}
-	if m == nil {
-		return false, nil
+	if f == nil {
+		return false, false, nil
 	}
-	for _, f := range m.Functions {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if f == nil {
-			return false, nil
-		}
-		for _, types := range [][]wasm.ValueType{f.Slots, f.Signature.Params, f.Signature.Results} {
-			for i, typ := range types {
-				if i%256 == 0 {
-					if err := ctx.Err(); err != nil {
-						return false, err
-					}
-				}
-				if typ == wasm.F32 || typ == wasm.F64 {
-					return false, nil
-				}
-			}
-		}
-		for i, in := range f.Code {
+	for _, types := range [][]wasm.ValueType{f.Slots, f.Signature.Params, f.Signature.Results} {
+		for i, typ := range types {
 			if i%256 == 0 {
 				if err := ctx.Err(); err != nil {
-					return false, err
+					return false, false, err
 				}
 			}
-			switch op := in.Op; {
-			case op <= 5, op == 8 || op == 10, op >= 0x0b && op <= 0x15,
-				op >= 0x1a && op <= 0x1c, op >= 0x20 && op <= 0x29,
-				op >= 0x2c && op <= 0x37, op >= 0x3a && op <= 0x42,
-				op >= 0x45 && op <= 0x5a, op >= 0x67 && op <= 0x8a,
-				op == 0xa7 || op == 0xac || op == 0xad, op >= 0xc0 && op <= 0xc4,
-				op >= 0xd0 && op <= 0xd6,
-				op >= 0xfb0000 && op <= 0xfb001e,
-				op >= 0xfc0008 && op <= 0xfc0011,
-				integerVectorOpcode(op),
-				op >= 0xfe0000 && op <= 0xfe0003, op >= 0xfe0010 && op <= 0xfe004e,
-				op >= slots.ControlBase && op <= slots.ControlBase+uint32(ir.IfNull):
-			default:
-				return false, nil
+			if typ == wasm.F32 || typ == wasm.F64 {
+				return false, false, nil
 			}
 		}
 	}
-	return true, ctx.Err()
+	for i, in := range f.Code {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, false, err
+			}
+		}
+		switch op := in.Op; {
+		case op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15:
+			hasIndirect = true
+		case op <= 5, op == 8 || op == 10, op >= 0x0b && op <= 0x15,
+			op >= 0x1a && op <= 0x1c, op >= 0x20 && op <= 0x29,
+			op >= 0x2c && op <= 0x37, op >= 0x3a && op <= 0x42,
+			op >= 0x45 && op <= 0x5a, op >= 0x67 && op <= 0x8a,
+			op == 0xa7 || op == 0xac || op == 0xad, op >= 0xc0 && op <= 0xc4,
+			op >= 0xd0 && op <= 0xd6,
+			op >= 0xfb0000 && op <= 0xfb001e,
+			op >= 0xfc0008 && op <= 0xfc0011,
+			integerVectorOpcode(op),
+			op >= 0xfe0000 && op <= 0xfe0003, op >= 0xfe0010 && op <= 0xfe004e,
+			op >= slots.ControlBase && op <= slots.ControlBase+uint32(ir.IfNull):
+		default:
+			return false, false, nil
+		}
+	}
+	return true, hasIndirect, nil
+}
+
+// integerFunctions computes whole-module and per-function conservative
+// integer-only classification. In a linked module, a function is integer-only
+// only if neither it nor any transitively reachable linked callee can touch
+// FP/saturating-SIMD state; indirect calls are treated conservatively whenever
+// any function in the module uses FP.
+func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked bool) (bool, []bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	if m == nil {
+		return false, nil, nil
+	}
+	n := len(m.Functions)
+	perFunc := make([]bool, n)
+	hasIndirect := make([]bool, n)
+	allInt := true
+	for i, f := range m.Functions {
+		ok, ind, err := integerFunction(ctx, f)
+		if err != nil {
+			return false, nil, err
+		}
+		perFunc[i] = ok
+		hasIndirect[i] = ind
+		if !ok {
+			allInt = false
+		}
+	}
+	if allInt || !linked {
+		return allInt, perFunc, ctx.Err()
+	}
+	// Build reverse direct-call edges and propagate non-integer taint backward.
+	rev := make([][]int, n)
+	var queue []int
+	for i, f := range m.Functions {
+		if hasIndirect[i] {
+			perFunc[i] = false
+		}
+		if !perFunc[i] {
+			queue = append(queue, i)
+			continue
+		}
+		for _, in := range f.Code {
+			if in.Op == 0x10 || in.Op == 0x12 {
+				target := f.Sources[in.Source].Wasm.A
+				if target >= first && int(target-first) < n {
+					tIdx := int(target - first)
+					rev[tIdx] = append(rev[tIdx], i)
+				}
+			}
+		}
+	}
+	for len(queue) != 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, caller := range rev[cur] {
+			if perFunc[caller] {
+				perFunc[caller] = false
+				queue = append(queue, caller)
+			}
+		}
+	}
+	return false, perFunc, ctx.Err()
+}
+
+func integerModule(ctx context.Context, m *slots.Module) (bool, error) {
+	allInt, _, err := integerFunctions(ctx, m, 0, false)
+	return allInt, err
 }
 
 // integerVectorOpcode reports whether op is a strictly non-FP, non-saturating
