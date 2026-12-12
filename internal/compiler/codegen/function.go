@@ -657,6 +657,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 		case op == 0x12 || op == 0x13 || op == 0x15:
 			out.Calls++
+			if op == 0x12 && e.linkedTailCall(pc, config.LinkedCallees[src.Wasm.A]) {
+				continue
+			}
 			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
 			// Tail calls discard this continuation in the common frame driver.
 			e.leave(nativeabi.Call, uint64(pc), uint64(pc))

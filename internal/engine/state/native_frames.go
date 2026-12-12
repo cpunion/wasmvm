@@ -7,10 +7,11 @@ import "github.com/cpunion/wasmvm/internal/engine/value"
 // identifies the already charged instruction whose runtime effect is pending.
 // These are host-side descriptions, never records passed through the C ABI.
 type NativeFrame struct {
-	Function *Function
-	Base     int
-	PC       uint32
-	CallPC   uint32
+	Function  *Function
+	Base      int
+	PC        uint32
+	CallPC    uint32
+	TailChild bool
 }
 
 // NativeFrames is borrowed by a native backend for one synchronous run. Inputs

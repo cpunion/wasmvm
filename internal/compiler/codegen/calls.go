@@ -325,6 +325,128 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 	return true
 }
 
+// linkedTailCall replaces the active private child frame in place without
+// changing call depth or returning to the Go driver. Root frames (callTop==0)
+// and large/metered frames fall back to the common runtime boundary so
+// adoptNativeFrames keeps its root identity invariant.
+func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
+	if !e.unmetered || !e.frameRegisters || callee == nil {
+		return false
+	}
+	in := e.f.Code[pc]
+	count := in.Count
+	if int(count) != len(callee.Signature.Params) || int(count) > len(callee.Slots) ||
+		count > 8 || uint64(in.Extra)+uint64(count) > uint64(len(e.f.Args)) ||
+		uint32(len(callee.Slots))-count >= 256 {
+		return false
+	}
+	a := e.a
+	fallback := a.label()
+	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
+	e.callTest(2)
+	e.branch(fallback, "eq")
+	e.callTest(callTop)
+	e.branch(fallback, "eq")
+	e.callStateLoad(0, nativeabi.UsedOffset)
+	e.callConst(1, uint64(len(callee.Slots))*16)
+	e.callAdd(0, 0, 1)
+	e.callLoad(1, e.callReg(2), nativeabi.CallSlotsOffset)
+	e.callCompare(1, 0)
+	e.branch(fallback, "lo")
+	if !e.nativeCallLimits {
+		e.callLoad(1, e.callContext(), uint32(nativeabi.CapacityOffset))
+		e.callCompare(1, 0)
+		e.branch(fallback, "lo")
+	}
+	e.callCancelled(fallback)
+	e.spillRegisters()
+	e.callMeta(true)
+	// Mark the surviving parent record as having a tail-replaced child so frame
+	// adoption validates result compatibility rather than the original target.
+	e.callMemory(0, e.callReg(3), nativeabi.CallPCOffset, false, true)
+	e.callConst(1, 1<<31)
+	e.callOr(0, 1)
+	e.callMemory(0, e.callReg(3), nativeabi.CallPCOffset, true, true)
+	args := e.f.Args[in.Extra : in.Extra+count]
+	e.tailMoveArgs(args)
+	e.registerMove(e.callReg(4), e.callFrame(), true)
+	e.callZero(uint32(len(callee.Slots)), count, fallback)
+	for i := 0; i < len(args) && i < 2; i++ {
+		if carrier, ok := e.callArgumentRegister(len(args), i, callee.Signature.Params[i]); ok {
+			e.callLoad(carrier, e.callFrame(), uint32(i)*16)
+		}
+	}
+	target := e.f.Sources[in.Source].Wasm.A
+	if e.nativeFunction == 0 {
+		e.contextConst(nativeabi.FunctionOffset, uint64(target))
+	}
+	e.callEntryFrame(0)
+	jump := a.label()
+	a.mark(jump)
+	a.branch(e.start, false, 0)
+	e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, target})
+	a.mark(fallback)
+	e.contextConst(nativeabi.SourceOffset, e.f.Sources[in.Source].Wasm.Offset)
+	e.leave(nativeabi.Call, uint64(pc), uint64(pc))
+	return true
+}
+
+// Move up to 8 16-byte arguments into slots 0..len(args)-1 of the current frame
+// in place. Acyclic destinations copy first; any remaining subset is a disjoint
+// union of cycles broken with work registers 5 and 6 before callZero.
+func (e *functionEmitter) tailMoveArgs(args []slots.Slot) {
+	var done [8]bool
+	for i, src := range args {
+		if uint32(src) == uint32(i) {
+			done[i] = true
+		}
+	}
+	for {
+		progressed := false
+		for dst, src := range args {
+			if done[dst] {
+				continue
+			}
+			blocked := false
+			for other, otherSrc := range args {
+				if !done[other] && other != dst && uint32(otherSrc) == uint32(dst) {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				continue
+			}
+			e.callPair(0, 1, e.callFrame(), uint32(src)*16, false)
+			e.callPair(0, 1, e.callFrame(), uint32(dst)*16, true)
+			done[dst] = true
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	for start := range args {
+		if done[start] {
+			continue
+		}
+		e.callPair(5, 6, e.callFrame(), uint32(start)*16, false)
+		cur := start
+		for {
+			next := int(args[cur])
+			if next == start {
+				e.callPair(5, 6, e.callFrame(), uint32(cur)*16, true)
+				done[cur] = true
+				break
+			}
+			e.callPair(0, 1, e.callFrame(), uint32(next)*16, false)
+			e.callPair(0, 1, e.callFrame(), uint32(cur)*16, true)
+			done[cur] = true
+			cur = next
+		}
+	}
+}
+
 func (e *functionEmitter) linkedReturn(pc int) {
 	a := e.a
 	fallback, cancelled, sources := a.label(), a.label(), a.label()

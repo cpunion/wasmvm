@@ -573,6 +573,9 @@ func constantScratch(compiled *slots.Module, local []value.Value) []value.Value 
 func (s *Store) FunctionSubtype(actual, expected uint32) bool {
 	return s.registry.FunctionSubtype(actual, expected)
 }
+func (s *Store) FunctionResultsCompatible(actual, expected uint32) bool {
+	return s.registry.FunctionResultsCompatible(actual, expected)
+}
 func (s *Store) ReferenceSubtype(actual, expected wasm.ValueType) bool {
 	return s.registry.Subtype(actual, expected)
 }

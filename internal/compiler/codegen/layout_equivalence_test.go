@@ -25,7 +25,7 @@ func TestBitmapLayoutMatchesIndependentSearchRelocations(t *testing.T) {
 			} else {
 				a.compareBranch(target, byte(state>>16)%29, state&2 != 0, state&4 != 0)
 			}
-			a.addresses = append(a.addresses, addressRelocation{len(a.code), target})
+			a.addresses = append(a.addresses, addressRelocation{position: len(a.code), label: target})
 			a.word(0)
 			a.tables = append(a.tables, tableRelocation{len(a.code), target, labels[0]})
 			a.word(0)

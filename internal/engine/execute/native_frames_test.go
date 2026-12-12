@@ -278,3 +278,71 @@ func TestNativeFrameBatchRejectsInvalidTransfersBeforeMutation(t *testing.T) {
 		t.Fatal("accepted transfer without a live root", err)
 	}
 }
+
+func TestNativeFrameTailChildValidation(t *testing.T) {
+	s := state.New(state.DefaultLimits())
+	defer s.Close()
+	tI32 := module.FuncType{Results: []wasm.ValueType{wasm.I32}}
+	tI32FromI64 := module.FuncType{Params: []wasm.ValueType{wasm.I64}, Results: []wasm.ValueType{wasm.I32}}
+	tI64 := module.FuncType{Results: []wasm.ValueType{wasm.I64}}
+	in := instance(t, s, &module.Module{
+		Types:  []module.FuncType{tI32, tI32FromI64, tI64},
+		Tables: []module.TableType{{Element: wasm.FuncRef, Limits: module.Limits{Min: 1}}},
+		Functions: []module.Function{
+			{Type: 0, Body: module.Expr{{Op: 0x10, A: 1}, {Op: 0xb}}},
+			{Type: 0, Body: module.Expr{{Op: 0x41, Bits: 1}, {Op: 0xb}}},
+			{Type: 1, Body: module.Expr{{Op: 0x41, Bits: 2}, {Op: 0xb}}},
+			{Type: 2, Body: module.Expr{{Op: 0x42, Bits: 3}, {Op: 0xb}}},
+			{Type: 0, Body: module.Expr{{Op: 0x41}, {Op: 0x11, A: 0}, {Op: 0xb}}},
+		},
+	}, nil)
+	rootDirect, _ := s.Function(in.Functions[0])
+	rootIndirect, _ := s.Function(in.Functions[4])
+	compat, _ := s.Function(in.Functions[2])
+	incompat, _ := s.Function(in.Functions[3])
+
+	for _, tc := range []struct {
+		name      string
+		root      *state.Function
+		child     *state.Function
+		tailChild bool
+		wantErr   bool
+	}{
+		{"direct-tail-compatible", rootDirect, compat, true, false},
+		{"direct-nontail-mismatch", rootDirect, compat, false, true},
+		{"direct-tail-incompatible-results", rootDirect, incompat, true, true},
+		{"indirect-tail-compatible", rootIndirect, compat, true, false},
+		{"indirect-tail-incompatible-results", rootIndirect, incompat, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(s, nil, Config{Limits: DefaultLimits()})
+			defer e.Close()
+			if err := e.Start(tc.root.Instance.Functions[tc.root.Index], nil); err != nil {
+				t.Fatal(err)
+			}
+			callPC := uint32(0)
+			for i, inst := range tc.root.Code.Code {
+				if inst.Op == 0x10 || inst.Op == 0x11 {
+					callPC = uint32(i)
+					break
+				}
+			}
+			base := len(tc.root.Code.Slots)
+			batch := state.NativeFrames{
+				PC: 0,
+				Frames: []state.NativeFrame{
+					{Function: tc.root, PC: callPC + 1, CallPC: callPC, TailChild: tc.tailChild},
+					{Function: tc.child, Base: base},
+				},
+				Values: make([]value.Value, base+len(tc.child.Code.Slots)),
+			}
+			err := e.adoptNativeFrames(&batch)
+			if tc.wantErr && !errors.Is(err, wasm.ErrInvalid) {
+				t.Fatalf("expected ErrInvalid, got %v", err)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

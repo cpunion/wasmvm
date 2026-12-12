@@ -15,7 +15,7 @@ func TestCompactedRelocationsAndExactLimit(t *testing.T) {
 		start, target, base := a.label(), a.label(), a.label()
 		a.mark(start)
 		a.branch(target, true, 10)
-		a.addresses = append(a.addresses, addressRelocation{len(a.code), target})
+		a.addresses = append(a.addresses, addressRelocation{position: len(a.code), label: target})
 		a.word(0)
 		a.mark(base)
 		a.tables = append(a.tables, tableRelocation{len(a.code), target, base})
@@ -101,6 +101,58 @@ func TestCompactionRejectsInvalidLabels(t *testing.T) {
 		}
 		if _, err := a.finish(); !errors.Is(err, wasm.ErrInvalid) {
 			t.Fatal(kind, err)
+		}
+	}
+}
+
+func TestCompactionLongAddressRelocation(t *testing.T) {
+	decodeAddr := func(code []byte, pos int) (int64, int) {
+		adr := binary.LittleEndian.Uint32(code[pos:])
+		imm := (adr >> 29 & 3) | (adr>>5&0x7ffff)<<2
+		delta := int64(int32(imm<<11) >> 11)
+		words := 1
+		for off := pos + 4; off < len(code); off += 4 {
+			w := binary.LittleEndian.Uint32(code[off:])
+			if w&0xffc003ff == 0x914001ad {
+				delta += int64((w>>10)&0xfff) << 12
+				words++
+			} else if w&0xffc003ff == 0xd14001ad {
+				delta -= int64((w>>10)&0xfff) << 12
+				words++
+			} else {
+				break
+			}
+		}
+		return int64(pos) + delta, words
+	}
+	for _, forward := range []bool{true, false} {
+		a := assembler{arch: "arm64", longBranches: true, compactBranches: true}
+		target := a.label()
+		if !forward {
+			a.mark(target)
+			a.word(0xd65f03c0)
+			a.bytes(make([]byte, (1<<20)+1024)...)
+		}
+		pos := len(a.code)
+		a.addresses = append(a.addresses, addressRelocation{position: pos, label: target, extra: 4})
+		for range 5 {
+			a.word(0xd503201f)
+		}
+		a.word(0xd65f03c0)
+		if forward {
+			a.bytes(make([]byte, (1<<20)+1024)...)
+			a.mark(target)
+			a.word(0xd65f03c0)
+		}
+		code, err := a.finish()
+		if err != nil {
+			t.Fatal(forward, err)
+		}
+		refPos := a.addresses[0].position
+		got, words := decodeAddr(code, refPos)
+		want := int64(a.labels[target] - 1)
+		if got != want || words != 2 {
+			t.Fatalf("forward=%v got=%d want=%d words=%d", forward, got, want, words)
 		}
 	}
 }

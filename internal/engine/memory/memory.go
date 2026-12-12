@@ -95,7 +95,15 @@ func newMemory(declared module.Limits, quota uint32, offheap bool) (*Memory, err
 		if declared.Shared {
 			m.owner, err = native.NewSharedMemory(declared.Min*pageSize, maximum*pageSize)
 		} else {
-			m.owner, err = native.NewMemory(declared.Min*pageSize, maximum*pageSize)
+			maxBytes := maximum * pageSize
+			// Reserve virtual address space for bounded private memories so
+			// memory.grow commits new zero pages in place without O(N^2) copies.
+			if maxBytes <= 4<<30 {
+				m.owner, err = native.NewStableMemory(declared.Min*pageSize, maxBytes)
+			}
+			if m.owner == nil {
+				m.owner, err = native.NewMemory(declared.Min*pageSize, maxBytes)
+			}
 		}
 		if err != nil {
 			return nil, err
