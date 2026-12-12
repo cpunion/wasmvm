@@ -154,7 +154,7 @@ func (e *functionEmitter) callZeroDynamic(parameters uint32, cancelled int) {
 	e.callCompare(3, 0)
 	e.branch(tail, "lo")
 	e.a.mark(loop)
-	e.callZeroChunk(256)
+	e.callZeroChunk(256, true)
 	e.callCancelled(cancelled)
 	e.callAdvance(3, -256)
 	e.callConst(0, 256)
@@ -248,13 +248,28 @@ func (e *functionEmitter) callJump(n byte) {
 		e.a.word(0xd61f0000 | uint32(r)<<5)
 	}
 }
+func (e *functionEmitter) fastCallRecord() bool {
+	return e.a.arch == "arm64" && e.unmetered && e.frameRegisters
+}
+func (e *functionEmitter) callRecordOffset(off uint32) uint32 {
+	if e.fastCallRecord() {
+		return off + nativeabi.CallHeaderBytes
+	}
+	return off
+}
 func (e *functionEmitter) callMeta(parent, haveView bool) {
 	if !haveView {
 		e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
 	}
-	e.callTopLoad(0)
+	if parent && e.frameRegisters && e.a.arch == "arm64" {
+		e.a.word(0xd1000400 | uint32(e.callReg(callTop))<<5 | uint32(e.callReg(0))) // sub x9, x26, #1
+	} else {
+		e.callTopLoad(0)
+		if parent {
+			e.callAdvance(0, -1)
+		}
+	}
 	if parent {
-		e.callAdvance(0, -1)
 		// Only pops can lower the changed suffix. A later push is already
 		// covered by that suffix or the active frame at entry.
 		unchanged := e.a.label()
@@ -272,7 +287,9 @@ func (e *functionEmitter) callMeta(parent, haveView bool) {
 		index, base, dst := uint32(e.callReg(0)), uint32(e.callReg(2)), uint32(e.callReg(3))
 		e.a.word(0x8b000000 | index<<16 | 1<<10 | index<<5 | index)
 		e.a.word(0x8b000000 | index<<16 | 3<<10 | base<<5 | dst)
-		e.callAdvance(3, nativeabi.CallHeaderBytes)
+		if !e.fastCallRecord() {
+			e.callAdvance(3, nativeabi.CallHeaderBytes)
+		}
 	}
 }
 func (e *functionEmitter) callCancelled(label int) {
@@ -293,6 +310,14 @@ func (e *functionEmitter) callZero(slots, parameters uint32, cancelled int) {
 	if slots == 0 {
 		return
 	}
+	if e.a.arch == "arm64" && slots <= 4 && (uint64(parameters)+uint64(slots))*16 <= 512 {
+		base := uint32(e.callReg(4)) << 5
+		for i := uint32(0); i < slots; i++ {
+			off := (parameters + i) * 16
+			e.a.word(0xa9007c1f | (off/8)<<15 | base) // stp xzr, xzr, [x15, #off]
+		}
+		return
+	}
 	e.callZeroCursor(parameters)
 	chunks, tail := slots/256, slots%256
 	counter := byte(7)
@@ -304,14 +329,14 @@ func (e *functionEmitter) callZero(slots, parameters uint32, cancelled int) {
 		e.callConst(counter, uint64(chunks))
 		loop := e.a.label()
 		e.a.mark(loop)
-		e.callZeroChunk(256)
+		e.callZeroChunk(256, true)
 		e.callCancelled(cancelled)
 		e.callAdvance(counter, -1)
 		e.callTest(counter)
 		e.branch(loop, "ne")
 	}
 	if tail != 0 {
-		e.callZeroChunk(tail)
+		e.callZeroChunk(tail, false)
 	}
 }
 
@@ -329,7 +354,7 @@ func (e *functionEmitter) callZeroCursor(parameters uint32) {
 
 // Clear a bounded constant span and advance work cursor 6. On amd64 work
 // register 7 retains the context while REP STOSQ temporarily uses RDI.
-func (e *functionEmitter) callZeroChunk(n uint32) {
+func (e *functionEmitter) callZeroChunk(n uint32, advance bool) {
 	if e.a.arch == "amd64" {
 		e.registerMove(7, e.callReg(6), true)
 		e.a.xconst(1, uint64(n)*2)
@@ -356,7 +381,7 @@ func (e *functionEmitter) callZeroChunk(n uint32) {
 	if remaining%2 != 0 {
 		e.a.word(0x3d800000 | (remaining-1)<<10 | uint32(e.callReg(6))<<5) // str q0,[cursor,#slot*16]
 	}
-	if remaining != 0 {
+	if advance && remaining != 0 {
 		e.callAdvance(6, int(remaining)*16)
 	}
 }

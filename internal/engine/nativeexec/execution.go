@@ -329,10 +329,22 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 		}
 	}
 	if module.linked && e.callEnabled {
-		var err error
-		s.Payload[1], err = e.prepareCalls(maxSlots, maxFrames)
-		if err != nil {
-			return 0, fuel, err
+		callSlots, callFrames := maxSlots, maxFrames
+		enabled := true
+		if !e.metered && (module.maxInlineSlots != 0 || module.maxInlineFrames != 0) {
+			if callSlots > uint64(module.maxInlineSlots) && callFrames > uint64(module.maxInlineFrames) {
+				callSlots -= uint64(module.maxInlineSlots)
+				callFrames -= uint64(module.maxInlineFrames)
+			} else {
+				enabled = false
+			}
+		}
+		if enabled {
+			var err error
+			s.Payload[1], err = e.prepareCalls(callSlots, callFrames)
+			if err != nil {
+				return 0, fuel, err
+			}
 		}
 	}
 	instance := fn.Instance

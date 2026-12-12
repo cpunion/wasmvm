@@ -271,3 +271,106 @@ func TestGuardedMemoryVectorLoadsAndStores(t *testing.T) {
 		code.Close()
 	}
 }
+
+func TestGuardedLeafInlineLoadAndHardwareTrap(t *testing.T) {
+	if !native.GuardPagesSupported() {
+		t.Skip("guard pages unsupported")
+	}
+	arch := runtime.GOARCH
+	// Helper: ((a ^ b) & 0xff) << 1 -> i32.load16_u offset=0x100
+	sig := module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}
+	calleeMod := functionFixture(sig, 0, module.Expr{
+		{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x73},
+		{Op: 0x41, Bits: 0xff}, {Op: 0x71},
+		{Op: 0x41, Bits: 1}, {Op: 0x74},
+		{Op: 0x2f, A: 1, B: 0x100},
+		{Op: 0x0b},
+	})
+	calleeMod.Memories = []module.Limits{{Min: 1, Max: 1, HasMax: true}}
+	callee := functionModule(t, calleeMod).Functions[0]
+	if !CanExpandGuardedLeaf(callee, nil) || CanExpandLeaf(callee, nil) {
+		t.Fatalf("expected guarded-only leaf candidate: pure=%v guarded=%v", CanExpandLeaf(callee, nil), CanExpandGuardedLeaf(callee, nil))
+	}
+	// Also test an OOB-capable helper: i32.load(a + 0)
+	oobCalleeMod := functionFixture(sig, 0, module.Expr{
+		{Op: 0x20, A: 0}, {Op: 0x28, A: 2, B: 0}, {Op: 0x0b},
+	})
+	oobCalleeMod.Memories = []module.Limits{{Min: 1, Max: 1, HasMax: true}}
+	oobCallee := functionModule(t, oobCalleeMod).Functions[0]
+
+	callerMod := &module.Module{
+		Types: []module.FuncType{sig},
+		Functions: []module.Function{
+			{Type: 0, Body: module.Expr{
+				{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x10, A: 1},
+				{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x10, A: 2},
+				{Op: 0x6a}, {Op: 0x41, Bits: 0}, {Op: 0x28, A: 2, B: 0},
+				{Op: 0x6a}, {Op: 0x0b},
+			}},
+			{Type: 0, Body: calleeMod.Functions[0].Body},
+			{Type: 0, Body: oobCalleeMod.Functions[0].Body},
+		},
+		Memories: []module.Limits{{Min: 1, Max: 1, HasMax: true}},
+	}
+	caller := functionModule(t, callerMod).Functions[0]
+	compiled, err := CompileFunctionWithConfig(arch, caller, DefaultLimits(), Config{
+		Unmetered:          true,
+		GuardedMemory:      true,
+		MemoryCount:        1,
+		MemoryMinimumPages: 1,
+		DirectCallees:      map[uint32]*slots.Function{1: callee, 2: oobCallee},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compiled.InlinedCalls != 2 || len(compiled.TrapSites) < 3 {
+		t.Fatalf("expected 2 guarded leaf inlines with trap sites: inlined=%d traps=%d", compiled.InlinedCalls, len(compiled.TrapSites))
+	}
+	code, err := native.PublishTrapped(compiled.Entry.Code, []uint32{0}, compiled.TrapSites, DefaultLimits().MaxCodeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer code.Close()
+	lease, err := code.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	mem, err := native.NewGuardedMemory(65536, 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	raw := make([]byte, 512)
+	binary.LittleEndian.PutUint32(raw[0:], 1000)
+	binary.LittleEndian.PutUint32(raw[4:], 250)
+	binary.LittleEndian.PutUint16(raw[0x100+(4^3)*2:], 777)
+	if err := mem.Write(0, raw); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := native.NewContext(uint64(len(caller.Slots))*16, uint64(len(caller.Slots))*16, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	if err := ctx.BindMemory(mem); err != nil {
+		t.Fatal(err)
+	}
+	writeSlot(t, ctx, 0, 0, value.Value{Lo: 4})
+	writeSlot(t, ctx, 0, 1, value.Value{Lo: 3})
+	st, exit, err := ctx.Run(lease, 0, native.State{Depth: 1})
+	if err != nil || exit != native.Return {
+		t.Fatalf("in-bounds exit=%v err=%v", exit, err)
+	}
+	retSlot := caller.Args[caller.Code[st.Payload[0]].Extra]
+	if got := readSlot(t, ctx, 0, retSlot); uint32(got.Lo) != 1000+250+777 {
+		t.Fatalf("got %d want %d", uint32(got.Lo), 1000+250+777)
+	}
+	// Out-of-bounds inside the second inlined helper must hardware-trap cleanly.
+	writeSlot(t, ctx, 0, 0, value.Value{Lo: 65536})
+	writeSlot(t, ctx, 0, 1, value.Value{Lo: 3})
+	st, exit, err = ctx.Run(lease, 0, native.State{Depth: 1})
+	if err != nil || exit != native.Trap || wasm.TrapCode(st.Payload[0]) != wasm.TrapMemoryBounds {
+		t.Fatalf("expected TrapMemoryBounds from inlined guarded load, got exit=%v payload=%d err=%v", exit, st.Payload[0], err)
+	}
+}

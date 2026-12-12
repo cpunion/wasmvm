@@ -20,16 +20,20 @@ import (
 )
 
 type Module struct {
-	code    *native.Code
-	entries []functionEntries
-	first   uint32
-	linked  bool
+	code            *native.Code
+	entries         []functionEntries
+	first           uint32
+	linked          bool
+	maxInlineSlots  uint32
+	maxInlineFrames uint32
 }
 type Lease struct {
-	code    *native.Lease
-	entries []functionEntries
-	first   uint32
-	linked  bool
+	code            *native.Lease
+	entries         []functionEntries
+	first           uint32
+	linked          bool
+	maxInlineSlots  uint32
+	maxInlineFrames uint32
 }
 
 type functionEntries struct {
@@ -218,6 +222,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				if len(bySignature[key]) < 4 {
 					bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
 				}
+			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
+				leafCandidates[importedFunctions+uint32(i)] = true
 			}
 		}
 		indirect = map[uint32][]uint32{}
@@ -323,6 +329,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				indexes.expanded, indexes.inlineSlots, indexes.hasExpansion = index, body.InlineSlots, true
 				indexes.inlineFrames = body.InlineFrames
 				indexes.usesRuntimeData = body.UsesRuntimeData
+				out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
+				out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
 			}
 			indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
 			usesMemory = usesMemory || body.UsesMemory
@@ -330,7 +338,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			for _, site := range body.DispatchRelocations {
 				dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
 			}
-			if tier != 2 && out.linked {
+			if out.linked && (tier != 2 || policy == 0) {
 				targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
 			}
 			for _, relocation := range body.CallRelocations {
@@ -385,6 +393,24 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			out.entries[f] = entry
 		}
 	}
+	if out.linked && out.maxInlineFrames != 0 {
+		anyRuntimeData := false
+		for _, entry := range out.entries {
+			if entry.hasExpansion && entry.usesRuntimeData {
+				anyRuntimeData = true
+				break
+			}
+		}
+		if anyRuntimeData {
+			for f, entry := range out.entries {
+				entry.directRuntimeData = true
+				if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
+					entry.globals = linkedGlobals
+				}
+				out.entries[f] = entry
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -413,7 +439,13 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	return out, nil
 }
 func (m *Module) Acquire() (*Lease, error) {
-	l := &Lease{entries: m.entries, linked: m.linked, first: m.first}
+	l := &Lease{
+		entries:         m.entries,
+		linked:          m.linked,
+		first:           m.first,
+		maxInlineSlots:  m.maxInlineSlots,
+		maxInlineFrames: m.maxInlineFrames,
+	}
 	if m.code != nil {
 		var err error
 		l.code, err = m.code.Acquire()
