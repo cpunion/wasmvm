@@ -299,7 +299,12 @@ func TestLoopComparisonImmediateBoundaries(t *testing.T) {
 				// cmp r64,imm32 and the optional ARM64 imm12 shift by 12.
 				want := !wide || value <= 0x7fffffff || value >= 0xffffffff80000000
 				if arch == "arm64" {
-					want = value <= 4095 || value%4096 == 0 && value/4096 <= 4095
+					neg := -value
+					if !wide {
+						neg = uint64(uint32(neg))
+					}
+					want = value <= 4095 || value%4096 == 0 && value/4096 <= 4095 ||
+						neg <= 4095 || neg%4096 == 0 && neg/4096 <= 4095
 				}
 				if (c.DeferredPredicateLiterals == 1) != want {
 					t.Fatal(arch, wide, bits, "immediate boundary", c.DeferredPredicateLiterals, want)

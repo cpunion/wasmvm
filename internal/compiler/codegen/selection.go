@@ -39,7 +39,9 @@ func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (in
 		}
 		if pc > start {
 			prev := e.f.Code[pc-1]
-			if (prev.Op == 0x41 || prev.Op == 0x42) && prev.Dst == in.B && in.B != slots.NoSlot && e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[prev.Source].Wasm.Bits) {
+			if (prev.Op == 0x41 || prev.Op == 0x42) && prev.Dst == in.B && in.B != slots.NoSlot &&
+				(e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[prev.Source].Wasm.Bits) ||
+					e.frameImmediate(in.Op, in.Dst, in.A, e.f.Sources[prev.Source].Wasm.Bits)) {
 				return pc, true
 			}
 		}

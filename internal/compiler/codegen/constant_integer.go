@@ -32,7 +32,10 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	if (e.a.arch != "arm64" || constant.Dst != original) && constant.Dst != in.Dst && !e.overwrittenBeforeExit(pc+2, constant.Dst) {
 		e.literal(constant)
 	}
+	skip := end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
+	e.skipCompareResult = skip
 	e.registerImmediate(in.Op, in.Dst, in.A, bits)
+	e.skipCompareResult = false
 	if end != pc+1 {
 		if !e.overwrittenBeforeExit(end+1, original) {
 			e.move(original, in.Dst)

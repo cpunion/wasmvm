@@ -516,10 +516,15 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		// Keep the original PC as a generic cold entry for branches/resumption.
 		if regions[pc].heap == nil && unmetered && pc > 0 && pc%256 != 0 {
 			previous := f.Code[pc-1]
-			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot &&
-				e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) {
-				independentEntries = append(independentEntries, pc)
-				continue
+			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot {
+				e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
+				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) ||
+					e.frameImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits)
+				e.skipCompareResult = false
+				if ok {
+					independentEntries = append(independentEntries, pc)
+					continue
+				}
 			}
 		}
 		if e.compareBranchFallthrough(pc, pcs) {
@@ -604,7 +609,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		case module.IsWideArithmetic(op):
 			e.wideArithmetic(in)
 		case plainOpcode(op):
+			e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
 			e.plain(in, false)
+			e.skipCompareResult = false
 		case (op == 0x23 || op == 0x24) && e.globalInstruction(in, config):
 			out.NativeGlobals++
 		case (op == 0x25 || op == 0x26 || op == 0xd2) && e.referenceInstruction(in, config):

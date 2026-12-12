@@ -116,15 +116,19 @@ func TestFrameIntegerResidencyAliasesAndCompleteWords(t *testing.T) {
 }
 
 func TestFrameIntegerRejectsWithoutEmission(t *testing.T) {
-	for _, mode := range []string{"metered", "arm64", "divide", "shift", "no-input", "float", "vector"} {
+	for _, mode := range []string{"metered", "arm64-divide", "arm64-float", "divide", "shift", "no-input", "float", "vector"} {
 		a := assembler{arch: "amd64"}
 		e := functionEmitter{a: &a, unmetered: true, registers: map[slots.Slot]byte{0: 3}}
 		op, left := uint32(0x6a), slots.Slot(0)
 		switch mode {
 		case "metered":
 			e.unmetered = false
-		case "arm64":
+		case "arm64-divide":
 			a.arch = "arm64"
+			op = 0x6d
+		case "arm64-float":
+			a.arch = "arm64"
+			e.floatRegisters = map[slots.Slot]byte{1: 3}
 		case "divide":
 			op = 0x6d
 		case "shift":

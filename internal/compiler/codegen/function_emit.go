@@ -97,6 +97,7 @@ type functionEmitter struct {
 	linkedDispatch                                               int
 	dispatchRelocations                                          []int
 	hasLinkedDispatch                                            bool
+	skipCompareResult                                            bool
 }
 
 type memoryFallback struct {
@@ -137,7 +138,9 @@ func (e *functionEmitter) integer(in slots.Instruction) {
 		e.contextConst(nativeabi.SourceOffset, uint64(e.f.Sources[in.Source].Wasm.Offset))
 	}
 	e.slotLoad(in.A, 0, false, wide)
-	e.slotLoad(in.B, 1, false, wide)
+	if in.B != slots.NoSlot {
+		e.slotLoad(in.B, 1, false, wide)
+	}
 	zero, overflow := e.zero, e.overflow
 	if e.allocationPlans != nil && (op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82) {
 		source := uint64(e.f.Sources[in.Source].Wasm.Offset)
@@ -345,16 +348,38 @@ func (e *functionEmitter) move(dst, src slots.Slot) {
 		}
 		return
 	}
-	if d, ok := e.floatRegisters[dst]; ok {
-		if s, ok := e.floatRegisters[src]; ok {
-			e.floatMove(d, s, e.f.Slots[dst] == wasm.F64)
-			return
+	if e.unmetered && src != slots.NoSlot && e.f.Slots[src] != wasm.V128 {
+		if d, ok := e.floatRegisters[dst]; ok {
+			if s, ok := e.floatRegisters[src]; ok {
+				e.floatMove(d, s, e.f.Slots[dst] == wasm.F64)
+				return
+			}
+			if _, ok := e.registers[src]; !ok {
+				e.frameRegister(src, d, true, false)
+				return
+			}
 		}
-	}
-	if d, ok := e.registers[dst]; ok {
+		if s, ok := e.floatRegisters[src]; ok {
+			if _, ok := e.registers[dst]; !ok {
+				e.frameRegister(dst, s, true, true)
+				return
+			}
+		}
+		if d, ok := e.registers[dst]; ok {
+			if s, ok := e.registers[src]; ok {
+				e.registerMove(d, s, true)
+				return
+			}
+			if _, ok := e.floatRegisters[src]; !ok {
+				e.frameRegister(src, d, false, false)
+				return
+			}
+		}
 		if s, ok := e.registers[src]; ok {
-			e.registerMove(d, s, true)
-			return
+			if _, ok := e.floatRegisters[dst]; !ok {
+				e.frameRegister(dst, s, false, true)
+				return
+			}
 		}
 	}
 	e.slotLoad(src, 0, false, true)
