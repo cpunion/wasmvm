@@ -1,26 +1,63 @@
 package codegen
 
 import (
+	"math/bits"
+
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/compiler/nativeabi"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
-// A leaf expression has no observable work except its returned scalar values.
-// Limit both the input and the expansion; shared expressions are emitted once.
-// Only bounded direct-call trees of these expressions can also be expanded.
-// Traps, references and memory are ineligible. Control flow must be decidable
-// from constants and terminate within the shared instruction-visit budget.
+// A leaf expression has no observable work except its returned scalar values
+// (and, when guarded-memory expansion is enabled, read-only default-memory
+// integer loads that trap cleanly via hardware guard pages). Limit both the
+// input and the expansion; shared expressions are emitted once.
 type leafExpression struct {
-	op          uint32
-	bits        uint64
-	argument    slots.Slot
-	left, right *leafExpression
-	immediate   bool
+	op                uint32
+	bits              uint64
+	argument          slots.Slot
+	left, right, cond *leafExpression
+	memOffset         uint64
+	sourceOff         uint64
+	immediate         bool
+}
+
+func isScalarIntegerLoad(op uint32) bool {
+	return op == 0x28 || op == 0x29 || op >= 0x2c && op <= 0x35
+}
+
+func leafBoundedShiftInput(n *leafExpression, shift int) bool {
+	if n == nil || shift <= 0 || shift >= 32 {
+		return false
+	}
+	if n.op == 0x71 { // i32.and
+		limit := uint64(1) << (32 - shift)
+		if n.right != nil && n.right.op == 0x41 && uint64(uint32(n.right.bits)) < limit {
+			return true
+		}
+		if n.left != nil && n.left.op == 0x41 && uint64(uint32(n.left.bits)) < limit {
+			return true
+		}
+	}
+	if n.op == 0x76 && n.right != nil && n.right.op == 0x41 && (n.right.bits&31) >= uint64(shift) {
+		return true
+	}
+	return false
 }
 
 // CanExpandLeaf bounds optional call expansion before building a target index.
 func CanExpandLeaf(f *slots.Function, callees map[uint32]*slots.Function) bool {
+	return canExpandLeaf(f, callees, false)
+}
+
+// CanExpandGuardedLeaf additionally admits straight-line read-only leaf helpers
+// whose only side effect is default-memory integer loads under hardware guard pages.
+func CanExpandGuardedLeaf(f *slots.Function, callees map[uint32]*slots.Function) bool {
+	return canExpandLeaf(f, callees, true)
+}
+
+func canExpandLeaf(f *slots.Function, callees map[uint32]*slots.Function, guardedMemory bool) bool {
 	if f == nil || len(f.Signature.Params) > 32 {
 		return false
 	}
@@ -28,7 +65,7 @@ func CanExpandLeaf(f *slots.Function, callees map[uint32]*slots.Function) bool {
 	for i := range inputs {
 		inputs[i] = slots.Slot(i)
 	}
-	_, ok := planLeafExpressions(f, inputs, callees)
+	_, ok := planLeafExpressions(f, inputs, callees, guardedMemory)
 	return ok
 }
 
@@ -36,18 +73,25 @@ type leafExpansion struct {
 	values        []*leafExpression
 	slots, frames uint32
 	visits        uint32
+	memLoads      int
 }
 
 // Limit both call depth and total visited slot instructions, including repeated
 // calls to a shared definition. Exhaustion only rejects optional expansion.
 type leafBuilder struct {
-	callees   map[uint32]*slots.Function
-	active    map[*slots.Function]bool
-	remaining int
+	callees       map[uint32]*slots.Function
+	active        map[*slots.Function]bool
+	remaining     int
+	guardedMemory bool
+	memLoads      int
 }
 
-func planLeafExpressions(f *slots.Function, inputs []slots.Slot, callees map[uint32]*slots.Function) (*leafExpansion, bool) {
-	if f == nil || len(inputs) > 32 || len(inputs) != len(f.Signature.Params) || len(f.Code) == 0 || len(f.Code) > 32 || len(f.Slots) > 32 {
+func planLeafExpressions(f *slots.Function, inputs []slots.Slot, callees map[uint32]*slots.Function, guardedMemory bool) (*leafExpansion, bool) {
+	maxOps := 32
+	if guardedMemory {
+		maxOps = 64
+	}
+	if f == nil || len(inputs) > 32 || len(inputs) != len(f.Signature.Params) || len(f.Code) == 0 || len(f.Code) > maxOps || len(f.Slots) > 32 {
 		return nil, false
 	}
 	arguments := make(map[slots.Slot]*leafExpression, len(inputs))
@@ -60,16 +104,21 @@ func planLeafExpressions(f *slots.Function, inputs []slots.Slot, callees map[uin
 		}
 		values[i] = n
 	}
-	b := leafBuilder{callees: callees, active: map[*slots.Function]bool{}, remaining: 256}
+	b := leafBuilder{callees: callees, active: map[*slots.Function]bool{}, remaining: 256, guardedMemory: guardedMemory}
 	plan, ok := b.build(f, values, 0)
 	if ok {
 		plan.visits = uint32(256 - b.remaining)
+		plan.memLoads = b.memLoads
 	}
 	return plan, ok
 }
 
 func (b *leafBuilder) build(f *slots.Function, inputs []*leafExpression, depth int) (*leafExpansion, bool) {
-	if f == nil || depth == 8 || b.active[f] || len(f.Code) == 0 || len(f.Code) > 32 || len(f.Slots) > 32 ||
+	maxOps := 32
+	if b.guardedMemory {
+		maxOps = 64
+	}
+	if f == nil || depth == 8 || b.active[f] || len(f.Code) == 0 || len(f.Code) > maxOps || len(f.Slots) > 32 ||
 		len(f.Slots) < int(f.LocalCount) || len(inputs) > int(f.LocalCount) ||
 		len(inputs) != len(f.Signature.Params) || len(f.Signature.Results) > 8 || len(f.Code) > b.remaining || checkFunction(f) != nil {
 		return nil, false
@@ -147,6 +196,22 @@ func (b *leafBuilder) build(f *slots.Function, inputs []*leafExpression, depth i
 			plan.slots = max(plan.slots, uint32(len(f.Slots))+child.slots)
 			plan.frames = max(plan.frames, 1+child.frames)
 			continue
+		case op == 0x1b:
+			n = &leafExpression{op: op, left: get(in.A), right: get(in.B), cond: get(in.C)}
+			if n.left == nil || n.right == nil || n.cond == nil {
+				return nil, false
+			}
+		case b.guardedMemory && isScalarIntegerLoad(op):
+			if source.Memory != 0 || source.MemoryOffset() > nativeabi.GuardedMemoryMaxOffset ||
+				in.A == slots.NoSlot || f.Slots[in.A] != wasm.I32 || b.memLoads >= 8 {
+				return nil, false
+			}
+			addr := get(in.A)
+			if addr == nil {
+				return nil, false
+			}
+			b.memLoads++
+			n = &leafExpression{op: op, left: addr, memOffset: source.MemoryOffset(), sourceOff: source.Offset}
 		case op >= 0x45 && op <= 0x5a || op >= 0x6a && op <= 0x8a && !scalarCanTrap(op):
 			n = &leafExpression{op: op, left: get(in.A), right: get(in.B)}
 			if n.left == nil || n.right == nil && op != 0x45 && op != 0x50 {
@@ -216,7 +281,8 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 		}
 		inputs = inputs[:len(inputs)-1]
 	}
-	plan, ok := planLeafExpressions(callee, inputs, callees)
+	allowGuardedMem := in.Op == 0x10 && e.guardedMemory
+	plan, ok := planLeafExpressions(callee, inputs, callees, allowGuardedMem)
 	if !ok || uint64(in.Extra)+uint64(in.Count)+uint64(len(plan.values)) > uint64(len(e.f.Args)) {
 		return pc, false
 	}
@@ -257,8 +323,8 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 		}
 		outputSlots[slot] = true
 	}
-	a := assembler{arch: e.a.arch, bounded: true, limit: e.a.limit}
-	t := functionEmitter{a: &a, registers: map[slots.Slot]byte{}}
+	a := assembler{arch: e.a.arch, bounded: true, limit: e.a.limit, labels: make([]int, 1, 8)}
+	t := functionEmitter{a: &a, f: &slots.Function{Slots: []wasm.ValueType{wasm.I64, wasm.I32}}, registers: map[slots.Slot]byte{}, unmetered: true, guardedMemory: allowGuardedMem}
 	// These are ordinary allocated registers, never context, frame, SIMD,
 	// memory-cache, operand scratch or immutable constant-pool registers.
 	pool := e.integerRegisterPool()
@@ -266,6 +332,19 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 	for slot, r := range e.registers {
 		if !outputSlots[slot] && !e.overwrittenBeforeExit(end+1, slot) {
 			protected[r] = true
+		}
+	}
+	if a.arch == "arm64" && len(e.f.Slots) < 2048 {
+		freePool := 0
+		for _, r := range pool {
+			if !protected[r] {
+				freePool++
+			}
+		}
+		if freePool > 0 {
+			// x11 and x13 are never live caller homes, constant-pool, or
+			// memory-base registers and are safe scratch inside inlineLeaf.
+			pool = append(append([]byte(nil), pool...), 11, 13)
 		}
 	}
 	uses, regs := map[*leafExpression]int{}, map[*leafExpression]byte{}
@@ -281,13 +360,16 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 		if n.left != nil {
 			visit(n.left)
 			if n.right != nil {
-				if n.right.op == 0x41 || n.right.op == 0x42 {
+				if n.op != 0x1b && (n.right.op == 0x41 || n.right.op == 0x42) {
 					probe := functionEmitter{a: &assembler{arch: a.arch}, registers: map[slots.Slot]byte{0: pool[0], 1: pool[1]}}
 					n.immediate = probe.registerImmediate(n.op, 0, 1, n.right.bits)
 				}
 				if !n.immediate {
 					visit(n.right)
 				}
+			}
+			if n.cond != nil {
+				visit(n.cond)
 			}
 		}
 		order = append(order, n)
@@ -299,8 +381,19 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 	// temporary. Shared products remain separate, including returned aliases.
 	type multiplyAdd struct{ product, addend *leafExpression }
 	fused, skipped := map[*leafExpression]multiplyAdd{}, map[*leafExpression]bool{}
+	scaledLoad := map[*leafExpression]*leafExpression{}
 	if a.arch == "arm64" {
 		for _, n := range order {
+			if isScalarIntegerLoad(n.op) && n.memOffset < 1<<24 && n.left != nil && n.left.op == 0x74 &&
+				n.left.immediate && uses[n.left] == 1 && n.left.right != nil && n.left.right.op == 0x41 {
+				_, size := memoryAccess(n.op)
+				shift := bits.TrailingZeros32(size)
+				if shift > 0 && (n.left.right.bits&31) == uint64(shift) && leafBoundedShiftInput(n.left.left, shift) {
+					scaledLoad[n] = n.left.left
+					skipped[n.left] = true
+					continue
+				}
+			}
 			if n.op != 0x6a && n.op != 0x7c || n.immediate {
 				continue
 			}
@@ -319,7 +412,32 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 		if n.op == 0 {
 			r, ok := e.registers[n.argument]
 			if !ok {
-				return pc, false
+				// Load a spilled caller argument into any free non-protected pool register.
+				found := false
+				for _, cand := range pool {
+					if protected[cand] {
+						continue
+					}
+					busy := false
+					for _, vr := range regs {
+						if vr == cand {
+							busy = true
+							break
+						}
+					}
+					if busy {
+						continue
+					}
+					loader := *e
+					loader.a = &a
+					loader.registers = nil
+					loader.frameRegister(n.argument, cand, false, false)
+					r, found = cand, true
+					break
+				}
+				if !found {
+					return pc, false
+				}
 			}
 			regs[n] = r
 		}
@@ -336,15 +454,21 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 		}
 		consumed := map[*leafExpression]int{}
 		combination, combined := fused[n]
+		scaledIdx, isScaledLoad := scaledLoad[n]
 		if combined {
 			consumed[combination.product.left]++
 			consumed[combination.product.right]++
 			consumed[combination.addend]++
+		} else if isScaledLoad {
+			consumed[scaledIdx]++
 		} else if n.left != nil {
 			consumed[n.left]++
 		}
-		if !combined && n.right != nil && !n.immediate {
+		if !combined && !isScaledLoad && n.right != nil && !n.immediate {
 			consumed[n.right]++
+		}
+		if n.cond != nil {
+			consumed[n.cond]++
 		}
 		selected := false
 		candidates := append([]byte(nil), pool...)
@@ -369,7 +493,7 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 				continue
 			}
 			t.registers = map[slots.Slot]byte{0: r}
-			if n.left != nil {
+			if n.left != nil && !isScaledLoad {
 				t.registers[1] = regs[n.left]
 			}
 			if n.right != nil && !n.immediate {
@@ -378,6 +502,43 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 			if combined {
 				p := combination.product
 				a.arm(integerWide(n.op), 0x1b000000|uint32(regs[p.right])<<16|uint32(regs[combination.addend])<<10|uint32(regs[p.left])<<5|uint32(r))
+			} else if isScalarIntegerLoad(n.op) {
+				_, size := memoryAccess(n.op)
+				addrReg := regs[n.left]
+				if isScaledLoad {
+					addrReg = regs[scaledIdx]
+				}
+				offset := n.memOffset
+				if a.arch == "arm64" {
+					base := byte(16)
+					if offset != 0 {
+						if offset < 4096 {
+							a.word(0x91000209 | uint32(offset)<<10)
+							base = 9
+						} else if offset < 1<<24 {
+							a.word(0x91400209 | uint32(offset>>12)<<10)
+							if lo := uint32(offset & 4095); lo != 0 {
+								a.word(0x91000129 | lo<<10)
+							}
+							base = 9
+						} else {
+							a.word(0x8b204209 | uint32(addrReg)<<16)
+							t.memoryOffsetARM64(offset)
+							base, addrReg = 9, 31
+						}
+					}
+					t.beginGuardTrap(n.sourceOff)
+					t.memoryARM64Scaled(slots.Instruction{Op: n.op, Dst: 0}, true, size, base, addrReg, 0, isScaledLoad)
+					t.finishGuardTrap()
+				} else {
+					t.registerMove(0, addrReg, false)
+					t.beginGuardTrap(n.sourceOff)
+					t.memoryAMD64At(slots.Instruction{Op: n.op, Dst: 0}, true, size, 0, uint32(offset))
+					t.finishGuardTrap()
+				}
+			} else if n.op == 0x1b {
+				t.selectCondition(regs[n.cond])
+				t.selectBits(r, regs[n.left], regs[n.right])
 			} else if n.op == 0x41 || n.op == 0x42 {
 				if a.arch == "arm64" {
 					a.aconst(uint32(r), n.bits, n.bits > 0xffffffff)
@@ -435,7 +596,22 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 			return pc, false
 		}
 	}
-	e.a.bytes(a.code...)
+	if len(t.guardTrapSites) == 0 {
+		e.a.bytes(a.code...)
+	} else {
+		prev := 0
+		for _, site := range t.guardTrapSites {
+			at, ok := a.labelAt(site.pcLabel)
+			if !ok || at < prev || at > len(a.code) {
+				return pc, false
+			}
+			e.a.bytes(a.code[prev:at]...)
+			e.beginGuardTrap(site.source)
+			e.markGuardTrap()
+			prev = at
+		}
+		e.a.bytes(a.code[prev:]...)
+	}
 	e.inlineSlots = max(e.inlineSlots, plan.slots)
 	e.inlineFrames = max(e.inlineFrames, plan.frames)
 	return end, true

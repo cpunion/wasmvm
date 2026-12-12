@@ -18,6 +18,13 @@ var (
 
 type Exit = nativeabi.Exit
 type State = nativeabi.State
+type TrapSite = nativeabi.TrapSite
+
+const (
+	GuardedMemoryBytes     = nativeabi.GuardedMemoryBytes
+	GuardedMemoryMaxOffset = nativeabi.GuardedMemoryMaxOffset
+)
+
 type record = nativeabi.Record
 
 const (

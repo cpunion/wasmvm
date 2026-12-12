@@ -51,10 +51,15 @@ type assembler struct {
 	limit               uint64
 	longBranches        bool
 	compactBranches     bool
+	peephole            bool
+	align32             bool
 	tables              []tableRelocation
 	addresses           []addressRelocation
 	conditionalBranches []conditionalRelocation
 	layoutBlocks        []branchLayoutBlock
+	dataPositions       []int
+	nonBranchLabels     []int
+	loopLabels          []int
 }
 
 func (a *assembler) reserve(n uint64) {
@@ -69,6 +74,10 @@ func (a *assembler) reserve(n uint64) {
 	}
 }
 func (a *assembler) bytes(b ...byte) { a.reserve(uint64(len(b))); a.code = append(a.code, b...) }
+func (a *assembler) dataWord(w uint32) {
+	a.dataPositions = append(a.dataPositions, len(a.code))
+	a.word(w)
+}
 func (a *assembler) word(w uint32) {
 	a.reserve(4)
 	// LLGo lowers AppendUint32 to a generic slice append. Keep the common
@@ -101,6 +110,14 @@ func (a *assembler) mark(label int) {
 		a.labels = append(a.labels, 0)
 	}
 	a.labels[label] = len(a.code) + 1
+}
+func (a *assembler) markNonBranch(label int) {
+	a.mark(label)
+	a.nonBranchLabels = append(a.nonBranchLabels, label)
+}
+func (a *assembler) markLoopHeader(label int) {
+	a.mark(label)
+	a.loopLabels = append(a.loopLabels, label)
 }
 func (a *assembler) labelAt(label int) (int, bool) {
 	if label < 0 || label >= len(a.labels) || a.labels[label] == 0 {
@@ -293,9 +310,9 @@ func (a *assembler) dispatch(labels []int) {
 	} else {
 		a.addresses = append(a.addresses, addressRelocation{position: len(a.code), label: base})
 		a.word(0)
-		a.word(0xb8a979ae)
-		a.word(0x8b0e01ad)
-		a.word(0xd61f01a0)
+		a.word(0xb8a979aa) // ldrsw x10, [x13, x9, lsl #2]
+		a.word(0x8b0a01ad) // add   x13, x13, x10
+		a.word(0xd61f01a0) // br    x13
 	}
 	a.mark(base)
 	for _, label := range labels {

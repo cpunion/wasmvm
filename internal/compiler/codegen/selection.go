@@ -24,9 +24,13 @@ func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (in
 		out.FusedIntegers++
 		return end, true
 	}
-	if e.logicalShift(pc, in) {
+	if end, ok := e.logicalShift(pc, in); ok {
 		out.FusedIntegers++
-		return pc + 2, true
+		return end, true
+	}
+	if end, ok := e.combineCompareSelect(pc); ok {
+		out.FusedIntegers++
+		return end, true
 	}
 	if e.regionEnd != 0 {
 		if end, ok := e.combineScaledMemory(pc); ok {

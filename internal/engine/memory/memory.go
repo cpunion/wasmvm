@@ -96,9 +96,15 @@ func newMemory(declared module.Limits, quota uint32, offheap bool) (*Memory, err
 			m.owner, err = native.NewSharedMemory(declared.Min*pageSize, maximum*pageSize)
 		} else {
 			maxBytes := maximum * pageSize
+			// Reserve 6 GiB PROT_NONE guard regions for standard 64-KiB 32-bit
+			// private memories so unmetered native code can elide software bounds
+			// checks and commit newly grown pages in place without moving base.
+			if !declared.Index64 && pageSize == PageSize && maxBytes <= 4<<30 && native.GuardPagesSupported() {
+				m.owner, err = native.NewGuardedMemory(declared.Min*pageSize, maxBytes)
+			}
 			// Reserve virtual address space for bounded private memories so
 			// memory.grow commits new zero pages in place without O(N^2) copies.
-			if maxBytes <= 4<<30 {
+			if m.owner == nil && maxBytes <= 4<<30 {
 				m.owner, err = native.NewStableMemory(declared.Min*pageSize, maxBytes)
 			}
 			if m.owner == nil {

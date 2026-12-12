@@ -33,12 +33,22 @@ func enterNative(entry, ctx uintptr) uint32
 //go:linkname enterIntegerNative C.wasmvm_enter_integer
 func enterIntegerNative(entry, ctx uintptr) uint32
 
+//go:linkname enterTrappedNative C.wasmvm_enter_trapped
+func enterTrappedNative(entry, ctx, traps uintptr, integerOnly uint32) uint32
+
 func cancel(p unsafe.Pointer) { cancelNative(uintptr(p)) }
 func enter(p, ctx unsafe.Pointer, integerOnly bool) Exit {
 	if integerOnly {
 		return Exit(enterIntegerNative(uintptr(p), uintptr(ctx)))
 	}
 	return Exit(enterNative(uintptr(p), uintptr(ctx)))
+}
+func enterTrapped(p, ctx, traps unsafe.Pointer, integerOnly bool) Exit {
+	var intOnly uint32
+	if integerOnly {
+		intOnly = 1
+	}
+	return Exit(enterTrappedNative(uintptr(p), uintptr(ctx), uintptr(traps), intOnly))
 }
 
 func atomicAccess(p unsafe.Pointer, width, operation uint32, a, b uint64) (uint64, bool) {

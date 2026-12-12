@@ -52,7 +52,7 @@ func scaledMemoryFixture(op, arithmetic uint32, factor uint64, offset uint32) *s
 }
 
 func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
-	for _, mode := range []string{"multiply", "shift", "modulo-shift", "vector-load", "vector-store", "overflow", "zero", "one", "non-power", "large", "live-product", "live-literal", "remapped", "unproven", "region-end", "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index", "metered", "stack-index"} {
+	for _, mode := range []string{"multiply", "shift", "modulo-shift", "vector-load", "vector-store", "overflow", "zero", "one", "non-power", "large", "live-product", "live-literal", "remapped", "unproven", "region-end", "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-offset-16m", "arm64-guarded", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index", "metered", "stack-index"} {
 		f := scaledMemoryFixture(0x28, 0x6c, 4, 0)
 		want := true
 		e := functionEmitter{f: f, a: &assembler{arch: "amd64"}, unmetered: true, usesMemory: true, memoryMinimum: 65536,
@@ -82,7 +82,7 @@ func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
 				pc = 6
 			}
 			f.Code[pc].Op, f.Code[pc].Dst, want = 1, slots.NoSlot, false
-		case "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index":
+		case "arm64", "arm64-scale-mismatch", "arm64-offset-4095", "arm64-offset-4096", "arm64-offset-16m", "arm64-guarded", "arm64-vector-load-16", "arm64-vector-splat", "arm64-stack-index":
 			e.a.arch = "arm64"
 			e.registers = map[slots.Slot]byte{0: 19, 1: 20, 2: 21, 3: 22, 4: 23}
 			switch mode {
@@ -91,7 +91,12 @@ func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
 			case "arm64-offset-4095":
 				f.Sources[4].Wasm.B = 4095
 			case "arm64-offset-4096":
-				f.Sources[4].Wasm.B, want = 4096, false
+				f.Sources[4].Wasm.B = 4096
+			case "arm64-offset-16m":
+				f.Sources[4].Wasm.B, want = 1<<24, false
+			case "arm64-guarded":
+				e.guardedMemory = true
+				f.Sources[4].Wasm.B = 8192
 			case "arm64-vector-load-16":
 				f.Slots[4] = wasm.V128
 				f.Code[4].Op, f.Sources[4].Wasm.Op = 0xfd0000, 0xfd0000
@@ -116,6 +121,8 @@ func TestScaledMemoryProofAndSelectionBoundaries(t *testing.T) {
 			e.addresses, want = map[int]memoryAddress{4: {local: 0}}, false
 		case "unproven":
 			e.provenPCs, want = nil, false
+		case "arm64-guarded":
+			e.provenPCs = nil
 		case "region-end":
 			e.regionLimit, want = 4, false
 		}
@@ -149,7 +156,7 @@ func TestScaledMemoryEveryColdFrameAndLoadWidth(t *testing.T) {
 				if arithmetic == 0x74 {
 					factor = shift + 32
 				}
-				for _, offset := range []uint32{0, 127, 128, 4095} {
+				for _, offset := range []uint32{0, 127, 128, 4095, 4096, 8200} {
 					f := scaledMemoryFixture(op, arithmetic, factor, offset)
 					for _, arch := range []string{"amd64", "arm64"} {
 						if _, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1}); err != nil {

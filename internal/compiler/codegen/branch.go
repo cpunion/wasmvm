@@ -86,8 +86,10 @@ func (e *functionEmitter) compareBranchFallthrough(pc int, pcs []int) bool {
 		return false
 	}
 	cc := armIntegerCondition(previous.Op)
+	skipped := e.skippedCompare
+	e.skippedCompare = pollCompare{}
 	if pc%256 == 0 || e.needsControlPoll(pc) {
-		e.interrupt(uint32(pc))
+		e.interruptWithCompare(uint32(pc), skipped)
 	}
 	e.conditionalEdgesUsing(in, pcs, pc+1, func(_ slots.Slot, label int, nonzero bool) {
 		condition := cc

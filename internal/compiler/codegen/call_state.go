@@ -115,11 +115,11 @@ func (e *functionEmitter) callPushState() {
 
 func (e *functionEmitter) callPopState() {
 	if e.frameRegisters {
-		e.callLoad(callUsed, e.callReg(3), nativeabi.CallUsedOffset)
+		e.callLoad(callUsed, e.callReg(3), e.callRecordOffset(nativeabi.CallUsedOffset))
 		e.callAdvance(callDepth, -1)
 		return
 	}
-	e.callLoad(0, e.callReg(3), nativeabi.CallUsedOffset)
+	e.callLoad(0, e.callReg(3), e.callRecordOffset(nativeabi.CallUsedOffset))
 	e.callStore(0, e.callContext(), uint32(nativeabi.UsedOffset))
 	e.callLoad(0, e.callContext(), uint32(nativeabi.DepthOffset))
 	e.callAdvance(0, -1)

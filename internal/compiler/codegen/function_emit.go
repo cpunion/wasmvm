@@ -31,6 +31,14 @@ type functionEmitter struct {
 	x86Features                                                  X86Features
 	arm64Features                                                ARM64Features
 	usesMemory                                                   bool
+	usesMemoryLength                                             bool
+	guardedMemory                                                bool
+	leafExtraRegs                                                []byte
+	guardTrap, loopGuardTrap                                     int // Encoded label + 1; zero means unused.
+	loopCallRegsSaved                                            bool
+	guardTrapPending                                             bool
+	guardTrapSource                                              uint64
+	guardTrapSites                                               []guardTrapSite
 	nativeBulk                                                   bool
 	nativeThreads                                                bool
 	sharedMemories                                               []bool
@@ -42,6 +50,7 @@ type functionEmitter struct {
 	regionLimit                                                  int
 	regionEnd                                                    int
 	nativeRegionLimit                                            int
+	regionStarts                                                 map[int]bool
 	provenPCs                                                    map[int]bool
 	guardPCs                                                     map[int]memoryGuard
 	addresses                                                    map[int]memoryAddress
@@ -101,6 +110,15 @@ type functionEmitter struct {
 	dispatchRelocations                                          []int
 	hasLinkedDispatch                                            bool
 	skipCompareResult                                            bool
+	skipCompareSlot                                              slots.Slot
+	skippedCompare                                               pollCompare
+	pollCache                                                    []int8
+}
+
+type pollCompare struct {
+	active bool
+	slot   slots.Slot
+	op     uint32
 }
 
 type memoryFallback struct {
@@ -134,6 +152,7 @@ type pollExit struct {
 	pc        uint32
 	registers *registerPlan
 	snapshot  *frameSnapshot
+	compare   pollCompare
 }
 
 func (e *functionEmitter) integer(in slots.Instruction) {
@@ -548,12 +567,117 @@ func (e *functionEmitter) edge(index uint32, pcs []int, next int) {
 	}
 }
 
+func (e *functionEmitter) isDeadTemp(defPC int, slot slots.Slot, maxReads int32) bool {
+	if !e.unmetered || (!e.frameRegisters && !e.guardedMemory) || e.valueFlow == nil ||
+		slot == slots.NoSlot || slot < slots.Slot(e.f.LocalCount) || e.f.Slots[slot].IsReference() ||
+		len(e.f.Handlers) != 0 || len(e.f.Prompts) != 0 || defPC < 0 || defPC >= len(e.valueFlow.defNode) {
+		return false
+	}
+	if e.valueFlow.remapped[slot] {
+		return false
+	}
+	id := e.valueFlow.defNode[defPC]
+	if id < 0 {
+		return false
+	}
+	n := e.valueFlow.nodes[id]
+	return n.slot == slot && n.readCount <= maxReads
+}
+
+// intraBucketReaches reports whether target can reach goal without leaving
+// bucket or passing a mandatory poll (Return, Trap, Call, or cross-bucket edge).
+// Any intra-bucket cycle has a unique maximum-PC node u whose cycle edge (u->v)
+// has v <= u and v reaches u, so polling whenever intraBucketReaches(v, u) holds
+// guarantees every cycle polls while skipping polls on acyclic backward exits.
+func (e *functionEmitter) intraBucketReaches(target, goal int, bucket uint32) bool {
+	if target == goal {
+		return true
+	}
+	var visited [4]uint64
+	var stack [64]int
+	top := 0
+	push := func(pc int) {
+		if pc < 0 || pc >= len(e.f.Code) || uint32(pc)/256 != bucket {
+			return
+		}
+		off := pc & 255
+		bit := uint64(1) << (off & 63)
+		if visited[off>>6]&bit != 0 {
+			return
+		}
+		visited[off>>6] |= bit
+		if top < len(stack) {
+			stack[top] = pc
+			top++
+		}
+	}
+	push(target)
+	for top > 0 {
+		top--
+		pc := stack[top]
+		if pc == goal {
+			return true
+		}
+		in := e.f.Code[pc]
+		op := in.Op
+		if op >= 0x10 && op <= 0x15 || op == 8 || op == 10 {
+			// Calls and throws/suspends always poll or leave this frame.
+			continue
+		}
+		if op >= slots.ControlBase {
+			kind := ir.TermKind(op - slots.ControlBase)
+			var count uint32
+			switch kind {
+			case ir.Jump:
+				count = 1
+			case ir.If, ir.IfNull:
+				count = 2
+			case ir.Table:
+				count = in.Count
+			default:
+				// Return / Trap terminate the path without forming a cycle.
+				continue
+			}
+			for i := uint32(0); i < count; i++ {
+				edge := e.f.Edges[in.Extra+i]
+				if edge.Count > 32 || edge.PC/256 != bucket {
+					continue
+				}
+				if int(edge.PC) == goal {
+					return true
+				}
+				if top >= len(stack) {
+					return true // conservative on deep fanout
+				}
+				push(int(edge.PC))
+			}
+			continue
+		}
+		next := pc + 1
+		if next == goal {
+			return true
+		}
+		if next < len(e.f.Code) && uint32(next)/256 == bucket {
+			if top >= len(stack) {
+				return true
+			}
+			push(next)
+		}
+	}
+	return false
+}
+
 // Interrupt polling is distinct from a scheduling round trip. Straight-line
 // sequences poll at every 256-PC boundary, calls and returns always poll, and
-// branches poll on every back-edge, non-fallthrough 256-PC bucket crossing, or
-// large copy edge. Short intra-bucket forward branches and traps cannot form
+// branches poll on every cyclic back-edge, non-fallthrough 256-PC bucket crossing, or
+// large copy edge. Acyclic intra-bucket branches and traps cannot form
 // cycles or skip a 256-PC boundary, keeping polling latency strictly bounded.
 func (e *functionEmitter) needsControlPoll(pc int) bool {
+	if e.pollCache != nil && pc < len(e.pollCache) {
+		if v := e.pollCache[pc]; v != 0 {
+			return v == 2
+		}
+	}
 	in := e.f.Code[pc]
 	kind := ir.TermKind(in.Op - slots.ControlBase)
 	var count uint32
@@ -570,19 +694,39 @@ func (e *functionEmitter) needsControlPoll(pc int) bool {
 		return false
 	}
 	bucket := uint32(pc) / 256
+	needed := false
 	for i := uint32(0); i < count; i++ {
 		edge := e.f.Edges[in.Extra+i]
 		if edge.PC == uint32(pc+1) && edge.Count == 0 {
 			continue
 		}
-		if edge.PC <= uint32(pc) || edge.PC/256 != bucket || edge.Count > 32 {
-			return true
+		if edge.PC/256 != bucket || edge.Count > 32 {
+			needed = true
+			break
+		}
+		if edge.PC <= uint32(pc) && e.intraBucketReaches(int(edge.PC), pc, bucket) {
+			needed = true
+			break
 		}
 	}
-	return false
+	if e.pollCache == nil && len(e.f.Code) != 0 {
+		e.pollCache = make([]int8, len(e.f.Code))
+	}
+	if e.pollCache != nil && pc < len(e.pollCache) {
+		if needed {
+			e.pollCache[pc] = 2
+		} else {
+			e.pollCache[pc] = 1
+		}
+	}
+	return needed
 }
 
 func (e *functionEmitter) interrupt(pc uint32) {
+	e.interruptWithCompare(pc, pollCompare{})
+}
+
+func (e *functionEmitter) interruptWithCompare(pc uint32, compare pollCompare) {
 	// An aligned machine load is atomic on both targets. Only a nonzero
 	// observation needs acquire ordering; the cold exit supplies that fence.
 	// Keep register spills and continuation publication outside the hot region.
@@ -596,7 +740,7 @@ func (e *functionEmitter) interrupt(pc uint32) {
 		e.a.bytes(0)
 		e.branch(exit, "ne")
 	}
-	e.pollExits = append(e.pollExits, pollExit{exit, pc, e.currentRegisterPlan(), e.pollSnapshot})
+	e.pollExits = append(e.pollExits, pollExit{exit, pc, e.currentRegisterPlan(), e.pollSnapshot, compare})
 }
 
 func (e *functionEmitter) emitPollExits() {
@@ -606,6 +750,15 @@ func (e *functionEmitter) emitPollExits() {
 		e.a.mark(exit.label)
 		if e.a.arch == "arm64" {
 			e.a.word(0xd50339bf) // dmb ishld: acquire after the atomic load.
+			if exit.compare.active && exit.compare.slot != slots.NoSlot {
+				cc := uint32(armIntegerCondition(exit.compare.op))
+				if r, ok := e.registers[exit.compare.slot]; ok {
+					e.a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | uint32(r))
+				} else {
+					e.a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | 9)
+					e.frameRegister(exit.compare.slot, 9, false, true)
+				}
+			}
 		}
 		e.materializeFrameSnapshot(exit.snapshot, false, false)
 		if exit.snapshot != nil && exit.snapshot.savedCallRegs {
@@ -679,11 +832,161 @@ func (e *functionEmitter) literal(in slots.Instruction) {
 
 // Keep source publication and register spills off successful conversion paths.
 // Each trap site retains its original instruction offset.
+type guardTrapSite struct {
+	pcLabel      int
+	handlerLabel int
+	source       uint64
+}
+
 type nativeTrapExit struct {
 	label     int
 	code      wasm.TrapCode
 	source    uint64
 	registers *registerPlan
+}
+
+func (e *functionEmitter) isGuardedMemoryAccess(in slots.Instruction) bool {
+	return e.guardedMemory && isMemoryAccess(in.Op) && e.f.Slots[in.A] != wasm.I64 &&
+		e.f.Sources[in.Source].Wasm.MemoryOffset() <= nativeabi.GuardedMemoryMaxOffset
+}
+
+// planOmitPCLabels identifies straight-line plain instructions lying between
+// repeated accesses to the same spilled scalar slot so peepholeARM64 can keep
+// its frame load/store forwarding cache alive across them. Each omitted PC is
+// still emitted as an independent cold entry for external resumption.
+func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
+	n := len(e.f.Code)
+	if n == 0 || e.allocationPlans == nil && len(e.registers) >= len(e.f.Slots) {
+		return nil
+	}
+	var omit []bool
+	lastAccess := make([]int, len(e.f.Slots))
+	gen := make([]uint32, len(e.f.Slots))
+	var curGen uint32
+	var activeRegs map[slots.Slot]byte
+	isSpilled := func(s slots.Slot) bool {
+		if s == slots.NoSlot {
+			return false
+		}
+		t := e.f.Slots[s]
+		if t == wasm.V128 || t == wasm.F32 || t == wasm.F64 {
+			return false
+		}
+		_, cached := activeRegs[s]
+		return !cached
+	}
+	inRun := false
+	for pc := 0; pc < n; pc++ {
+		in := e.f.Code[pc]
+		_, isBackedge := e.loopBackedges[pc]
+		if !plainOpcode(in.Op) || e.regionStarts[pc] || isBackedge {
+			inRun = false
+			continue
+		}
+		planChanged := e.allocationPlans != nil && pc > 0 && e.allocationPlans[pc] != e.allocationPlans[pc-1]
+		if !inRun || isTarget[pc] || pc%256 == 0 || planChanged {
+			curGen++
+			inRun = true
+			if e.allocationPlans != nil {
+				if p := e.allocationPlans[pc]; p != nil {
+					activeRegs = p.homes
+				} else {
+					activeRegs = nil
+				}
+			} else {
+				activeRegs = e.registers
+			}
+		}
+		if in.Op == 0x20 && in.Dst == slots.Slot(e.f.Sources[in.Source].Wasm.A) {
+			continue
+		}
+		checkRead := func(s slots.Slot) {
+			if !isSpilled(s) {
+				return
+			}
+			if gen[s] == curGen && pc-lastAccess[s] <= 24 {
+				if omit == nil {
+					omit = make([]bool, n)
+				}
+				for k := lastAccess[s] + 1; k <= pc; k++ {
+					omit[k] = true
+				}
+			}
+			gen[s] = curGen
+			lastAccess[s] = pc
+		}
+		checkRead(in.A)
+		checkRead(in.B)
+		checkRead(in.C)
+		if in.Op == 0x20 {
+			checkRead(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+		}
+		markWrite := func(s slots.Slot) {
+			if !isSpilled(s) {
+				return
+			}
+			gen[s] = curGen
+			lastAccess[s] = pc
+		}
+		markWrite(in.Dst)
+		if in.Op == 0x21 || in.Op == 0x22 {
+			markWrite(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+		}
+	}
+	return omit
+}
+
+func (e *functionEmitter) beginGuardTrap(source uint64) {
+	e.guardTrapPending = true
+	e.guardTrapSource = source
+}
+
+func (e *functionEmitter) markGuardTrap() {
+	if !e.guardTrapPending {
+		return
+	}
+	e.guardTrapPending = false
+	pcLabel := e.a.label()
+	e.a.markNonBranch(pcLabel)
+	var handler int
+	if e.loopCallRegsSaved {
+		if e.loopGuardTrap == 0 {
+			e.loopGuardTrap = e.a.label() + 1
+		}
+		handler = e.loopGuardTrap - 1
+	} else {
+		if e.guardTrap == 0 {
+			e.guardTrap = e.a.label() + 1
+		}
+		handler = e.guardTrap - 1
+	}
+	e.guardTrapSites = append(e.guardTrapSites, guardTrapSite{
+		pcLabel:      pcLabel,
+		handlerLabel: handler,
+		source:       e.guardTrapSource,
+	})
+}
+
+func (e *functionEmitter) finishGuardTrap() {
+	if e.guardTrapPending {
+		panic("codegen: guarded memory trap site not marked")
+	}
+}
+
+func (e *functionEmitter) emitGuardTrap() {
+	if e.loopGuardTrap != 0 {
+		e.a.mark(e.loopGuardTrap - 1)
+		e.restoreLoopCallRegisters()
+		if e.guardTrap == 0 {
+			e.guardTrap = e.a.label() + 1
+		}
+		e.a.branch(e.guardTrap-1, false, 0)
+	}
+	if e.guardTrap != 0 {
+		e.a.mark(e.guardTrap - 1)
+		e.contextConst(nativeabi.PayloadOffset, uint64(wasm.TrapMemoryBounds))
+		e.rawStatus(nativeabi.Trap)
+	}
 }
 
 func (e *functionEmitter) trapExit(code wasm.TrapCode, source uint64) int {

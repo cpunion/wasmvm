@@ -54,6 +54,36 @@ func registerLocation(p *registerPlan, s slots.Slot) (byte, byte) {
 }
 
 func (e *functionEmitter) transitionRegisters(next *registerPlan) {
+	e.transitionRegistersAt(next, -1)
+}
+
+func (e *functionEmitter) allocationBlockEnd(pc int) int {
+	if len(e.allocationStarts) == 0 {
+		return len(e.f.Code)
+	}
+	i, _ := slices.BinarySearch(e.allocationStarts, pc+1)
+	if i < len(e.allocationStarts) {
+		return e.allocationStarts[i]
+	}
+	return len(e.f.Code)
+}
+
+func (e *functionEmitter) overwrittenAtTarget(targetPC int, slot slots.Slot) bool {
+	if !e.unmetered || targetPC < 0 || targetPC >= len(e.f.Code) || targetPC%256 == 0 || slot == slots.NoSlot || e.regionStarts[targetPC] {
+		return false
+	}
+	scan := functionEmitter{
+		a:               e.a,
+		f:               e.f,
+		unmetered:       e.unmetered,
+		guardedMemory:   e.guardedMemory,
+		allocationPlans: e.allocationPlans,
+		allocationLimit: e.allocationBlockEnd(targetPC),
+	}
+	return scan.overwrittenBeforeExit(targetPC, slot)
+}
+
+func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int) {
 	previous := e.currentRegisterPlan()
 	if previous == next {
 		return
@@ -65,6 +95,9 @@ func (e *functionEmitter) transitionRegisters(next *registerPlan) {
 			kind, r := registerLocation(previous, s)
 			nextKind, nextReg := registerLocation(next, s)
 			if kind == nextKind && r == nextReg {
+				continue
+			}
+			if e.overwrittenAtTarget(targetPC, s) {
 				continue
 			}
 			switch kind {
@@ -82,6 +115,9 @@ func (e *functionEmitter) transitionRegisters(next *registerPlan) {
 			kind, r := registerLocation(next, s)
 			oldKind, oldReg := registerLocation(previous, s)
 			if kind == oldKind && r == oldReg {
+				continue
+			}
+			if e.overwrittenAtTarget(targetPC, s) {
 				continue
 			}
 			switch kind {

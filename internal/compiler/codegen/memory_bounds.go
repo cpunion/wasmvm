@@ -160,7 +160,13 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 			r.elided = e.deadAddressTemps(start, end, r)
 			r.guarded = uint32(len(r.proven))
 		} else {
-			if len(guards) != 0 {
+			if e.guardedMemory && len(guards) != 0 {
+				for pc := range addresses {
+					delete(proven, pc)
+				}
+				r.guards, r.addresses, r.guarded = nil, nil, 0
+			}
+			if len(r.guards) != 0 {
 				r.elided = e.deadAddressTemps(start, end, r)
 			}
 			r.unroll = e.memoryUnroll(start, r)
@@ -400,7 +406,7 @@ func (e *functionEmitter) combineDeadImmediate(pc int) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	if !e.registerImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.pooledInteger(p.in, p.value) {
+	if !e.registerImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.frameImmediate(p.in.Op, p.in.Dst, p.in.A, p.value) && !e.pooledInteger(p.in, p.value) {
 		return 0, false
 	}
 	if p.in.Dst != p.original && !e.overwrittenBeforeExit(p.end+1, p.original) {

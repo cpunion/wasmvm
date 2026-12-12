@@ -19,7 +19,39 @@ type Memory struct {
 	retired                 bool
 	sharedSize              *uint64
 	reserved                uint64
+	guarded                 bool
 }
+
+// GuardPagesSupported reports whether the host OS page size supports 64-KiB
+// Wasm linear memory guard pages and hardware trap recovery.
+func GuardPagesSupported() bool { return Available && guardPagesSupported() }
+
+// NewGuardedMemory reserves GuardedMemoryBytes (6 GiB) of PROT_NONE virtual
+// address space and commits only the initial 64-KiB-aligned logical length.
+// Out-of-bounds accesses within [size, 6 GiB) fault deterministically without
+// software bounds checks. Growth commits pages in place without moving base.
+func NewGuardedMemory(size, maximum uint64) (*Memory, error) {
+	if !Available || !guardPagesSupported() {
+		return nil, ErrUnavailable
+	}
+	const pageUnit = 65536
+	if size > maximum || maximum > 4<<30 || size%pageUnit != 0 || maximum%pageUnit != 0 {
+		return nil, ErrLimit
+	}
+	data := reserve(GuardedMemoryBytes)
+	if data == nil {
+		return nil, ErrLimit
+	}
+	if !commit(data, 0, size) {
+		unreserve(data, GuardedMemoryBytes)
+		return nil, ErrLimit
+	}
+	return &Memory{data: data, size: size, maximum: maximum, reserved: GuardedMemoryBytes, guarded: true}, nil
+}
+
+// Guarded reports whether this memory is backed by a 6 GiB PROT_NONE guard
+// reservation suitable for hardware bounds-checked native code.
+func (m *Memory) Guarded() bool { return m != nil && m.guarded }
 
 // NewStableMemory reserves a bounded virtual range and exposes only its initial
 // zeroed length. Growth commits pages without moving existing addresses or
@@ -123,7 +155,7 @@ func (m *Memory) Grow(size uint64) error {
 	if m.active != 0 && m.sharedSize == nil {
 		return ErrBusy
 	}
-	if size < m.size {
+	if size < m.size || m.guarded && size%65536 != 0 {
 		return ErrInvalid
 	}
 	if size > m.maximum || size > uint64(^uint(0)>>1) {

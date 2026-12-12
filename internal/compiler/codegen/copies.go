@@ -72,14 +72,24 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	}
 	previous := e.f.Code[pc-1]
 	deferConstant := (previous.Op == 0x41 || previous.Op == 0x42 || previous.Op == 0xfd000c) && previous.Dst == in.B && in.A != previous.Dst
-	canTrap := scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !e.provenPCs[pc]
+	canTrap := scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !e.provenPCs[pc] && !e.isGuardedMemoryAccess(in)
 	for offset, copy := range e.f.Code[start:pc] {
 		if deferConstant && start+offset == pc-1 {
 			continue
 		}
 		if copy.Op == 0x20 {
+			reads := int32(0)
+			if original.A == copy.Dst {
+				reads++
+			}
+			if original.B == copy.Dst {
+				reads++
+			}
+			if original.C == copy.Dst {
+				reads++
+			}
 			if !canTrap && copy.Dst != in.A && copy.Dst != in.B && copy.Dst != in.C &&
-				(copy.Dst == in.Dst || copy.Dst == original.Dst || e.overwrittenBeforeExit(end+1, copy.Dst)) {
+				(copy.Dst == in.Dst || copy.Dst == original.Dst || e.isDeadTemp(start+offset, copy.Dst, reads) || e.overwrittenBeforeExit(end+1, copy.Dst)) {
 				continue
 			}
 			e.move(copy.Dst, slots.Slot(e.f.Sources[copy.Source].Wasm.A))
@@ -87,14 +97,16 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 			e.literal(copy)
 		}
 	}
-	if !deferConstant && e.logicalShift(pc, in) {
-		return pc + 2, true
+	if !deferConstant {
+		if lsEnd, ok := e.logicalShift(pc, in); ok {
+			return lsEnd, true
+		}
 	}
 	skip := end == pc && e.canSkipCompareResult(pc, in.Dst)
-	e.skipCompareResult = skip
+	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.frameImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.pooledVector(in, previous)) {
 		e.skipCompareResult = false
-		if previous.Dst != in.Dst && previous.Dst != original.Dst && (end == pc || e.f.Code[end].Dst != previous.Dst) && !e.overwrittenBeforeExit(end+1, previous.Dst) {
+		if previous.Dst != in.Dst && previous.Dst != original.Dst && (end == pc || e.f.Code[end].Dst != previous.Dst) && !e.isDeadTemp(pc-1, previous.Dst, 1) && !e.overwrittenBeforeExit(end+1, previous.Dst) {
 			e.literal(previous)
 		}
 	} else {
@@ -105,15 +117,15 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 		if end, ok := e.forwardMemoryStoreLoad(pc, in); ok {
 			return end, true
 		}
-		e.skipCompareResult = skip
+		e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 		e.registerScalar(in, pc)
 		e.skipCompareResult = false
 	}
 	if end != pc {
-		if !e.overwrittenBeforeExit(end+1, original.Dst) {
+		if !e.isDeadTemp(pc, original.Dst, 1) && !e.overwrittenBeforeExit(end+1, original.Dst) {
 			e.move(original.Dst, in.Dst)
 		}
-		if !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 			e.move(e.f.Code[end].Dst, in.Dst)
 		}
 	}
@@ -175,10 +187,10 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 		forwarded := in
 		forwarded.Dst = dst
 		e.literal(forwarded)
-		if !e.overwrittenBeforeExit(pc+2, in.Dst) {
+		if !e.isDeadTemp(pc, in.Dst, 1) && !e.overwrittenBeforeExit(pc+2, in.Dst) {
 			e.move(in.Dst, dst)
 		}
-		if !e.overwrittenBeforeExit(pc+2, next.Dst) {
+		if !e.isDeadTemp(pc+1, next.Dst, 0) && !e.overwrittenBeforeExit(pc+2, next.Dst) {
 			e.move(next.Dst, dst)
 		}
 		return true
@@ -192,10 +204,10 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 		return false
 	}
 	e.registerScalar(forwarded, pc)
-	if !e.overwrittenBeforeExit(pc+2, in.Dst) {
+	if !e.isDeadTemp(pc, in.Dst, 1) && !e.overwrittenBeforeExit(pc+2, in.Dst) {
 		e.move(in.Dst, dst)
 	}
-	if !e.overwrittenBeforeExit(pc+2, next.Dst) {
+	if !e.isDeadTemp(pc+1, next.Dst, 0) && !e.overwrittenBeforeExit(pc+2, next.Dst) {
 		e.move(next.Dst, dst)
 	}
 	return true

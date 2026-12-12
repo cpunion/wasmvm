@@ -533,6 +533,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 			e.emitNativeLoopUnrollCheck(u, header, false)
 			unrollHeader := e.a.label()
 			e.a.mark(unrollHeader)
+			e.loopCallRegsSaved = savedCallRegs
 			for i := 0; i < u.copies; i++ {
 				if i+1 < u.copies {
 					e.loopDeadOnBackedge = deadOnBackedge
@@ -541,6 +542,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 				}
 				e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 			}
+			e.loopCallRegsSaved = false
 			e.loopDeadOnBackedge = nil
 			e.frameAliases = finalAliases
 			e.pollSnapshot = snapshot
@@ -565,10 +567,11 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 			out.UnrolledCopies += uint32(u.copies)
 		}
 	}
-	e.a.mark(header)
+	e.a.markLoopHeader(header)
 	if start%256 == 0 {
 		e.interrupt(uint32(start))
 	}
+	e.loopCallRegsSaved = savedCallRegs
 	if scaled == nil {
 		e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 	} else {
@@ -584,6 +587,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		out.FusedIntegers++
 		e.emitMemoryRegionRange(start+6, r.end, warm, pcs, out)
 	}
+	e.loopCallRegsSaved = false
 	if e.loopBackedges == nil {
 		e.loopBackedges = map[int]loopBackedge{}
 	}
@@ -592,7 +596,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		edge.branch = plans.at(r.end + 1)
 		if !equalRegisterPlans(edge.branch, plans.at(start)) {
 			edge.header = e.a.label()
-			e.allocationEdges = append(e.allocationEdges, allocationEdge{edge.header, header, edge.branch, plans.at(start)})
+			e.allocationEdges = append(e.allocationEdges, allocationEdge{label: edge.header, target: header, from: edge.branch, to: plans.at(start)})
 		}
 	}
 	if plan != nil || coalesced != nil || plans != nil {

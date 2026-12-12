@@ -29,7 +29,13 @@ var (
 func (e *functionEmitter) integerRegisterPool() []byte {
 	var base []byte
 	if e.a.arch == "arm64" {
-		base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+		if len(e.leafExtraRegs) != 0 {
+			base = make([]byte, 0, len(arm64IntRegisterPool)+len(e.leafExtraRegs))
+			base = append(base, arm64IntRegisterPool[:]...)
+			base = append(base, e.leafExtraRegs...)
+		} else {
+			base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+		}
 	} else if e.usesMemory {
 		base = amd64IntMemoryRegisterPool[:len(amd64IntMemoryRegisterPool):len(amd64IntMemoryRegisterPool)]
 	} else {
@@ -324,6 +330,9 @@ func (e *functionEmitter) canRegisterImmediate(op uint32, dst, left slots.Slot, 
 		_, ok := comparisonImmediate(e.a.arch, integerWide(op), value)
 		return ok
 	}
+	if canRegisterDivRemImmediate(e.a.arch, op, value) {
+		return true
+	}
 	if e.a.arch == "arm64" {
 		_, ok := armRegisterImmediate(op, d, l, value)
 		return ok
@@ -489,6 +498,10 @@ func (e *functionEmitter) registerImmediate(op uint32, dst, left slots.Slot, val
 		e.emitCompareResult(d, op)
 		return true
 	}
+	if canRegisterDivRemImmediate(e.a.arch, op, value) {
+		e.emitRegisterDivRemImmediate(op, d, l, value)
+		return true
+	}
 	if e.a.arch == "arm64" {
 		word, ok := armRegisterImmediate(op, d, l, value)
 		if ok {
@@ -546,6 +559,7 @@ func (e *functionEmitter) emitCompareResult(dst byte, op uint32) {
 	a := e.a
 	if a.arch == "arm64" {
 		if e.skipCompareResult {
+			e.skippedCompare = pollCompare{active: true, slot: e.skipCompareSlot, op: op}
 			return
 		}
 		cc := uint32(armIntegerCondition(op))
@@ -663,4 +677,259 @@ func x86MultiplyShift(op uint32, value uint64) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(bits.TrailingZeros64(value)), true
+}
+
+func isDivRemOp(op uint32) bool {
+	return op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82
+}
+
+func divRemKind(op uint32) (wide, signed, rem bool) {
+	wide = integerWide(op)
+	kind := op - 0x6d
+	if wide {
+		kind = op - 0x7f
+	}
+	return wide, kind == 0 || kind == 2, kind >= 2
+}
+
+// u32DivMagic returns a 32-bit unsigned magic multiplier and shift such that
+// (uint64(x)*uint64(magic))>>(32+shift) == x/d for every uint32 x.
+func u32DivMagic(d uint32) (uint32, uint32, bool) {
+	if d < 3 || d&(d-1) == 0 {
+		return 0, 0, false
+	}
+	s := uint32(bits.Len32(d) - 1)
+	twoPow := uint64(1) << (32 + s)
+	m := (twoPow + uint64(d) - 1) / uint64(d)
+	if m >= 1<<32 {
+		return 0, 0, false
+	}
+	// Because error q*e + r*m is monotonically non-decreasing in q and r,
+	// checking the largest x with x%d == d-1 and MaxUint32 is exact for all uint32.
+	xa := ((uint64(1)<<32)/uint64(d))*uint64(d) - 1
+	const xb = uint64(0xffffffff)
+	if (xa*m)>>(32+s) != xa/uint64(d) || (xb*m)>>(32+s) != xb/uint64(d) {
+		return 0, 0, false
+	}
+	return uint32(m), s, true
+}
+
+func canRegisterDivRemImmediate(arch string, op uint32, value uint64) bool {
+	if !isDivRemOp(op) {
+		return false
+	}
+	wide, signed, rem := divRemKind(op)
+	width := uint32(32)
+	negOne := uint64(0xffffffff)
+	if wide {
+		width = 64
+		negOne = ^uint64(0)
+	} else {
+		value = uint64(uint32(value))
+	}
+	if value == 0 || signed && !rem && value == negOne {
+		return false
+	}
+	if arch == "arm64" {
+		return true
+	}
+	if arch != "amd64" {
+		return false
+	}
+	if value == 1 || signed && rem && value == negOne {
+		return true
+	}
+	if value&(value-1) == 0 {
+		k := uint32(bits.TrailingZeros64(value))
+		if !signed {
+			return true
+		}
+		if k < width-1 {
+			return !rem || k <= 31
+		}
+	}
+	return false
+}
+
+// emitRegisterDivRemImmediate lowers non-trapping constant integer division and
+// remainder directly into register instructions without zero/overflow traps.
+// Callers must verify canRegisterDivRemImmediate first. On arm64 scratch x10/x11
+// are used (preserving l even when l == 9); on amd64 scratch rax/rcx are used.
+func (e *functionEmitter) emitRegisterDivRemImmediate(op uint32, d, l byte, value uint64) {
+	wide, signed, rem := divRemKind(op)
+	width := uint32(32)
+	negOne := uint64(0xffffffff)
+	if wide {
+		width = 64
+		negOne = ^uint64(0)
+	} else {
+		value = uint64(uint32(value))
+	}
+	a := e.a
+	if value == 1 {
+		if rem {
+			if a.arch == "arm64" {
+				a.arm(wide, 0x52800000|uint32(d))
+			} else {
+				a.xconst(d, 0)
+			}
+		} else {
+			e.registerMove(d, l, wide)
+		}
+		return
+	}
+	if signed && rem && value == negOne {
+		if a.arch == "arm64" {
+			a.arm(wide, 0x52800000|uint32(d))
+		} else {
+			a.xconst(d, 0)
+		}
+		return
+	}
+	if a.arch == "arm64" {
+		if value&(value-1) == 0 {
+			k := uint32(bits.TrailingZeros64(value))
+			if !signed {
+				if !rem {
+					shiftOp := uint32(0x76)
+					if wide {
+						shiftOp = 0x88
+					}
+					w, _ := armRegisterImmediate(shiftOp, d, l, uint64(k))
+					a.word(w)
+				} else {
+					andOp := uint32(0x71)
+					if wide {
+						andOp = 0x83
+					}
+					w, _ := armRegisterImmediate(andOp, d, l, value-1)
+					a.word(w)
+				}
+				return
+			}
+			if k < width-1 {
+				sarOp, andOp := uint32(0x75), uint32(0x71)
+				if wide {
+					sarOp, andOp = 0x87, 0x83
+				}
+				if k == 1 {
+					if !rem {
+						a.arm(wide, 0x0b400000|uint32(l)<<16|(width-1)<<10|uint32(l)<<5|uint32(d))
+						w, _ := armRegisterImmediate(sarOp, d, d, 1)
+						a.word(w)
+					} else {
+						a.arm(wide, 0x0b400000|uint32(l)<<16|(width-1)<<10|uint32(l)<<5|10)
+						w, _ := armRegisterImmediate(andOp, 10, 10, ^uint64(1))
+						a.word(w)
+						a.arm(wide, 0x4b000000|10<<16|uint32(l)<<5|uint32(d))
+					}
+					return
+				}
+				w1, _ := armRegisterImmediate(sarOp, 10, l, uint64(width-1))
+				a.word(w1)
+				a.arm(wide, 0x0b400000|10<<16|(width-k)<<10|uint32(l)<<5|10)
+				if !rem {
+					w2, _ := armRegisterImmediate(sarOp, d, 10, uint64(k))
+					a.word(w2)
+				} else {
+					mask := ^((uint64(1) << k) - 1)
+					w2, _ := armRegisterImmediate(andOp, 10, 10, mask)
+					a.word(w2)
+					a.arm(wide, 0x4b000000|10<<16|uint32(l)<<5|uint32(d))
+				}
+				return
+			}
+		}
+		if !wide && !signed {
+			if magic, shift, ok := u32DivMagic(uint32(value)); ok {
+				a.aconst(10, uint64(magic), false)
+				a.word(0x9ba07c00 | uint32(l)<<16 | 10<<5 | 10) // umull x10, w10, wL
+				if !rem {
+					a.word(0xd340fc00 | (32+shift)<<16 | 10<<5 | uint32(d)) // lsr xD, x10, #(32+shift)
+				} else {
+					a.word(0xd340fc00 | (32+shift)<<16 | 10<<5 | 10) // lsr x10, x10, #(32+shift)
+					a.aconst(11, value, false)
+					a.word(0x1b008000 | 11<<16 | uint32(l)<<10 | 10<<5 | uint32(d)) // msub wD, w10, w11, wL
+				}
+				return
+			}
+		}
+		a.aconst(10, value, wide)
+		divIns := uint32(0x1ac00800) // udiv
+		if signed {
+			divIns = 0x1ac00c00 // sdiv
+		}
+		if !rem {
+			a.arm(wide, divIns|10<<16|uint32(l)<<5|uint32(d))
+		} else {
+			a.arm(wide, divIns|10<<16|uint32(l)<<5|11)
+			a.arm(wide, 0x1b008000|10<<16|uint32(l)<<10|11<<5|uint32(d)) // msub d, 11, 10, l
+		}
+		return
+	}
+	// amd64 power-of-two strength reduction.
+	k := uint32(bits.TrailingZeros64(value))
+	if !signed {
+		if !rem {
+			if d != l {
+				e.registerMove(d, l, wide)
+			}
+			rex := byte(0x40) | d>>3
+			if wide {
+				rex |= 8
+			}
+			if rex != 0x40 {
+				a.bytes(rex)
+			}
+			a.bytes(0xc1, 0xe8|d&7, byte(k)) // shr d, k
+			return
+		}
+		if !wide || value-1 <= 0x7fffffff {
+			andOp := uint32(0x71)
+			if wide {
+				andOp = 0x83
+			}
+			e.x86ArithmeticImmediate(andOp, d, l, value-1)
+			return
+		}
+		if k == 32 {
+			e.registerMove(d, l, false) // mov r32d, r32l zero-extends low 32 bits
+			return
+		}
+		a.xconst(0, value-1)
+		if d != l {
+			e.registerMove(d, l, true)
+		}
+		e.x86RegisterBinary(0x21, d, 0, true) // and d, rax
+		return
+	}
+	// amd64 signed power-of-two (1 <= k < width-1).
+	e.registerMove(0, l, wide) // eax/rax = l
+	e.registerMove(1, 0, wide) // ecx/rcx = l
+	if k == 1 {
+		a.xop(wide, 0xc1, 0xe9, byte(width-1)) // shr ecx/rcx, width-1
+	} else {
+		a.xop(wide, 0xc1, 0xf9, byte(width-1)) // sar ecx/rcx, width-1
+		a.xop(wide, 0xc1, 0xe9, byte(width-k)) // shr ecx/rcx, width-k
+	}
+	a.xop(wide, 0x01, 0xc8) // add eax/rax, ecx/rcx
+	if !rem {
+		if k == 1 {
+			a.xop(wide, 0xd1, 0xf8) // sar eax/rax, 1
+		} else {
+			a.xop(wide, 0xc1, 0xf8, byte(k)) // sar eax/rax, k
+		}
+		e.registerMove(d, 0, wide)
+		return
+	}
+	if k <= 7 {
+		a.xop(wide, 0x83, 0xe0, byte(-int8(1<<k))) // and eax/rax, -(1<<k)
+	} else {
+		a.xop(wide, 0x81, 0xe0)
+		a.word(uint32(-int32(1 << k)))
+	}
+	if d != l {
+		e.registerMove(d, l, wide)
+	}
+	e.x86RegisterBinary(0x29, d, 0, wide) // sub d, eax/rax
 }

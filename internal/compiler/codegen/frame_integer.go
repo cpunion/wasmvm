@@ -190,6 +190,9 @@ func (e *functionEmitter) canFrameImmediate(op uint32, dst, left slots.Slot, val
 		_, ok := comparisonImmediate("arm64", integerWide(op), value)
 		return ok
 	}
+	if canRegisterDivRemImmediate("arm64", op, value) {
+		return true
+	}
 	_, ok := armRegisterImmediate(op, 9, 9, value)
 	return ok
 }
@@ -213,6 +216,8 @@ func (e *functionEmitter) frameImmediate(op uint32, dst, left slots.Slot, value 
 	if compare {
 		e.registerCompareImmediateFlags(l, op, value)
 		e.emitCompareResult(out, op)
+	} else if canRegisterDivRemImmediate("arm64", op, value) {
+		e.emitRegisterDivRemImmediate(op, out, l, value)
 	} else {
 		word, _ := armRegisterImmediate(op, out, l, value)
 		e.a.word(word)

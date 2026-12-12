@@ -29,20 +29,21 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	// ARM forwarding does not revive a literal overwritten by the original
 	// arithmetic result. Keep amd64's existing placement while investigating
 	// its observed hosted integer-loop regression.
-	if (e.a.arch != "arm64" || constant.Dst != original) && constant.Dst != in.Dst && !e.overwrittenBeforeExit(pc+2, constant.Dst) {
+	deadLiteral := end != pc+1 && e.f.Code[end].Dst == constant.Dst || e.isDeadTemp(pc, constant.Dst, 1) || e.overwrittenBeforeExit(end+1, constant.Dst)
+	if (e.a.arch != "arm64" || constant.Dst != original) && constant.Dst != in.Dst && !deadLiteral {
 		e.literal(constant)
 	}
 	skip := end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
-	e.skipCompareResult = skip
+	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 	if !e.registerImmediate(in.Op, in.Dst, in.A, bits) {
 		e.frameImmediate(in.Op, in.Dst, in.A, bits)
 	}
 	e.skipCompareResult = false
 	if end != pc+1 {
-		if !e.overwrittenBeforeExit(end+1, original) {
+		if !e.isDeadTemp(pc+1, original, 1) && !e.overwrittenBeforeExit(end+1, original) {
 			e.move(original, in.Dst)
 		}
-		if !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 			e.move(e.f.Code[end].Dst, in.Dst)
 		}
 	}

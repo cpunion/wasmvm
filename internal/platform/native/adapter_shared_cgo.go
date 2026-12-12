@@ -91,3 +91,10 @@ func enter(p, ctx unsafe.Pointer, integerOnly bool) Exit {
 	}
 	return Exit(C.wasmvm_enter(p, (*C.struct_wasmvm_record)(ctx)))
 }
+func enterTrapped(p, ctx, traps unsafe.Pointer, integerOnly bool) Exit {
+	var intOnly C.uint32_t
+	if integerOnly {
+		intOnly = 1
+	}
+	return Exit(C.wasmvm_enter_trapped(p, (*C.struct_wasmvm_record)(ctx), (*C.struct_wasmvm_trap_table)(traps), intOnly))
+}

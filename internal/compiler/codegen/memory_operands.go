@@ -113,7 +113,9 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 		return 0, false
 	}
 	load := e.f.Code[pc+2]
-	if !isMemoryAccess(load.Op) || load.A != p.original || !e.provenPCs[pc+2] || e.elidedPCs[pc+1] || e.elidedPCs[pc+2] {
+	proven := e.provenPCs[pc+2]
+	guarded := !proven && e.isGuardedMemoryAccess(load)
+	if !isMemoryAccess(load.Op) || load.A != p.original || (!proven && !guarded) || e.elidedPCs[pc+1] || e.elidedPCs[pc+2] {
 		return 0, false
 	}
 	isLoad, size := memoryAccess(load.Op)
@@ -126,9 +128,9 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 	offset := e.f.Sources[load.Source].Wasm.MemoryOffset()
 	maxOffset := uint64(0x7fffffff)
 	if e.a.arch == "arm64" {
-		maxOffset = 4095
+		maxOffset = 1<<24 - 1
 	}
-	if offset > maxOffset || p.original != load.Dst && !e.overwrittenBeforeExit(pc+3, p.original) {
+	if offset > maxOffset || p.original != load.Dst && !e.isDeadTemp(pc+1, p.original, 1) && !e.overwrittenBeforeExit(pc+3, p.original) {
 		return 0, false
 	}
 	// The range proof came from a normal i32 definition. Use a narrow scratch
@@ -144,12 +146,20 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 			index = 0
 		}
 	}
+	if guarded {
+		e.beginGuardTrap(e.f.Sources[load.Source].Wasm.Offset)
+	}
 	if e.a.arch == "arm64" {
 		e.memoryARM64Indexed(load, true, size, index, uint32(offset), scale)
 	} else {
 		e.memoryAMD64Indexed(load, true, size, index, uint32(offset), scale)
 	}
-	e.boundsElided++
+	if guarded {
+		e.finishGuardTrap()
+	}
+	if proven {
+		e.boundsElided++
+	}
 	e.directMemoryOperands++
 	return pc + 2, true
 }

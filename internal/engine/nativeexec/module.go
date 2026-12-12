@@ -20,16 +20,20 @@ import (
 )
 
 type Module struct {
-	code    *native.Code
-	entries []functionEntries
-	first   uint32
-	linked  bool
+	code            *native.Code
+	entries         []functionEntries
+	first           uint32
+	linked          bool
+	maxInlineSlots  uint32
+	maxInlineFrames uint32
 }
 type Lease struct {
-	code    *native.Lease
-	entries []functionEntries
-	first   uint32
-	linked  bool
+	code            *native.Lease
+	entries         []functionEntries
+	first           uint32
+	linked          bool
+	maxInlineSlots  uint32
+	maxInlineFrames uint32
 }
 
 type functionEntries struct {
@@ -97,6 +101,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	var minimum uint32
 	var hasMax bool
 	var maximum uint32
+	var memory0Index64 bool
 	var importedFunctions uint32
 	var tables, memories uint32
 	var shared []bool
@@ -110,10 +115,13 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			shared = append(shared, im.Memory.Shared)
 			pageSizes = append(pageSizes, im.Memory.PageBytes())
 			memories++
-			if memories == 1 && !im.Memory.Index64 {
-				minimum = uint32(im.Memory.Min)
-				if im.Memory.HasMax && im.Memory.PageBytes() == 65536 && im.Memory.Max <= 65536 {
-					hasMax, maximum = true, uint32(im.Memory.Max)
+			if memories == 1 {
+				memory0Index64 = im.Memory.Index64
+				if !im.Memory.Index64 {
+					minimum = uint32(im.Memory.Min)
+					if im.Memory.HasMax && im.Memory.PageBytes() == 65536 && im.Memory.Max <= 65536 {
+						hasMax, maximum = true, uint32(im.Memory.Max)
+					}
 				}
 			}
 		}
@@ -133,12 +141,16 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	for _, g := range definition.Globals {
 		globals = append(globals, g.Type)
 	}
-	if len(definition.Memories) != 0 && memories == uint32(len(definition.Memories)) && !definition.Memories[0].Index64 {
-		minimum = uint32(definition.Memories[0].Min)
-		if definition.Memories[0].HasMax && definition.Memories[0].PageBytes() == 65536 && definition.Memories[0].Max <= 65536 {
-			hasMax, maximum = true, uint32(definition.Memories[0].Max)
+	if len(definition.Memories) != 0 && memories == uint32(len(definition.Memories)) {
+		memory0Index64 = definition.Memories[0].Index64
+		if !definition.Memories[0].Index64 {
+			minimum = uint32(definition.Memories[0].Min)
+			if definition.Memories[0].HasMax && definition.Memories[0].PageBytes() == 65536 && definition.Memories[0].Max <= 65536 {
+				hasMax, maximum = true, uint32(definition.Memories[0].Max)
+			}
 		}
 	}
+	guardedMemory0 := native.GuardPagesSupported() && memories == 1 && !shared[0] && pageSizes[0] == 65536 && !memory0Index64
 	out.first = importedFunctions
 	out.entries = make([]functionEntries, len(m.Functions))
 	hasCalls := false
@@ -185,6 +197,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	out.linked = linkedCallees != nil
 	relocations := [2][]codegen.CallRelocation{}
 	dispatchSites := [2][]uint32{}
+	var trapSites []native.TrapSite
 	var dispatchBytes uint64
 	var targets [2]map[uint32]uint32
 	if out.linked {
@@ -209,6 +222,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				if len(bySignature[key]) < 4 {
 					bySignature[key] = append(bySignature[key], importedFunctions+uint32(i))
 				}
+			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
+				leafCandidates[importedFunctions+uint32(i)] = true
 			}
 		}
 		indirect = map[uint32][]uint32{}
@@ -241,6 +256,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		config.LinkedCallees, config.LinkedGlobals = linkedCallees, linkedGlobals
 		config.NativeFrameRegisters = tier != 1 && linkedCallees != nil
 		config.NativeCallLimits = config.NativeFrameRegisters
+		config.GuardedMemory = tier != 1 && guardedMemory0
 		config.SharedDispatch = true
 		if linkedCallees != nil {
 			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
@@ -313,6 +329,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				indexes.expanded, indexes.inlineSlots, indexes.hasExpansion = index, body.InlineSlots, true
 				indexes.inlineFrames = body.InlineFrames
 				indexes.usesRuntimeData = body.UsesRuntimeData
+				out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
+				out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
 			}
 			indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
 			usesMemory = usesMemory || body.UsesMemory
@@ -320,14 +338,22 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			for _, site := range body.DispatchRelocations {
 				dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
 			}
-			if tier != 2 && out.linked {
+			if out.linked && (tier != 2 || policy == 0) {
 				targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
 			}
 			for _, relocation := range body.CallRelocations {
 				relocation.Offset += uint32(len(code))
 				relocations[policy] = append(relocations[policy], relocation)
 			}
-			entries = append(entries, uint32(len(code)))
+			baseOffset := uint32(len(code))
+			for _, site := range body.TrapSites {
+				trapSites = append(trapSites, native.TrapSite{
+					PCOffset:      baseOffset + site.PCOffset,
+					HandlerOffset: baseOffset + site.HandlerOffset,
+					Source:        site.Source,
+				})
+			}
+			entries = append(entries, baseOffset)
 			code = append(code, body.Entry.Code...)
 			out.entries[row] = indexes
 		}
@@ -367,6 +393,24 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			out.entries[f] = entry
 		}
 	}
+	if out.linked && out.maxInlineFrames != 0 {
+		anyRuntimeData := false
+		for _, entry := range out.entries {
+			if entry.hasExpansion && entry.usesRuntimeData {
+				anyRuntimeData = true
+				break
+			}
+		}
+		if anyRuntimeData {
+			for f, entry := range out.entries {
+				entry.directRuntimeData = true
+				if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
+					entry.globals = linkedGlobals
+				}
+				out.entries[f] = entry
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -375,11 +419,19 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		if err != nil {
 			return nil, err
 		}
-		publish := native.Publish
-		if integerOnly {
-			publish = native.PublishIntegerCode
+		if len(trapSites) != 0 {
+			if integerOnly {
+				out.code, err = native.PublishIntegerCodeTrapped(code, entries, trapSites, limits.MaxCodeBytes)
+			} else {
+				out.code, err = native.PublishTrapped(code, entries, trapSites, limits.MaxCodeBytes)
+			}
+		} else {
+			publish := native.Publish
+			if integerOnly {
+				publish = native.PublishIntegerCode
+			}
+			out.code, err = publish(code, entries, limits.MaxCodeBytes)
 		}
-		out.code, err = publish(code, entries, limits.MaxCodeBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -387,7 +439,13 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	return out, nil
 }
 func (m *Module) Acquire() (*Lease, error) {
-	l := &Lease{entries: m.entries, linked: m.linked, first: m.first}
+	l := &Lease{
+		entries:         m.entries,
+		linked:          m.linked,
+		first:           m.first,
+		maxInlineSlots:  m.maxInlineSlots,
+		maxInlineFrames: m.maxInlineFrames,
+	}
 	if m.code != nil {
 		var err error
 		l.code, err = m.code.Acquire()

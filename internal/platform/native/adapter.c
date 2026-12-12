@@ -3,10 +3,17 @@
 #define _GNU_SOURCE
 #include "adapter.h"
 #include <fenv.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <sys/sysctl.h>
 #endif
@@ -45,7 +52,6 @@ void wasmvm_cpu_probe(uint32_t *ecx1, uint32_t *ebx7, uint32_t *ecx7, uint64_t *
 #endif
 }
 #ifdef __APPLE__
-#include <pthread.h>
 #include <libkern/OSCacheControl.h>
 
 /* One bounded MAP_JIT arena also supports hardened processes which permit only
@@ -149,8 +155,16 @@ void *wasmvm_reserve(size_t maximum) {
     long page = sysconf(_SC_PAGESIZE);
     size_t rounded = page > 0 ? wasmvm_page_round(maximum ? maximum : 1, (size_t)page) : 0;
     if (!rounded) return NULL;
-    void *p = mmap(NULL, rounded, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void *p = mmap(NULL, rounded, PROT_NONE, flags, -1, 0);
     return p == MAP_FAILED ? NULL : p;
+}
+int wasmvm_guard_pages_supported(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    return page > 0 && page <= 65536 && (65536 % page) == 0;
 }
 int wasmvm_commit(void *p, size_t previous, size_t size) {
     long page = sysconf(_SC_PAGESIZE);
@@ -243,6 +257,159 @@ uint32_t wasmvm_enter(const void *entry, struct wasmvm_record *ctx) {
 }
 uint32_t wasmvm_enter_integer(const void *entry, struct wasmvm_record *ctx) {
     return wasmvm_enter_impl(entry, ctx, 1);
+}
+
+struct wasmvm_trap_table {
+    uintptr_t base;
+    uintptr_t end;
+    size_t count;
+    struct wasmvm_trap_site sites[];
+};
+
+struct wasmvm_active_trap {
+    const struct wasmvm_trap_table *table;
+    struct wasmvm_record *ctx;
+};
+
+static pthread_once_t wasmvm_trap_once = PTHREAD_ONCE_INIT;
+static pthread_key_t wasmvm_trap_key;
+static int wasmvm_trap_ready = 0;
+static struct sigaction wasmvm_prev_segv;
+static struct sigaction wasmvm_prev_bus;
+
+static void wasmvm_trap_signal_handler(int sig, siginfo_t *si, void *uap) {
+    if (__atomic_load_n(&wasmvm_trap_ready, __ATOMIC_ACQUIRE) && si != NULL && uap != NULL) {
+        struct wasmvm_active_trap *active =
+            (struct wasmvm_active_trap *)pthread_getspecific(wasmvm_trap_key);
+        if (active != NULL && active->table != NULL && active->ctx != NULL) {
+            const struct wasmvm_trap_table *table = active->table;
+            ucontext_t *uc = (ucontext_t *)uap;
+#if defined(__APPLE__) && defined(__aarch64__)
+            uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#elif defined(__linux__) && defined(__x86_64__)
+            uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#else
+            uintptr_t pc = 0;
+#endif
+            if (pc >= table->base && pc < table->end) {
+                uintptr_t mem_base = (uintptr_t)active->ctx->memory_base;
+                uintptr_t fault_addr = (uintptr_t)si->si_addr;
+                if (mem_base != 0 && fault_addr >= mem_base &&
+                    (fault_addr - mem_base) < ((uintptr_t)6 << 30)) {
+                    uint32_t offset = (uint32_t)(pc - table->base);
+                    size_t lo = 0, hi = table->count;
+                    while (lo < hi) {
+                        size_t mid = lo + (hi - lo) / 2;
+                        uint32_t mid_pc = table->sites[mid].pc_offset;
+                        if (mid_pc < offset) {
+                            lo = mid + 1;
+                        } else if (mid_pc > offset) {
+                            hi = mid;
+                        } else {
+                            active->ctx->source = table->sites[mid].source;
+#if defined(__APPLE__) && defined(__aarch64__)
+                            uc->uc_mcontext->__ss.__pc =
+                                (__uint64_t)(table->base + table->sites[mid].handler_offset);
+#elif defined(__linux__) && defined(__x86_64__)
+                            uc->uc_mcontext.gregs[REG_RIP] =
+                                (greg_t)(table->base + table->sites[mid].handler_offset);
+#endif
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const struct sigaction *prev = (sig == SIGBUS) ? &wasmvm_prev_bus : &wasmvm_prev_segv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction != NULL) {
+        prev->sa_sigaction(sig, si, uap);
+        return;
+    }
+    if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+        prev->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+}
+
+static void wasmvm_install_trap_handlers(void) {
+    if (!wasmvm_guard_pages_supported()) {
+        return;
+    }
+    if (pthread_key_create(&wasmvm_trap_key, NULL) != 0) {
+        return;
+    }
+    if (sigaction(SIGSEGV, NULL, &wasmvm_prev_segv) != 0 ||
+        sigaction(SIGBUS, NULL, &wasmvm_prev_bus) != 0) {
+        pthread_key_delete(wasmvm_trap_key);
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = wasmvm_trap_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) {
+        pthread_key_delete(wasmvm_trap_key);
+        return;
+    }
+    if (sigaction(SIGBUS, &sa, NULL) != 0) {
+        sigaction(SIGSEGV, &wasmvm_prev_segv, NULL);
+        pthread_key_delete(wasmvm_trap_key);
+        return;
+    }
+    __atomic_store_n(&wasmvm_trap_ready, 1, __ATOMIC_RELEASE);
+}
+
+struct wasmvm_trap_table *wasmvm_trap_table_create(const void *code_base, size_t code_size,
+                                                   const struct wasmvm_trap_site *sites, size_t count) {
+    if (code_base == NULL || code_size == 0 || sites == NULL || count == 0) {
+        return NULL;
+    }
+    if (count > (SIZE_MAX - sizeof(struct wasmvm_trap_table)) / sizeof(struct wasmvm_trap_site)) {
+        return NULL;
+    }
+    pthread_once(&wasmvm_trap_once, wasmvm_install_trap_handlers);
+    if (!__atomic_load_n(&wasmvm_trap_ready, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+    struct wasmvm_trap_table *table =
+        (struct wasmvm_trap_table *)malloc(sizeof(*table) + count * sizeof(struct wasmvm_trap_site));
+    if (table == NULL) {
+        return NULL;
+    }
+    table->base = (uintptr_t)code_base;
+    table->end = table->base + code_size;
+    table->count = count;
+    memcpy(table->sites, sites, count * sizeof(struct wasmvm_trap_site));
+    return table;
+}
+
+void wasmvm_trap_table_destroy(struct wasmvm_trap_table *table) {
+    free(table);
+}
+
+uint32_t wasmvm_enter_trapped(const void *entry, struct wasmvm_record *ctx,
+                              const struct wasmvm_trap_table *traps, uint32_t integer_only) {
+    if (traps == NULL) {
+        return wasmvm_enter_impl(entry, ctx, integer_only);
+    }
+    if (!__atomic_load_n(&wasmvm_trap_ready, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    void *prev = pthread_getspecific(wasmvm_trap_key);
+    struct wasmvm_active_trap active = { traps, ctx };
+    pthread_setspecific(wasmvm_trap_key, &active);
+    __asm__ volatile("" ::: "memory");
+    uint32_t result = wasmvm_enter_impl(entry, ctx, integer_only);
+    __asm__ volatile("" ::: "memory");
+    pthread_setspecific(wasmvm_trap_key, prev);
+    return result;
 }
 
 uint64_t wasmvm_layout(uint32_t field) {

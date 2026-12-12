@@ -7,10 +7,10 @@ import "github.com/cpunion/wasmvm/internal/compiler/slots"
 // one cold-use credit for every discounted operation. This only changes stable
 // register selection; ordinary lowering and independent PCs remain unchanged.
 func (e *functionEmitter) immediateRegisterCosts(weights, frequencies []uint64, regions map[int]memoryRegion) {
-	if e.a.arch != "amd64" || !e.unmetered {
+	if (e.a.arch != "amd64" && e.a.arch != "arm64") || !e.unmetered {
 		return
 	}
-	scan := functionEmitter{f: e.f}
+	scan := functionEmitter{f: e.f, guardedMemory: e.guardedMemory}
 	region := memoryRegion{end: -1}
 	for pc, literal := range e.f.Code {
 		if next, ok := regions[pc]; ok {
@@ -29,9 +29,23 @@ func (e *functionEmitter) immediateRegisterCosts(weights, frequencies []uint64, 
 			continue
 		}
 		bits := e.f.Sources[literal.Source].Wasm.Bits
-		_, arithmetic := x86ImmediateGroup(in.Op, bits)
-		if !arithmetic && !(in.Op >= 0x74 && in.Op <= 0x78 || in.Op >= 0x86 && in.Op <= 0x8a) {
-			continue
+		if e.a.arch == "arm64" {
+			var encodable bool
+			if in.Op >= 0x46 && in.Op <= 0x5a && in.Op != 0x50 {
+				_, encodable = comparisonImmediate("arm64", integerWide(in.Op), bits)
+			} else if canRegisterDivRemImmediate("arm64", in.Op, bits) {
+				encodable = true
+			} else {
+				_, encodable = armRegisterImmediate(in.Op, 9, 9, bits)
+			}
+			if !encodable {
+				continue
+			}
+		} else {
+			_, arithmetic := x86ImmediateGroup(in.Op, bits)
+			if !arithmetic && !canRegisterDivRemImmediate("amd64", in.Op, bits) && !(in.Op >= 0x74 && in.Op <= 0x78 || in.Op >= 0x86 && in.Op <= 0x8a) {
+				continue
+			}
 		}
 		weights[literal.Dst] -= frequency(frequencies, pc+1) - 1
 		scan.regionEnd = 0
