@@ -105,7 +105,13 @@ func TestComparisonFlagsPollPublishesBoolean(t *testing.T) {
 		return
 	}
 	for _, padding := range []int{0, 254} {
-		f := &slots.Function{Slots: []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32}, Sources: []ir.Source{{}}, Args: []slots.Slot{2}, Edges: []slots.Edge{{PC: 3}, {PC: 3}}, Code: []slots.Instruction{
+		// padding=0 exercises a back-edge poll on compareBranchFallthrough;
+		// padding=254 exercises a 256-PC boundary poll with forward edges.
+		target0 := uint32(1)
+		if padding != 0 {
+			target0 = 3
+		}
+		f := &slots.Function{Slots: []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32}, Sources: []ir.Source{{}}, Args: []slots.Slot{2}, Edges: []slots.Edge{{PC: target0}, {PC: 3}}, Code: []slots.Instruction{
 			{Op: 1, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
 			{Op: 0x49, Dst: 2, A: 0, B: 1, C: slots.NoSlot},
 			{Op: slots.ControlBase + uint32(ir.If), Dst: slots.NoSlot, A: 2, B: slots.NoSlot, C: slots.NoSlot, Count: 2},

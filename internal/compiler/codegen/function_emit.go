@@ -500,17 +500,38 @@ func (e *functionEmitter) edge(index uint32, pcs []int, next int) {
 	}
 }
 
-// Interrupt polling is distinct from a scheduling round trip. A straight-line
-// sequence has at most 256 slot instructions between polls; every real control
-// transfer also polls, so arbitrary forward/backward edges cannot evade it.
-// A no-copy jump to the next PC is ordinary fallthrough and cannot skip a poll.
-func (e *functionEmitter) fallthroughEdge(pc int) bool {
+// Interrupt polling is distinct from a scheduling round trip. Straight-line
+// sequences poll at every 256-PC boundary, calls and returns always poll, and
+// branches poll on every back-edge, non-fallthrough 256-PC bucket crossing, or
+// large copy edge. Short intra-bucket forward branches and traps cannot form
+// cycles or skip a 256-PC boundary, keeping polling latency strictly bounded.
+func (e *functionEmitter) needsControlPoll(pc int) bool {
 	in := e.f.Code[pc]
-	if in.Op != slots.ControlBase+uint32(ir.Jump) {
+	kind := ir.TermKind(in.Op - slots.ControlBase)
+	var count uint32
+	switch kind {
+	case ir.Return:
+		return true
+	case ir.Jump:
+		count = 1
+	case ir.If, ir.IfNull:
+		count = 2
+	case ir.Table:
+		count = in.Count
+	default:
 		return false
 	}
-	edge := e.f.Edges[in.Extra]
-	return edge.PC == uint32(pc+1) && edge.Count == 0
+	bucket := uint32(pc) / 256
+	for i := uint32(0); i < count; i++ {
+		edge := e.f.Edges[in.Extra+i]
+		if edge.PC == uint32(pc+1) && edge.Count == 0 {
+			continue
+		}
+		if edge.PC <= uint32(pc) || edge.PC/256 != bucket || edge.Count > 32 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *functionEmitter) interrupt(pc uint32) {

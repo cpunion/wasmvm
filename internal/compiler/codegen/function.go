@@ -531,7 +531,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		src := f.Sources[in.Source]
 		isControl := in.Op >= slots.ControlBase
 		if unmetered {
-			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && !e.fallthroughEdge(pc) {
+			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && e.needsControlPoll(pc) {
 				e.interrupt(uint32(pc))
 			}
 		} else {
@@ -714,10 +714,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 		a.mark(pcs[pc])
 		if f.Code[pc].Op == slots.ControlBase+uint32(ir.If) {
-			e.interrupt(uint32(pc))
+			if pc%256 == 0 || e.needsControlPoll(pc) {
+				e.interrupt(uint32(pc))
+			}
 			e.conditionalEdges(f.Code[pc], pcs, -1)
 		} else if f.Code[pc].Op == slots.ControlBase+uint32(ir.Jump) {
-			e.interrupt(uint32(pc))
+			if pc%256 == 0 || e.needsControlPoll(pc) {
+				e.interrupt(uint32(pc))
+			}
 			e.edge(f.Code[pc].Extra, pcs, -1)
 		} else {
 			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) && !((f.Code[pc].Op == 0x23 || f.Code[pc].Op == 0x24) && e.globalInstruction(f.Code[pc], config)) {

@@ -594,12 +594,59 @@ func (e *functionEmitter) emitCallStart(pcs []int, initial *registerPlan) int {
 	}
 	incoming := e.callArgumentPlan(initial)
 	e.callEnvironment()
+	incoming = e.callZeroEntryRegisters(initial, incoming)
 	e.useRegisterPlan(incoming)
 	// Allocation entry stubs reload and dispatch an arbitrary context PC.
 	// Fresh calls establish only the first plan, then enter the original PC.
 	e.transitionRegisters(initial)
 	e.a.branch(pcs[0], false, 0)
 	return entry
+}
+
+// Fresh private calls already cleared every non-parameter slot in the callee
+// frame. Materialize zero directly into non-parameter register homes instead
+// of reloading just-zeroed frame words from memory.
+func (e *functionEmitter) callZeroEntryRegisters(initial, incoming *registerPlan) *registerPlan {
+	if initial == nil || len(e.f.Code) == 0 {
+		return incoming
+	}
+	params := slots.Slot(len(e.f.Signature.Params))
+	for _, slot := range initial.slots {
+		if e.frameRead(slot) < params {
+			continue
+		}
+		if reg, ok := initial.homes[slot]; ok {
+			if e.a.arch == "arm64" {
+				e.a.word(0xaa1f03e0 | uint32(reg)) // mov xR, xzr
+			} else {
+				e.a.xconst(reg, 0)
+			}
+			if incoming == nil {
+				incoming = &registerPlan{homes: map[slots.Slot]byte{}}
+			} else if incoming.homes == nil {
+				incoming.homes = map[slots.Slot]byte{}
+			}
+			incoming.homes[slot] = reg
+			incoming.slots = append(incoming.slots, slot)
+		} else if freg, ok := initial.floats[slot]; ok {
+			if e.a.arch == "arm64" {
+				e.a.word(0x9e6703e0 | uint32(freg)) // fmov dR, xzr
+			} else {
+				if freg >= 8 {
+					e.a.bytes(0x45)
+				}
+				e.a.bytes(0x0f, 0x57, 0xc0|(freg&7)<<3|(freg&7)) // xorps xmmR, xmmR
+			}
+			if incoming == nil {
+				incoming = &registerPlan{floats: map[slots.Slot]byte{}}
+			} else if incoming.floats == nil {
+				incoming.floats = map[slots.Slot]byte{}
+			}
+			incoming.floats[slot] = freg
+			incoming.slots = append(incoming.slots, slot)
+		}
+	}
+	return incoming
 }
 
 // Install carried values before restoring runtime bindings, just as private
@@ -649,12 +696,18 @@ func (e *functionEmitter) callArgumentPlan(initial *registerPlan) *registerPlan 
 
 func (e *functionEmitter) callEnvironment() {
 	if e.usesMemory && (!e.memoryViews || e.sharedDefaultMemory) {
-		// Match the ordinary pre-allocation entry: cached runtime words
-		// still belong to the callee until the reload below.
-		runtimeRegisters := e.runtimeRegisters
-		e.runtimeRegisters = nil
-		e.prepareMemory()
-		e.runtimeRegisters = runtimeRegisters
+		if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && nativeabi.MemorySizeOffset == nativeabi.MemoryBaseOffset+8 {
+			// Ordinary entry validated the stable private memory base and size
+			// for this native run; private calls and returns never grow memory.
+			e.callPair(5, 6, e.callContext(), uint32(nativeabi.MemoryBaseOffset), false)
+		} else {
+			// Match the ordinary pre-allocation entry: cached runtime words
+			// still belong to the callee until the reload below.
+			runtimeRegisters := e.runtimeRegisters
+			e.runtimeRegisters = nil
+			e.prepareMemory()
+			e.runtimeRegisters = runtimeRegisters
+		}
 	}
 	e.reloadVectorConstants()
 	e.prepareConstants()

@@ -145,6 +145,38 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 			}
 		}
 	}
+	if e.a.arch == "arm64" && !proven && !wide && !(e.memoryViews && e.sharedDefaultMemory) && (!vector || vectorDirectMemory(in.Op)) {
+		if r, ok := e.registers[in.A]; ok {
+			if offset == 0 && size == 1 {
+				e.a.word(0xeb20423f | uint32(r)<<16) // cmp x17, wR, uxtw
+				e.a.branch(trap, true, 9)            // b.ls trap
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 16, r, 0)
+				} else {
+					e.memoryARM64(in, load, size, 16, r, 0)
+				}
+				return
+			}
+			if end := offset + uint64(size); end < 4096 && !e.memoryViews && e.memoryMinimum >= end {
+				// Compute the maximum valid index from the bound length off the
+				// dynamic address critical path, then address with UXTW.
+				e.a.word(0xd100022a | uint32(end)<<10) // sub x10, x17, #(offset+size)
+				e.a.word(0xeb20415f | uint32(r)<<16)   // cmp x10, wR, uxtw
+				e.a.branch(trap, true, 3)              // b.lo trap
+				base := byte(16)
+				if offset != 0 {
+					e.a.word(0x91000209 | uint32(offset)<<10) // add x9, x16, #offset
+					base = 9
+				}
+				if vector {
+					e.vectorMemoryARM64(in, load, size, base, r, 0)
+				} else {
+					e.memoryARM64(in, load, size, base, r, 0)
+				}
+				return
+			}
+		}
+	}
 	e.slotLoad(in.A, 0, false, wide)
 	if e.a.arch == "arm64" {
 		if wide && offset != 0 {

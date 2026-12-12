@@ -177,6 +177,19 @@ func (e *functionEmitter) emitMemoryGuard(g memoryGuard, cold int) {
 // permits an exact 2^32 end. W9 zero-extends before the final 64-bit length check;
 // the original mutable operand is unchanged on either checked fallback.
 func (e *functionEmitter) compactMemoryGuardARM64(g memoryGuard, cold int) {
+	if g.before == 0 && g.after < 4096 && !e.memoryViews && e.memoryMinimum >= g.after {
+		if r, cached := e.registers[g.address]; cached {
+			if g.after == 1 {
+				e.a.word(0xeb20423f | uint32(r)<<16) // cmp x17, wR, uxtw
+				e.a.branch(cold, true, 9)            // b.ls cold
+			} else {
+				e.a.word(0xd100022a | uint32(g.after)<<10) // sub x10, x17, #after
+				e.a.word(0xeb20415f | uint32(r)<<16)       // cmp x10, wR, uxtw
+				e.a.branch(cold, true, 3)                  // b.lo cold
+			}
+			return
+		}
+	}
 	r, cached := e.registers[g.address]
 	if !cached {
 		e.slotLoad(g.address, 0, false, false)
