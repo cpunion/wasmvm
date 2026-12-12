@@ -47,9 +47,12 @@ func (e *functionEmitter) memoryGuards(start, end int, proven map[int]bool) (map
 	get := func(s slots.Slot) affineAddress {
 		v, ok := values[s]
 		if !ok && local(s) {
-			v = affineAddress{root: addressRoot{s, versions[s]}, affine: true}
+			return affineAddress{root: addressRoot{s, versions[s]}, affine: true}
 		}
 		if v.affine && versions[v.root.local] != v.root.version {
+			if local(s) {
+				return affineAddress{root: addressRoot{s, versions[s]}, affine: true}
+			}
 			v.affine = false
 		}
 		return v
@@ -60,7 +63,9 @@ func (e *functionEmitter) memoryGuards(start, end int, proven map[int]bool) (map
 		}
 		if local(s) {
 			versions[s]++
-			v.root, v.bias, v.affine = addressRoot{s, versions[s]}, 0, true
+			if !v.affine || v.root.local == s {
+				v.root, v.bias, v.affine = addressRoot{s, versions[s]}, 0, true
+			}
 		}
 		values[s] = v
 	}

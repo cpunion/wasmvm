@@ -152,12 +152,10 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		// Wasm function indices occupy one word in the private call record.
 		// Reject a malformed standalone context instead of truncating its ID.
 		e.callMemory(0, e.callContext(), uint32(nativeabi.FunctionOffset)+4, false, true)
-		e.callTest(0)
-		e.branch(fallback, "ne")
+		e.callBranchZero(0, fallback, true)
 	}
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
-	e.callTest(2)
-	e.branch(fallback, "eq")
+	e.callBranchZero(2, fallback, false)
 	if !e.nativeCallLimits {
 		e.callLoad(1, e.callReg(2), nativeabi.CallCapacityOffset)
 		if e.frameRegisters {
@@ -168,12 +166,19 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		}
 		e.branch(fallback, "hs")
 	}
-	e.callLoad(1, e.callReg(2), nativeabi.CallDepthOffset)
-	if e.frameRegisters {
+	pairedLimits := e.a.arch == "arm64" && e.nativeCallLimits && e.frameRegisters && !indirect
+	if pairedLimits {
+		// CallSlots (16) and CallDepth (24) are adjacent words in the call header.
+		e.callPair(7, 1, e.callReg(2), nativeabi.CallSlotsOffset, false)
 		e.callCompare(callDepth, 1)
 	} else {
-		e.callStateLoad(0, nativeabi.DepthOffset)
-		e.callCompare(0, 1)
+		e.callLoad(1, e.callReg(2), nativeabi.CallDepthOffset)
+		if e.frameRegisters {
+			e.callCompare(callDepth, 1)
+		} else {
+			e.callStateLoad(0, nativeabi.DepthOffset)
+			e.callCompare(0, 1)
+		}
 	}
 	e.branch(fallback, "hs")
 	e.callStateLoad(0, nativeabi.UsedOffset)
@@ -187,8 +192,12 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		e.callConst(1, uint64(len(e.f.Slots)+len(callee.Slots))*16)
 	}
 	e.callAdd(0, 0, 1)
-	e.callLoad(1, e.callReg(2), nativeabi.CallSlotsOffset)
-	e.callCompare(1, 0)
+	if pairedLimits {
+		e.callCompare(7, 0)
+	} else {
+		e.callLoad(1, e.callReg(2), nativeabi.CallSlotsOffset)
+		e.callCompare(1, 0)
+	}
 	e.branch(fallback, "lo")
 	if !e.nativeCallLimits {
 		e.callLoad(1, e.callContext(), uint32(nativeabi.CapacityOffset))
@@ -210,29 +219,54 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 		e.callLoad(4, e.callContext(), uint32(nativeabi.ArenaOffset))
 		e.callAdd(4, 4, 0)
 	}
+	needsCancelled := indirect
 	if indirect {
 		e.callLoad(5, e.callContext(), uint32(nativeabi.PayloadOffset))
 		e.callMemory(5, e.callReg(5), 0, false, true)
 		e.callZeroDynamic(count, cancelled)
 	} else {
+		if uint32(len(callee.Slots))-count >= 256 {
+			needsCancelled = true
+		}
 		e.callZero(uint32(len(callee.Slots)), count, cancelled)
 	}
 	args := e.f.Args[in.Extra : in.Extra+count]
 	if len(args) <= 8 {
 		for i, slot := range args {
+			typ := e.f.Slots[slot]
+			carrier, hasCarrier := e.callArgumentRegister(len(args), i, typ)
+			if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && !indirect && (typ == wasm.I32 || typ == wasm.I64) {
+				if reg, ok := e.registers[e.frameRead(slot)]; ok {
+					// Guest registers survive spillRegisters and callZero on ARM64;
+					// write the child slot directly without reloading from the caller frame.
+					a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(reg)) // stp xReg, xzr, [x15, #i*16]
+					if hasCarrier {
+						e.registerMove(e.callReg(carrier), reg, true)
+					}
+					continue
+				}
+				low := byte(0)
+				if hasCarrier {
+					low = carrier
+				}
+				e.callLoad(low, e.callFrame(), uint32(slot)*16)
+				a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(e.callReg(low))) // stp xLow, xzr, [x15, #i*16]
+				continue
+			}
 			low := byte(0)
-			if carrier, ok := e.callArgumentRegister(len(args), i, e.f.Slots[slot]); ok {
+			if hasCarrier {
 				low = carrier
 			}
 			e.callPair(low, 1, e.callFrame(), uint32(slot)*16, false)
 			e.callPair(low, 1, e.callReg(4), uint32(i)*16, true)
 		}
 	} else {
+		needsCancelled = true
 		e.callAddress(inputs, 6)
 		e.callAddress(parameters, 7)
 		e.callCopy(count, cancelled)
 	}
-	e.callMeta(false)
+	e.callMeta(false, len(args) <= 8)
 	if e.nativeFunction != 0 {
 		// Both halves are compiler constants. Publish their complete packed
 		// word with one store; the remaining record words stay full width.
@@ -309,19 +343,18 @@ func (e *functionEmitter) linkedCall(pc int, callee *slots.Function) bool {
 			a.word(uint32(i))
 		}
 	}
-	a.mark(cancelled)
-	if a.arch == "arm64" {
-		a.word(0xd50339bf)
+	source := e.f.Sources[in.Source].Wasm.Offset
+	plan := e.currentRegisterPlan()
+	if needsCancelled {
+		e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
+			label: cancelled, pc: uint32(pc), cont: uint32(pc + 1), source: source,
+			status: nativeabi.Call, raw: true, fence: true, registers: plan,
+		})
 	}
-	e.contextConst(nativeabi.SourceOffset, e.f.Sources[in.Source].Wasm.Offset)
-	e.callRawLeave(nativeabi.Call, uint64(pc), uint64(pc+1))
-	a.mark(fallback)
-	e.contextConst(nativeabi.SourceOffset, e.f.Sources[in.Source].Wasm.Offset)
-	if indirect {
-		e.callRawLeave(nativeabi.Call, uint64(pc), uint64(pc+1))
-	} else {
-		e.leave(nativeabi.Call, uint64(pc), uint64(pc+1))
-	}
+	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
+		label: fallback, pc: uint32(pc), cont: uint32(pc + 1), source: source,
+		status: nativeabi.Call, raw: indirect, registers: plan,
+	})
 	return true
 }
 
@@ -343,10 +376,8 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	a := e.a
 	fallback := a.label()
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
-	e.callTest(2)
-	e.branch(fallback, "eq")
-	e.callTest(callTop)
-	e.branch(fallback, "eq")
+	e.callBranchZero(2, fallback, false)
+	e.callBranchZero(callTop, fallback, false)
 	e.callStateLoad(0, nativeabi.UsedOffset)
 	e.callConst(1, uint64(len(callee.Slots))*16)
 	e.callAdd(0, 0, 1)
@@ -360,7 +391,7 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	}
 	e.callCancelled(fallback)
 	e.spillRegisters()
-	e.callMeta(true)
+	e.callMeta(true, true)
 	// Mark the surviving parent record as having a tail-replaced child so frame
 	// adoption validates result compatibility rather than the original target.
 	e.callMemory(0, e.callReg(3), nativeabi.CallPCOffset, false, true)
@@ -385,9 +416,10 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	a.mark(jump)
 	a.branch(e.start, false, 0)
 	e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, target})
-	a.mark(fallback)
-	e.contextConst(nativeabi.SourceOffset, e.f.Sources[in.Source].Wasm.Offset)
-	e.leave(nativeabi.Call, uint64(pc), uint64(pc))
+	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
+		label: fallback, pc: uint32(pc), cont: uint32(pc), source: e.f.Sources[in.Source].Wasm.Offset,
+		status: nativeabi.Call, registers: e.currentRegisterPlan(),
+	})
 	return true
 }
 
@@ -451,15 +483,13 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	a := e.a
 	fallback, cancelled, sources := a.label(), a.label(), a.label()
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
-	e.callTest(2)
-	e.branch(fallback, "eq")
+	e.callBranchZero(2, fallback, false)
 	if e.frameRegisters {
-		e.callTest(callTop)
+		e.callBranchZero(callTop, fallback, false)
 	} else {
 		e.callTopLoad(0)
-		e.callTest(0)
+		e.callBranchZero(0, fallback, false)
 	}
-	e.branch(fallback, "eq")
 	in := e.f.Code[pc]
 	scalar := false
 	var source slots.Slot
@@ -477,13 +507,18 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		// already materialized low word without loading its spill again.
 		e.registerMove(e.callReg(5), cached, true)
 	}
-	e.callMeta(true)
+	e.callMeta(true, true)
 	e.callLoad(4, e.callReg(3), nativeabi.CallUsedOffset)
 	e.callLoad(0, e.callContext(), uint32(nativeabi.ArenaOffset))
 	e.callAdd(4, 4, 0)
+	needsCancelled := false
 	if scalar {
+		if !e.unmetered {
+			needsCancelled = true
+		}
 		e.callScalarResult(source, hasCached, cancelled)
 	} else if in.Count != 0 {
+		needsCancelled = true
 		e.callAddress(sources, 6)
 		e.callDestinations(in.Count)
 		e.callCopy(in.Count, cancelled)
@@ -508,15 +543,43 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	}
 	e.callLoad(0, e.callReg(3), nativeabi.CallResumeOffset)
 	e.callJump(0)
-	e.callPlan(sources, e.f.Args[in.Extra:in.Extra+in.Count])
-	a.mark(cancelled)
-	if a.arch == "arm64" {
-		a.word(0xd50339bf)
+	if !scalar && in.Count != 0 {
+		e.callPlan(sources, e.f.Args[in.Extra:in.Extra+in.Count])
 	}
-	e.spillRegisterSlots(deferred)
-	e.callRawLeave(nativeabi.Return, uint64(pc), uint64(pc))
-	a.mark(fallback)
-	e.leave(nativeabi.Return, uint64(pc), uint64(pc))
+	plan := e.currentRegisterPlan()
+	if needsCancelled {
+		e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
+			label: cancelled, pc: uint32(pc), cont: uint32(pc),
+			status: nativeabi.Return, raw: true, fence: true, registers: plan, deferred: deferred,
+		})
+	}
+	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
+		label: fallback, pc: uint32(pc), cont: uint32(pc),
+		status: nativeabi.Return, registers: plan,
+	})
+}
+
+func (e *functionEmitter) emitLinkedCallExits() {
+	previous := e.currentRegisterPlan()
+	defer e.useRegisterPlan(previous)
+	for _, exit := range e.linkedCallExits {
+		e.useRegisterPlan(exit.registers)
+		e.a.mark(exit.label)
+		if exit.fence && e.a.arch == "arm64" {
+			e.a.word(0xd50339bf)
+		}
+		if len(exit.deferred) != 0 {
+			e.spillRegisterSlots(exit.deferred)
+		}
+		if exit.status == nativeabi.Call {
+			e.contextConst(nativeabi.SourceOffset, exit.source)
+		}
+		if exit.raw {
+			e.callRawLeave(exit.status, uint64(exit.pc), uint64(exit.cont))
+		} else {
+			e.leave(exit.status, uint64(exit.pc), uint64(exit.cont))
+		}
+	}
 }
 
 // Keep the complete canonical result in the parent frame and also carry its
@@ -528,13 +591,23 @@ func (e *functionEmitter) callScalarResult(source slots.Slot, cached bool, cance
 	} else {
 		e.callLoad(1, e.callFrame(), uint32(source)*16)
 	}
-	e.callLoad(2, e.callFrame(), uint32(source)*16+8)
+	zeroHigh := e.a.arch == "arm64" && e.unmetered && e.f != nil && int(source) < len(e.f.Slots) &&
+		(e.f.Slots[source] == wasm.I32 || e.f.Slots[source] == wasm.I64)
+	if !zeroHigh {
+		e.callLoad(2, e.callFrame(), uint32(source)*16+8)
+	}
 	e.callDestinations(1)
 	e.callMemory(0, e.callReg(7), 0, false, true)
 	e.callShift(0, 4)
 	e.callAdd(0, 0, 4)
-	e.callPair(1, 2, e.callReg(0), 0, true)
-	e.callCancelled(cancelled)
+	if zeroHigh {
+		e.a.word(0xa9007c00 | uint32(e.callReg(0))<<5 | uint32(e.callReg(1))) // stp x10, xzr, [x9]
+	} else {
+		e.callPair(1, 2, e.callReg(0), 0, true)
+	}
+	if !e.unmetered {
+		e.callCancelled(cancelled)
+	}
 }
 
 // The caller's immutable result indices immediately precede its continuation.

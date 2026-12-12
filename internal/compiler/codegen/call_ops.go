@@ -204,6 +204,18 @@ func (e *functionEmitter) callTest(n byte) {
 		e.a.word(0xf100001f | uint32(r)<<5)
 	}
 }
+func (e *functionEmitter) callBranchZero(n byte, label int, nonzero bool) {
+	if e.a.arch == "arm64" {
+		e.a.compareBranch(label, e.callReg(n), true, nonzero)
+		return
+	}
+	e.callTest(n)
+	if nonzero {
+		e.branch(label, "ne")
+	} else {
+		e.branch(label, "eq")
+	}
+}
 func (e *functionEmitter) callAddress(label int, dst byte) {
 	if e.a.arch == "amd64" {
 		r := e.callReg(dst)
@@ -236,8 +248,10 @@ func (e *functionEmitter) callJump(n byte) {
 		e.a.word(0xd61f0000 | uint32(r)<<5)
 	}
 }
-func (e *functionEmitter) callMeta(parent bool) {
-	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
+func (e *functionEmitter) callMeta(parent, haveView bool) {
+	if !haveView {
+		e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
+	}
 	e.callTopLoad(0)
 	if parent {
 		e.callAdvance(0, -1)
@@ -263,8 +277,7 @@ func (e *functionEmitter) callMeta(parent bool) {
 }
 func (e *functionEmitter) callCancelled(label int) {
 	e.callLoad(0, e.callContext(), uint32(nativeabi.ControlOffset))
-	e.callTest(0)
-	e.branch(label, "ne")
+	e.callBranchZero(0, label, true)
 }
 func (e *functionEmitter) callRawLeave(status nativeabi.Exit, payload, pc uint64) {
 	e.contextConst(nativeabi.ContinuationOffset, pc)

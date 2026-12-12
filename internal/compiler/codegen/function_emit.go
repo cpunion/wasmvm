@@ -78,6 +78,7 @@ type functionEmitter struct {
 	trapExits                                                    []nativeTrapExit
 	sharedSizeReloads                                            []sharedSizeReload
 	callExits                                                    []nativeCallExit
+	linkedCallExits                                              []linkedCallExit
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
 	loopDeadOnBackedge                                           map[slots.Slot]bool
@@ -113,6 +114,17 @@ type nativeCallExit struct {
 	label, pc int
 	source    uint64
 	registers *registerPlan
+}
+
+type linkedCallExit struct {
+	label     int
+	pc, cont  uint32
+	source    uint64
+	status    nativeabi.Exit
+	raw       bool
+	fence     bool
+	registers *registerPlan
+	deferred  []slots.Slot
 }
 
 type pollExit struct {

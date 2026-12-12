@@ -749,6 +749,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitAllocationEntries(pcs)
 	e.emitPollExits()
 	e.emitCallExits(config)
+	e.emitLinkedCallExits()
 	e.emitCallResumes(pcs)
 	e.emitSharedSizeReloads()
 	e.emitTrapExits()
