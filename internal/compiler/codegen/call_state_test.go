@@ -164,3 +164,180 @@ func TestNativeFrameStateIsExcludedFromGuestAllocation(t *testing.T) {
 		}
 	}
 }
+
+func TestLeafCallRegistersPreserveCallStateOnLinkedCallsAndExits(t *testing.T) {
+	// Build a 20-slot leaf callee (no calls) that touches all 20 slots so ARM64
+	// allocates x26..x28 via leafCallRegisters, and a caller that invokes it via
+	// linkedCall and verifies both scalar and multi-value returns plus traps.
+	buildLeaf := func(results int, trapOnZero bool) *slots.Function {
+		f := &slots.Function{
+			Signature: module.FuncType{
+				Params:  []wasm.ValueType{wasm.I32, wasm.I32},
+				Results: make([]wasm.ValueType, results),
+			},
+			LocalCount: 20,
+			Slots:      make([]wasm.ValueType, 20),
+		}
+		for i := range f.Slots {
+			f.Slots[i] = wasm.I32
+		}
+		for i := range results {
+			f.Signature.Results[i] = wasm.I32
+		}
+		addSrc := uint32(0)
+		f.Sources = append(f.Sources, ir.Source{Wasm: module.Instr{Op: 0x6a, Offset: 100}})
+		divSrc := uint32(1)
+		f.Sources = append(f.Sources, ir.Source{Wasm: module.Instr{Op: 0x6d, Offset: 101}})
+		constSrc := uint32(2)
+		f.Sources = append(f.Sources, ir.Source{Wasm: module.Instr{Op: 0x41, Bits: 1, Offset: 102}})
+		retSrc := uint32(3)
+		f.Sources = append(f.Sources, ir.Source{Wasm: module.Instr{Offset: 103}})
+		if trapOnZero {
+			f.Code = append(f.Code, slots.Instruction{Op: 0x6d, Source: divSrc, Dst: 2, A: 0, B: 1, C: slots.NoSlot})
+		}
+		for i := slots.Slot(2); i < 20; i++ {
+			f.Code = append(f.Code,
+				slots.Instruction{Op: 0x41, Source: constSrc, Dst: i, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+				slots.Instruction{Op: 0x6a, Source: addSrc, Dst: i, A: i, B: i - 1, C: slots.NoSlot},
+			)
+		}
+		for i := slots.Slot(2); i < 20; i++ {
+			f.Code = append(f.Code, slots.Instruction{Op: 0x6a, Source: addSrc, Dst: 0, A: 0, B: i, C: slots.NoSlot})
+		}
+		for i := range results {
+			f.Args = append(f.Args, slots.Slot(i))
+		}
+		f.Code = append(f.Code, slots.Instruction{
+			Op:     slots.ControlBase + uint32(ir.Return),
+			Source: retSrc,
+			Dst:    slots.NoSlot,
+			A:      slots.NoSlot,
+			B:      slots.NoSlot,
+			C:      slots.NoSlot,
+			Count:  uint32(results),
+		})
+		return f
+	}
+	for _, results := range []int{0, 1, 2} {
+		for _, trapOnZero := range []bool{false, true} {
+			callee := buildLeaf(results, trapOnZero)
+			caller := &slots.Function{
+				Signature: module.FuncType{
+					Params:  []wasm.ValueType{wasm.I32, wasm.I32},
+					Results: callee.Signature.Results,
+				},
+				LocalCount: 4,
+				Slots:      []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32, wasm.I32},
+				Sources: []ir.Source{
+					{Wasm: module.Instr{Op: 0x10, A: 1, Offset: 200}, Outputs: callee.Signature.Results},
+					{Wasm: module.Instr{Offset: 201}},
+				},
+				Args: []slots.Slot{0, 1},
+			}
+			for i := range results {
+				caller.Args = append(caller.Args, slots.Slot(2+i))
+			}
+			retExtra := uint32(len(caller.Args))
+			for i := range results {
+				caller.Args = append(caller.Args, slots.Slot(2+i))
+			}
+			caller.Code = []slots.Instruction{
+				{Op: 0x10, Source: 0, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 2},
+				{Op: slots.ControlBase + uint32(ir.Return), Source: 1, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: retExtra, Count: uint32(results)},
+			}
+			linked := map[uint32]*slots.Function{0: caller, 1: callee}
+			cfgCaller := Config{Unmetered: true, NativeFrameRegisters: true, NativeFunction: 1, NativeCallLimits: true, LinkedCallees: linked}
+			cfgCallee := Config{Unmetered: true, NativeFrameRegisters: true, NativeFunction: 2, NativeCallLimits: true, LinkedCallees: linked}
+			c0, err := CompileFunctionWithConfig("arm64", caller, DefaultLimits(), cfgCaller)
+			if err != nil {
+				t.Fatal(results, trapOnZero, err)
+			}
+			c1, err := CompileFunctionWithConfig("arm64", callee, DefaultLimits(), cfgCallee)
+			if err != nil {
+				t.Fatal(results, trapOnZero, err)
+			}
+			save := binary.LittleEndian.AppendUint32(nil, 0xa9be73fb)
+			save = binary.LittleEndian.AppendUint32(save, 0xf9000bfa)
+			if !bytes.Contains(c1.Entry.Code, save) {
+				t.Fatal("arm64 leaf function did not save call registers", results, trapOnZero)
+			}
+			if !native.Available || runtime.GOARCH != "arm64" {
+				continue
+			}
+			// Link caller and callee into one code buffer and execute via native.Context.
+			pad := (len(c0.Entry.Code) + 15) &^ 15
+			buf := make([]byte, pad+len(c1.Entry.Code))
+			copy(buf, c0.Entry.Code)
+			copy(buf[pad:], c1.Entry.Code)
+			if err := LinkCalls("arm64", buf, c0.CallRelocations, map[uint32]uint32{1: uint32(pad) + c1.LinkedEntry}); err != nil {
+				t.Fatal(err)
+			}
+			code, err := native.Publish(buf, []uint32{0, uint32(pad)}, DefaultLimits().MaxCodeBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(code.Close)
+			lease, err := code.Acquire()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(lease.Close)
+			ctx, err := native.NewContext(65536, 65536, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ctx.Close)
+			const viewBytes = nativeabi.CallHeaderBytes + 4*nativeabi.CallFrameBytes
+			meta, err := native.NewMemory(viewBytes, viewBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(meta.Close)
+			mdata, err := meta.Buffer()
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(mdata))))
+			binary.LittleEndian.PutUint64(mdata[0:], 0)
+			binary.LittleEndian.PutUint64(mdata[8:], 4)
+			binary.LittleEndian.PutUint64(mdata[16:], 65536)
+			binary.LittleEndian.PutUint64(mdata[24:], 16)
+			binary.LittleEndian.PutUint64(mdata[32:], 0)
+
+			arg1 := uint64(5)
+			wantExit := native.Return
+			if trapOnZero {
+				arg1 = 0
+				wantExit = native.Trap
+			}
+			writeSlot(t, ctx, 16, 0, value.Value{Lo: 10})
+			writeSlot(t, ctx, 16, 1, value.Value{Lo: arg1})
+			st := native.State{Used: 16, Depth: 1, Payload: [4]uint64{0, view, view}}
+			gotExit, err := ctx.RunState(lease, 0, &st)
+			if err != nil || gotExit != wantExit {
+				t.Fatalf("results=%d trap=%v exit=%v want=%v err=%v state=%+v", results, trapOnZero, gotExit, wantExit, err, st)
+			}
+			if !trapOnZero {
+				if st.Used != 16 || st.Depth != 1 || binary.LittleEndian.Uint64(mdata[0:]) != 0 {
+					t.Fatalf("call state corrupted: state=%+v top=%d", st, binary.LittleEndian.Uint64(mdata[0:]))
+				}
+				if results >= 1 {
+					// sum_{i=2..19} (arg1 + i - 1) + 10 = 10 + 18*5 + (1+..+18) = 10 + 90 + 171 = 271
+					if got := readSlot(t, ctx, 16, 2).Lo; got != 271 {
+						t.Fatalf("results=%d got r0=%d want 271", results, got)
+					}
+				}
+				if results >= 2 {
+					if got := readSlot(t, ctx, 16, 3).Lo; got != 5 {
+						t.Fatalf("results=%d got r1=%d want 5", results, got)
+					}
+				}
+			} else {
+				// Trap inside callee: Used advanced by 4*16=64 -> 80, Depth=2, top=1, Function=1.
+				if st.Used != 80 || st.Depth != 2 || st.Function != 1 || binary.LittleEndian.Uint64(mdata[0:]) != 1 {
+					t.Fatalf("trap call state corrupted: state=%+v top=%d", st, binary.LittleEndian.Uint64(mdata[0:]))
+				}
+			}
+		}
+	}
+}

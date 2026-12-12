@@ -59,7 +59,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	end := pc
 	if pc+1 < e.codeLimit() && (pc+1)/256 == start/256 {
 		next := e.f.Code[pc+1]
-		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original.Dst {
+		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original.Dst && !(in.Op >= 0xfd0054 && in.Op <= 0xfd0057) {
 			candidate := in
 			candidate.Dst = slots.Slot(e.f.Sources[next.Source].Wasm.A)
 			if e.canRegisterScalar(candidate, pc) {
@@ -72,13 +72,14 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	}
 	previous := e.f.Code[pc-1]
 	deferConstant := (previous.Op == 0x41 || previous.Op == 0x42 || previous.Op == 0xfd000c) && previous.Dst == in.B && in.A != previous.Dst
+	canTrap := scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !e.provenPCs[pc]
 	for offset, copy := range e.f.Code[start:pc] {
 		if deferConstant && start+offset == pc-1 {
 			continue
 		}
 		if copy.Op == 0x20 {
-			if !scalarCanTrap(in.Op) && copy.Dst != in.A && copy.Dst != in.B && copy.Dst != in.C &&
-				(copy.Dst == in.Dst || e.overwrittenBeforeExit(end+1, copy.Dst)) {
+			if !canTrap && copy.Dst != in.A && copy.Dst != in.B && copy.Dst != in.C &&
+				(copy.Dst == in.Dst || copy.Dst == original.Dst || e.overwrittenBeforeExit(end+1, copy.Dst)) {
 				continue
 			}
 			e.move(copy.Dst, slots.Slot(e.f.Sources[copy.Source].Wasm.A))
@@ -89,18 +90,24 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	if !deferConstant && e.logicalShift(pc, in) {
 		return pc + 2, true
 	}
-	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.pooledVector(in, previous)) {
+	skip := end == pc && e.canSkipCompareResult(pc, in.Dst)
+	e.skipCompareResult = skip
+	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.frameImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.pooledVector(in, previous)) {
+		e.skipCompareResult = false
 		if previous.Dst != in.Dst && previous.Dst != original.Dst && (end == pc || e.f.Code[end].Dst != previous.Dst) && !e.overwrittenBeforeExit(end+1, previous.Dst) {
 			e.literal(previous)
 		}
 	} else {
+		e.skipCompareResult = false
 		if deferConstant {
 			e.literal(previous)
 		}
 		if end, ok := e.forwardMemoryStoreLoad(pc, in); ok {
 			return end, true
 		}
+		e.skipCompareResult = skip
 		e.registerScalar(in, pc)
+		e.skipCompareResult = false
 	}
 	if end != pc {
 		if !e.overwrittenBeforeExit(end+1, original.Dst) {
@@ -118,7 +125,10 @@ func (e *functionEmitter) canRegisterScalar(in slots.Instruction, pc int) bool {
 		return true
 	}
 	if isMemoryAccess(in.Op) {
-		return e.provenPCs[pc]
+		if e.provenPCs[pc] {
+			return true
+		}
+		return e.a.arch == "arm64" && !(in.Op >= 0xfd0054 && in.Op <= 0xfd0057)
 	}
 	if isInteger(in.Op) {
 		if e.canRegisterInteger(in.Op, in.Dst, in.A, in.B) {
@@ -137,7 +147,7 @@ func (e *functionEmitter) registerScalar(in slots.Instruction, pc int) {
 	if nativeVectorOpcode(in.Op) {
 		e.vectorInstruction(in)
 	} else if isMemoryAccess(in.Op) {
-		e.memoryAt(in, true, e.f.Sources[in.Source].Wasm.MemoryOffset(), e.memoryOperands[pc])
+		e.memoryAt(in, e.provenPCs[pc], e.f.Sources[in.Source].Wasm.MemoryOffset(), e.memoryOperands[pc])
 	} else if isInteger(in.Op) {
 		e.integer(in)
 	} else if isFloat(in.Op) {
@@ -159,6 +169,21 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 	}
 	dst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
 	if dst == in.Dst {
+		return false
+	}
+	if in.Op == 0x41 || in.Op == 0x42 {
+		forwarded := in
+		forwarded.Dst = dst
+		e.literal(forwarded)
+		if !e.overwrittenBeforeExit(pc+2, in.Dst) {
+			e.move(in.Dst, dst)
+		}
+		if !e.overwrittenBeforeExit(pc+2, next.Dst) {
+			e.move(next.Dst, dst)
+		}
+		return true
+	}
+	if in.Op >= 0xfd0054 && in.Op <= 0xfd0057 {
 		return false
 	}
 	forwarded := in

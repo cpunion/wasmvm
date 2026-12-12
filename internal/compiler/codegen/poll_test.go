@@ -18,7 +18,7 @@ func TestFallthroughPollingPreservesBoundAndColdValues(t *testing.T) {
 	if !native.Available {
 		t.Skip("native platform unavailable")
 	}
-	for _, kind := range []string{"fallthrough", "forward", "backward", "copies", "conditional", "table", "periodic", "chain"} {
+	for _, kind := range []string{"fallthrough", "forward", "backward", "cross-bucket", "copies", "conditional", "conditional-backedge", "table", "table-backedge", "periodic", "chain"} {
 		t.Run(kind, func(t *testing.T) {
 			f := &slots.Function{Slots: []wasm.ValueType{wasm.I64, wasm.I64}, Args: []slots.Slot{0},
 				Sources: []ir.Source{{Wasm: module.Instr{Op: 1}}, {Wasm: module.Instr{Op: 0x42, Bits: 42}}},
@@ -32,18 +32,33 @@ func TestFallthroughPollingPreservesBoundAndColdValues(t *testing.T) {
 				wantPC, wantValue = 3, 42
 			case "forward":
 				f.Edges[0].PC = 3
+				wantPC, wantValue = 3, 7
 			case "backward":
 				f.Edges[0].PC = 1
+			case "cross-bucket":
+				f.Code, f.Edges = nil, nil
+				f.Code = append(f.Code, slots.Instruction{Op: 1}, slots.Instruction{Op: slots.ControlBase + uint32(ir.Jump), Count: 1})
+				for range 260 {
+					f.Code = append(f.Code, slots.Instruction{Op: 1})
+				}
+				f.Code = append(f.Code, slots.Instruction{Op: slots.ControlBase + uint32(ir.Return), Count: 1})
+				f.Edges = []slots.Edge{{PC: 260}}
 			case "copies":
 				f.Edges[0].Count = 1
 				f.Moves = []slots.Move{{Dst: 0, Src: 1}}
-			case "conditional", "table":
+				wantPC, wantValue = 3, 42
+			case "conditional", "conditional-backedge", "table", "table-backedge":
 				f.Code[1].Op = slots.ControlBase + uint32(ir.Table)
 				f.Code[1].Count = 1
-				if kind == "conditional" {
+				if kind == "conditional" || kind == "conditional-backedge" {
 					f.Code[1].Op = slots.ControlBase + uint32(ir.If)
 					f.Code[1].Count = 2
 					f.Edges = append(f.Edges, f.Edges[0])
+				}
+				if kind == "conditional-backedge" || kind == "table-backedge" {
+					f.Edges[0].PC = 1
+				} else {
+					wantPC, wantValue = 3, 42
 				}
 			case "periodic", "chain":
 				f.Code, f.Edges = nil, nil

@@ -309,7 +309,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	for i := range pcs {
 		pcs[i] = a.label()
 	}
+	hasCalls := false
 	for _, in := range f.Code {
+		if in.Op >= 0x10 && in.Op <= 0x15 {
+			hasCalls = true
+		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
 		}
@@ -331,6 +335,12 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.sharedDefaultMemory = e.sharedDefaultMemory && e.memoryViews
+	// Leaf functions with high register pressure on ARM64 can save x26-x28
+	// across the whole body and reclaim all 18 integer registers.
+	e.leafCallRegisters = arch == "arm64" && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory && len(f.Slots) > 15
+	if e.leafCallRegisters {
+		e.bodyBad = a.label()
+	}
 	e.start = a.label()
 	a.mark(e.start)
 	if e.frameRegisters {
@@ -370,12 +380,16 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		plan := e.currentRegisterPlan()
 		initialPlan = plan
 		e.useRegisterPlan(nil)
-		if e.allocationPlans == nil {
-			e.transitionRegisters(plan)
-		}
 		e.contextLoad(0, nativeabi.PayloadOffset+24)
 		e.test(true)
 		e.branch(e.bad, "ne")
+		if e.leafCallRegisters {
+			e.saveLoopCallRegisters()
+			e.leafCallSaved = true
+		}
+		if e.allocationPlans == nil {
+			e.transitionRegisters(plan)
+		}
 		e.contextLoad(0, nativeabi.ContinuationOffset)
 	}
 	entryPCs := pcs
@@ -516,10 +530,15 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		// Keep the original PC as a generic cold entry for branches/resumption.
 		if regions[pc].heap == nil && unmetered && pc > 0 && pc%256 != 0 {
 			previous := f.Code[pc-1]
-			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot &&
-				e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) {
-				independentEntries = append(independentEntries, pc)
-				continue
+			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot {
+				e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
+				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) ||
+					e.frameImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits)
+				e.skipCompareResult = false
+				if ok {
+					independentEntries = append(independentEntries, pc)
+					continue
+				}
 			}
 		}
 		if e.compareBranchFallthrough(pc, pcs) {
@@ -531,7 +550,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		src := f.Sources[in.Source]
 		isControl := in.Op >= slots.ControlBase
 		if unmetered {
-			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && !e.fallthroughEdge(pc) {
+			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && e.needsControlPoll(pc) {
 				e.interrupt(uint32(pc))
 			}
 		} else {
@@ -604,7 +623,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		case module.IsWideArithmetic(op):
 			e.wideArithmetic(in)
 		case plainOpcode(op):
+			e.skipCompareResult = e.canSkipCompareResult(pc, in.Dst)
 			e.plain(in, false)
+			e.skipCompareResult = false
 		case (op == 0x23 || op == 0x24) && e.globalInstruction(in, config):
 			out.NativeGlobals++
 		case (op == 0x25 || op == 0x26 || op == 0xd2) && e.referenceInstruction(in, config):
@@ -657,6 +678,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 		case op == 0x12 || op == 0x13 || op == 0x15:
 			out.Calls++
+			if op == 0x12 && e.linkedTailCall(pc, config.LinkedCallees[src.Wasm.A]) {
+				continue
+			}
 			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
 			// Tail calls discard this continuation in the common frame driver.
 			e.leave(nativeabi.Call, uint64(pc), uint64(pc))
@@ -711,10 +735,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 		a.mark(pcs[pc])
 		if f.Code[pc].Op == slots.ControlBase+uint32(ir.If) {
-			e.interrupt(uint32(pc))
+			if pc%256 == 0 || e.needsControlPoll(pc) {
+				e.interrupt(uint32(pc))
+			}
 			e.conditionalEdges(f.Code[pc], pcs, -1)
 		} else if f.Code[pc].Op == slots.ControlBase+uint32(ir.Jump) {
-			e.interrupt(uint32(pc))
+			if pc%256 == 0 || e.needsControlPoll(pc) {
+				e.interrupt(uint32(pc))
+			}
 			e.edge(f.Code[pc].Extra, pcs, -1)
 		} else {
 			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) && !((f.Code[pc].Op == 0x23 || f.Code[pc].Op == 0x24) && e.globalInstruction(f.Code[pc], config)) {
@@ -735,11 +763,16 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitAllocationEntries(pcs)
 	e.emitPollExits()
 	e.emitCallExits(config)
+	e.emitLinkedCallExits()
 	e.emitCallResumes(pcs)
 	e.emitSharedSizeReloads()
 	e.emitTrapExits()
 	e.emitLinkedDispatch(config)
 	linkedEntry := e.emitCallStart(pcs, initialPlan)
+	if e.leafCallRegisters {
+		a.mark(e.bodyBad)
+		e.restoreLoopCallRegisters()
+	}
 	a.mark(e.bad)
 	e.rawStatus(nativeabi.BadState)
 	a.mark(e.zero)

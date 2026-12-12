@@ -9,6 +9,7 @@ import (
 
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/internal/engine/value"
+	"github.com/cpunion/wasmvm/internal/platform/native"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
@@ -349,4 +350,43 @@ func FuzzMemoryRanges(f *testing.F) {
 			m.Load(tc.op, uint64(uint32(dst)), uint64(uint32(src)), 0, value.Value{})
 		}
 	})
+}
+
+func TestNativeStableGrowthPreservesData(t *testing.T) {
+	if !native.Available {
+		t.Skip("native platform unavailable")
+	}
+	m, err := NewNative(module.Limits{Min: 1, Max: 16, HasMax: true}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.release()
+	if !m.Write(0, []byte("hello")) || !m.Write(PageSize-4, []byte{1, 2, 3, 4}) {
+		t.Fatal("initial write")
+	}
+	for page := uint64(1); page < 16; page++ {
+		if old, ok := m.Grow(1); !ok || old != page || m.Pages() != page+1 {
+			t.Fatalf("grow page %d failed: old=%d ok=%v pages=%d", page, old, ok, m.Pages())
+		}
+		if !m.Write(page*PageSize, []byte{byte(page)}) {
+			t.Fatalf("write page %d failed", page)
+		}
+	}
+	if old, ok := m.Grow(1); ok || old != 16 {
+		t.Fatalf("expected limit failure at 16 pages: old=%d ok=%v", old, ok)
+	}
+	got := make([]byte, 5)
+	if !m.Read(0, got) || string(got) != "hello" {
+		t.Fatalf("header corrupted: %q", got)
+	}
+	tail := make([]byte, 4)
+	if !m.Read(PageSize-4, tail) || !bytes.Equal(tail, []byte{1, 2, 3, 4}) {
+		t.Fatalf("page boundary corrupted: %v", tail)
+	}
+	b := make([]byte, 1)
+	for page := uint64(1); page < 16; page++ {
+		if !m.Read(page*PageSize, b) || b[0] != byte(page) {
+			t.Fatalf("page %d marker corrupted: %v", page, b)
+		}
+	}
 }

@@ -146,8 +146,9 @@ func TestARMConstantIntegerSelectionAndColdAliases(t *testing.T) {
 			bits  uint64
 			fused bool
 		}{
-			{0, 4095, true}, {0, 4096, false}, {1, 127, true}, {2, 4, true}, {2, 9, true}, {2, 7, false},
-			{7, 1, true}, {7, 8191, true}, {7, 0x1555, false}, {8, 127, false}, {9, 128, false},
+			{0, 4095, true}, {0, 4096, true}, {0, 4097, false}, {0, ^uint64(0), true}, {1, 127, true}, {1, ^uint64(0), true},
+			{2, 4, true}, {2, 9, true}, {2, 7, false},
+			{7, 1, true}, {7, 8191, true}, {7, 0x1555, false}, {8, 127, true}, {8, 0x1555, false}, {9, 128, true}, {9, 0x1555, false},
 			{10, 0, true}, {11, 66, true}, {12, 127, true}, {13, 1 << 63, true}, {14, ^uint64(0), true},
 		} {
 			typ, literal, first, constant := wasm.I32, uint32(0x41), uint32(0x6a), tc.bits
@@ -174,9 +175,13 @@ func TestARMConstantIntegerSelectionAndColdAliases(t *testing.T) {
 				if left == 0 && tc.fused {
 					for _, registers := range []map[slots.Slot]byte{{0: 19}, {1: 20}, {}} {
 						e := functionEmitter{a: &assembler{arch: "arm64"}, f: f, unmetered: true, registers: registers}
-						if _, ok := e.combineIntegerConstant(0); ok || len(e.a.code) != 0 {
-							t.Fatal("spilled fallback emitted a partial pair", registers, e.a.code)
+						if _, ok := e.combineIntegerConstant(0); !ok || len(e.a.code) == 0 {
+							t.Fatal("arm64 spilled immediate did not fuse", registers, e.a.code)
 						}
+					}
+					e := functionEmitter{a: &assembler{arch: "arm64"}, f: f, unmetered: true, floatRegisters: map[slots.Slot]byte{0: 8}}
+					if _, ok := e.combineIntegerConstant(0); ok || len(e.a.code) != 0 {
+						t.Fatal("float-cached fallback emitted a partial pair", e.a.code)
 					}
 				}
 			}

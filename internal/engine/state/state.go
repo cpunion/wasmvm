@@ -64,7 +64,6 @@ type Store struct {
 	heap                      []heapSlot
 	heapObjects               []heapObjectPage
 	markObjects               []*heapObject
-	markInstances             map[*Instance]bool
 	markQueue                 []*Instance
 	nativeHeap                *nativeHeap
 	heapLayouts               []*heapLayout
@@ -160,19 +159,19 @@ type Extern struct {
 	Tag      *Tag
 }
 type Instance struct {
-	published, disposed bool
-	initializerContext  context.Context
-	Owner               *Store
-	Compiled            *slots.Module
-	Types               []uint32
-	Functions           []uint64
-	Tables              []*Table
-	Memories            []*Memory
-	Globals             []*Global
-	Tags                []*Tag
-	Elements            [][]uint64
-	Data                [][]byte
-	Exports             map[string]Extern
+	published, disposed, marked bool
+	initializerContext          context.Context
+	Owner                       *Store
+	Compiled                    *slots.Module
+	Types                       []uint32
+	Functions                   []uint64
+	Tables                      []*Table
+	Memories                    []*Memory
+	Globals                     []*Global
+	Tags                        []*Tag
+	Elements                    [][]uint64
+	Data                        [][]byte
+	Exports                     map[string]Extern
 }
 
 func (s *Store) Function(ref uint64) (*Function, bool) {
@@ -572,6 +571,9 @@ func constantScratch(compiled *slots.Module, local []value.Value) []value.Value 
 
 func (s *Store) FunctionSubtype(actual, expected uint32) bool {
 	return s.registry.FunctionSubtype(actual, expected)
+}
+func (s *Store) FunctionResultsCompatible(actual, expected uint32) bool {
+	return s.registry.FunctionResultsCompatible(actual, expected)
 }
 func (s *Store) ReferenceSubtype(actual, expected wasm.ValueType) bool {
 	return s.registry.Subtype(actual, expected)

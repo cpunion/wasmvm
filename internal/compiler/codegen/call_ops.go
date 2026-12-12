@@ -125,6 +125,14 @@ func (e *functionEmitter) callSubtract(left, right byte) {
 		e.a.word(0xcb000000 | uint32(r)<<16 | uint32(l)<<5 | uint32(l))
 	}
 }
+func (e *functionEmitter) callOr(dst, src byte) {
+	d, r := e.callReg(dst), e.callReg(src)
+	if e.a.arch == "amd64" {
+		e.a.bytes(0x48|(r>>3)<<2|d>>3, 0x09, 0xc0|(r&7)<<3|d&7)
+	} else {
+		e.a.word(0xaa000000 | uint32(r)<<16 | uint32(d)<<5 | uint32(d))
+	}
+}
 
 // The checked row supplies the callee's slot count in register 5. Parameters
 // are copied completely before publication; clear only the remaining slots.
@@ -196,6 +204,18 @@ func (e *functionEmitter) callTest(n byte) {
 		e.a.word(0xf100001f | uint32(r)<<5)
 	}
 }
+func (e *functionEmitter) callBranchZero(n byte, label int, nonzero bool) {
+	if e.a.arch == "arm64" {
+		e.a.compareBranch(label, e.callReg(n), true, nonzero)
+		return
+	}
+	e.callTest(n)
+	if nonzero {
+		e.branch(label, "ne")
+	} else {
+		e.branch(label, "eq")
+	}
+}
 func (e *functionEmitter) callAddress(label int, dst byte) {
 	if e.a.arch == "amd64" {
 		r := e.callReg(dst)
@@ -203,8 +223,17 @@ func (e *functionEmitter) callAddress(label int, dst byte) {
 		e.a.fixups = append(e.a.fixups, relocation{position: len(e.a.code), label: label})
 		e.a.word(0)
 	} else {
-		e.a.addresses = append(e.a.addresses, addressRelocation{len(e.a.code), label})
-		e.a.word(0)
+		if e.a.compactBranches {
+			e.a.addresses = append(e.a.addresses, addressRelocation{position: len(e.a.code), label: label, extra: 4})
+			e.a.word(0)
+			e.a.word(0xd503201f)
+			e.a.word(0xd503201f)
+			e.a.word(0xd503201f)
+			e.a.word(0xd503201f)
+		} else {
+			e.a.addresses = append(e.a.addresses, addressRelocation{position: len(e.a.code), label: label})
+			e.a.word(0)
+		}
 		e.registerMove(e.callReg(dst), 13, true)
 	}
 }
@@ -219,8 +248,10 @@ func (e *functionEmitter) callJump(n byte) {
 		e.a.word(0xd61f0000 | uint32(r)<<5)
 	}
 }
-func (e *functionEmitter) callMeta(parent bool) {
-	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
+func (e *functionEmitter) callMeta(parent, haveView bool) {
+	if !haveView {
+		e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
+	}
 	e.callTopLoad(0)
 	if parent {
 		e.callAdvance(0, -1)
@@ -246,8 +277,7 @@ func (e *functionEmitter) callMeta(parent bool) {
 }
 func (e *functionEmitter) callCancelled(label int) {
 	e.callLoad(0, e.callContext(), uint32(nativeabi.ControlOffset))
-	e.callTest(0)
-	e.branch(label, "ne")
+	e.callBranchZero(0, label, true)
 }
 func (e *functionEmitter) callRawLeave(status nativeabi.Exit, payload, pc uint64) {
 	e.contextConst(nativeabi.ContinuationOffset, pc)

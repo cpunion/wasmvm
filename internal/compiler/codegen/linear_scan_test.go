@@ -220,9 +220,10 @@ func globalRegisterFixture(mode string) *slots.Function {
 
 func modelGlobalRegisters(f *slots.Function, initial []value.Value, start int, cancel bool) ([]value.Value, native.Exit, uint64, uint64, uint64) {
 	words := append([]value.Value(nil), initial...)
+	emitter := functionEmitter{f: f}
 	for pc := start; pc < len(f.Code); {
 		in := f.Code[pc]
-		if cancel && (pc%256 == 0 || in.Op == 0x10 || in.Op >= slots.ControlBase && !(in.Op == slots.ControlBase+uint32(ir.Jump) && f.Edges[in.Extra].PC == uint32(pc+1) && f.Edges[in.Extra].Count == 0)) {
+		if cancel && (pc%256 == 0 || in.Op == 0x10 || in.Op >= slots.ControlBase && emitter.needsControlPoll(pc)) {
 			return words, native.Poll, uint64(pc), 0, 0
 		}
 		if in.Op >= slots.ControlBase {

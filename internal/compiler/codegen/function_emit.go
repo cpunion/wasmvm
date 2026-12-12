@@ -18,12 +18,14 @@ type functionEmitter struct {
 	a                                                            *assembler
 	f                                                            *slots.Function
 	config                                                       Config
-	exit, bad, zero, overflow                                    int
+	exit, bad, bodyBad, zero, overflow                           int
 	statusExit                                                   int // Encoded label + 1; zero means unused.
 	edgeCopies                                                   uint32
 	mixedIntegers                                                uint32
 	unmetered                                                    bool
 	frameRegisters                                               bool
+	leafCallRegisters                                            bool
+	leafCallSaved                                                bool
 	nativeFunction                                               uint64
 	nativeCallLimits                                             bool
 	x86Features                                                  X86Features
@@ -78,6 +80,7 @@ type functionEmitter struct {
 	trapExits                                                    []nativeTrapExit
 	sharedSizeReloads                                            []sharedSizeReload
 	callExits                                                    []nativeCallExit
+	linkedCallExits                                              []linkedCallExit
 	memoryFallbacks                                              []memoryFallback
 	loopBackedges                                                map[int]loopBackedge
 	loopDeadOnBackedge                                           map[slots.Slot]bool
@@ -97,6 +100,7 @@ type functionEmitter struct {
 	linkedDispatch                                               int
 	dispatchRelocations                                          []int
 	hasLinkedDispatch                                            bool
+	skipCompareResult                                            bool
 }
 
 type memoryFallback struct {
@@ -112,6 +116,17 @@ type nativeCallExit struct {
 	label, pc int
 	source    uint64
 	registers *registerPlan
+}
+
+type linkedCallExit struct {
+	label     int
+	pc, cont  uint32
+	source    uint64
+	status    nativeabi.Exit
+	raw       bool
+	fence     bool
+	registers *registerPlan
+	deferred  []slots.Slot
 }
 
 type pollExit struct {
@@ -137,7 +152,9 @@ func (e *functionEmitter) integer(in slots.Instruction) {
 		e.contextConst(nativeabi.SourceOffset, uint64(e.f.Sources[in.Source].Wasm.Offset))
 	}
 	e.slotLoad(in.A, 0, false, wide)
-	e.slotLoad(in.B, 1, false, wide)
+	if in.B != slots.NoSlot {
+		e.slotLoad(in.B, 1, false, wide)
+	}
 	zero, overflow := e.zero, e.overflow
 	if e.allocationPlans != nil && (op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82) {
 		source := uint64(e.f.Sources[in.Source].Wasm.Offset)
@@ -345,16 +362,38 @@ func (e *functionEmitter) move(dst, src slots.Slot) {
 		}
 		return
 	}
-	if d, ok := e.floatRegisters[dst]; ok {
-		if s, ok := e.floatRegisters[src]; ok {
-			e.floatMove(d, s, e.f.Slots[dst] == wasm.F64)
-			return
+	if e.unmetered && src != slots.NoSlot && e.f.Slots[src] != wasm.V128 {
+		if d, ok := e.floatRegisters[dst]; ok {
+			if s, ok := e.floatRegisters[src]; ok {
+				e.floatMove(d, s, e.f.Slots[dst] == wasm.F64)
+				return
+			}
+			if _, ok := e.registers[src]; !ok {
+				e.frameRegister(src, d, true, false)
+				return
+			}
 		}
-	}
-	if d, ok := e.registers[dst]; ok {
+		if s, ok := e.floatRegisters[src]; ok {
+			if _, ok := e.registers[dst]; !ok {
+				e.frameRegister(dst, s, true, true)
+				return
+			}
+		}
+		if d, ok := e.registers[dst]; ok {
+			if s, ok := e.registers[src]; ok {
+				e.registerMove(d, s, true)
+				return
+			}
+			if _, ok := e.floatRegisters[src]; !ok {
+				e.frameRegister(src, d, false, false)
+				return
+			}
+		}
 		if s, ok := e.registers[src]; ok {
-			e.registerMove(d, s, true)
-			return
+			if _, ok := e.floatRegisters[dst]; !ok {
+				e.frameRegister(dst, s, false, true)
+				return
+			}
 		}
 	}
 	e.slotLoad(src, 0, false, true)
@@ -400,9 +439,18 @@ func (e *functionEmitter) publishStatusState(identity bool) {
 
 // All normal exits share state publication. BadState retains its diagnostic
 // identity, and private returns keep their result carrier without entering here.
+func (e *functionEmitter) badExit() int {
+	if e.leafCallRegisters && e.leafCallSaved {
+		return e.bodyBad
+	}
+	return e.bad
+}
 func (e *functionEmitter) emitStatusExit() {
 	if e.statusExit != 0 {
 		e.a.mark(e.statusExit - 1)
+		if e.leafCallRegisters {
+			e.restoreLoopCallRegisters()
+		}
 		e.publishStatusState(true)
 		e.registerMove(0, e.callReg(1), false)
 	}
@@ -500,17 +548,38 @@ func (e *functionEmitter) edge(index uint32, pcs []int, next int) {
 	}
 }
 
-// Interrupt polling is distinct from a scheduling round trip. A straight-line
-// sequence has at most 256 slot instructions between polls; every real control
-// transfer also polls, so arbitrary forward/backward edges cannot evade it.
-// A no-copy jump to the next PC is ordinary fallthrough and cannot skip a poll.
-func (e *functionEmitter) fallthroughEdge(pc int) bool {
+// Interrupt polling is distinct from a scheduling round trip. Straight-line
+// sequences poll at every 256-PC boundary, calls and returns always poll, and
+// branches poll on every back-edge, non-fallthrough 256-PC bucket crossing, or
+// large copy edge. Short intra-bucket forward branches and traps cannot form
+// cycles or skip a 256-PC boundary, keeping polling latency strictly bounded.
+func (e *functionEmitter) needsControlPoll(pc int) bool {
 	in := e.f.Code[pc]
-	if in.Op != slots.ControlBase+uint32(ir.Jump) {
+	kind := ir.TermKind(in.Op - slots.ControlBase)
+	var count uint32
+	switch kind {
+	case ir.Return:
+		return true
+	case ir.Jump:
+		count = 1
+	case ir.If, ir.IfNull:
+		count = 2
+	case ir.Table:
+		count = in.Count
+	default:
 		return false
 	}
-	edge := e.f.Edges[in.Extra]
-	return edge.PC == uint32(pc+1) && edge.Count == 0
+	bucket := uint32(pc) / 256
+	for i := uint32(0); i < count; i++ {
+		edge := e.f.Edges[in.Extra+i]
+		if edge.PC == uint32(pc+1) && edge.Count == 0 {
+			continue
+		}
+		if edge.PC <= uint32(pc) || edge.PC/256 != bucket || edge.Count > 32 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *functionEmitter) interrupt(pc uint32) {

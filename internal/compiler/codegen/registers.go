@@ -35,11 +35,11 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 	} else {
 		base = amd64IntRegisterPool[:len(amd64IntRegisterPool):len(amd64IntRegisterPool)]
 	}
-	if !e.frameRegisters && len(e.constantRegisters) == 0 && len(e.runtimeRegisters) == 0 && len(e.heapCaches) == 0 {
+	if (!e.frameRegisters || e.leafCallRegisters) && len(e.constantRegisters) == 0 && len(e.runtimeRegisters) == 0 && len(e.heapCaches) == 0 {
 		return base
 	}
 	var used [32]bool
-	if e.frameRegisters {
+	if e.frameRegisters && !e.leafCallRegisters {
 		used[e.callReg(callUsed)], used[e.callReg(callDepth)] = true, true
 		used[e.callReg(callTop)] = true
 	}
@@ -144,6 +144,9 @@ func (e *functionEmitter) canRegisterInteger(op uint32, dst, left, right slots.S
 	if op >= 0x45 && op <= 0x5a {
 		return rok || op == 0x45 || op == 0x50
 	}
+	if e.a.arch == "arm64" && armIntegerUnary(op) {
+		return true
+	}
 	if !rok || op < 0x67 || op > 0x8a {
 		return false
 	}
@@ -152,6 +155,68 @@ func (e *functionEmitter) canRegisterInteger(op uint32, dst, left, right slots.S
 		kind = op - 0x79
 	}
 	return (kind >= 3 && kind <= 5 || kind >= 10 && kind <= 17) && (e.a.arch == "arm64" || kind != 4 || d != r || d == l)
+}
+
+func (e *functionEmitter) armEmitUnary(op uint32, d, l byte, wide bool) {
+	a := e.a
+	switch op {
+	case 0x67, 0x79:
+		a.arm(wide, 0x5ac01000|uint32(l)<<5|uint32(d)) // clz
+	case 0x68, 0x7a:
+		a.arm(wide, 0x5ac00000|uint32(l)<<5|uint32(d)) // rbit
+		a.arm(wide, 0x5ac01000|uint32(d)<<5|uint32(d)) // clz
+	case 0xa7, 0xad:
+		a.word(0x2a0003e0 | uint32(l)<<16 | uint32(d)) // mov wD, wL (zero-extends)
+	case 0xac, 0xc4:
+		a.word(0x93407c00 | uint32(l)<<5 | uint32(d)) // sxtw xD, wL
+	case 0xc0:
+		a.word(0x13001c00 | uint32(l)<<5 | uint32(d)) // sxtb wD, wL
+	case 0xc1:
+		a.word(0x13003c00 | uint32(l)<<5 | uint32(d)) // sxth wD, wL
+	case 0xc2:
+		a.word(0x93401c00 | uint32(l)<<5 | uint32(d)) // sxtb xD, wL
+	case 0xc3:
+		a.word(0x93403c00 | uint32(l)<<5 | uint32(d)) // sxth xD, wL
+	}
+}
+
+func (e *functionEmitter) armEmitBinary(op uint32, d, l, r byte, wide bool) bool {
+	kind := op - 0x67
+	if wide {
+		kind = op - 0x79
+	}
+	a := e.a
+	var ins uint32
+	switch kind {
+	case 3:
+		ins = 0x0b000000 // add
+	case 4:
+		ins = 0x4b000000 // sub
+	case 5:
+		ins = 0x1b007c00 // mul
+	case 10:
+		ins = 0x0a000000 // and
+	case 11:
+		ins = 0x2a000000 // orr
+	case 12:
+		ins = 0x4a000000 // eor
+	case 13:
+		ins = 0x1ac02000 // lslv
+	case 14:
+		ins = 0x1ac02800 // asrv
+	case 15:
+		ins = 0x1ac02400 // lsrv
+	case 16: // rotl uses a scratch count; never destroys a cached operand.
+		a.arm(wide, 0x4b0003ea|uint32(r)<<16)
+		r = 10
+		ins = 0x1ac02c00
+	case 17:
+		ins = 0x1ac02c00 // rorv
+	default:
+		return false
+	}
+	a.arm(wide, ins|uint32(r)<<16|uint32(l)<<5|uint32(d))
+	return true
 }
 
 func (e *functionEmitter) registerInteger(op uint32, dst, left, right slots.Slot) bool {
@@ -165,45 +230,18 @@ func (e *functionEmitter) registerInteger(op uint32, dst, left, right slots.Slot
 		return true
 	}
 	wide := integerWide(op)
+	if e.a.arch == "arm64" {
+		if armIntegerUnary(op) {
+			e.armEmitUnary(op, d, l, wide)
+			return true
+		}
+		return e.armEmitBinary(op, d, l, r, wide)
+	}
 	kind := op - 0x67
 	if wide {
 		kind = op - 0x79
 	}
-
 	a := e.a
-	if a.arch == "arm64" {
-		var ins uint32
-		switch kind {
-		case 3:
-			ins = 0x0b000000 // add
-		case 4:
-			ins = 0x4b000000 // sub
-		case 5:
-			ins = 0x1b007c00 // mul
-		case 10:
-			ins = 0x0a000000 // and
-		case 11:
-			ins = 0x2a000000 // orr
-		case 12:
-			ins = 0x4a000000 // eor
-		case 13:
-			ins = 0x1ac02000 // lslv
-		case 14:
-			ins = 0x1ac02800 // asrv
-		case 15:
-			ins = 0x1ac02400 // lsrv
-		case 16: // rotl uses a scratch count; never destroys a cached operand.
-			a.arm(wide, 0x4b0003ea|uint32(r)<<16)
-			r = 10
-			ins = 0x1ac02c00
-		case 17:
-			ins = 0x1ac02c00 // rorv
-		default:
-			return false
-		}
-		a.arm(wide, ins|uint32(r)<<16|uint32(l)<<5|uint32(d))
-		return true
-	}
 	// Commutative operations can start with either operand. Variable shifts
 	// capture their count in CL before replacing an aliased destination.
 	// Right-aliased subtraction retains the constrained-register fallback.
@@ -282,6 +320,10 @@ func (e *functionEmitter) canRegisterImmediate(op uint32, dst, left slots.Slot, 
 	if !dok || !lok {
 		return false
 	}
+	if op >= 0x46 && op <= 0x5a && op != 0x50 {
+		_, ok := comparisonImmediate(e.a.arch, integerWide(op), value)
+		return ok
+	}
 	if e.a.arch == "arm64" {
 		_, ok := armRegisterImmediate(op, d, l, value)
 		return ok
@@ -291,6 +333,61 @@ func (e *functionEmitter) canRegisterImmediate(op uint32, dst, left slots.Slot, 
 	}
 	_, arithmetic := x86ImmediateGroup(op, value)
 	return op >= 0x74 && op <= 0x78 || op >= 0x86 && op <= 0x8a || arithmetic
+}
+
+// Encode an ARM64 logical bitmask immediate (N:immr:imms in bits [22:10]).
+func armLogicalImmediate(val uint64, wide bool) (uint32, bool) {
+	size := uint(64)
+	allOnes := ^uint64(0)
+	if !wide {
+		size = 32
+		allOnes = 0xffffffff
+		val &= allOnes
+	}
+	if val == 0 || val == allOnes {
+		return 0, false
+	}
+	for size > 2 {
+		half := size / 2
+		mask := (uint64(1) << half) - 1
+		if (val & mask) != ((val >> half) & mask) {
+			break
+		}
+		size = half
+		val &= mask
+	}
+	mask := ^uint64(0)
+	if size < 64 {
+		mask = (uint64(1) << size) - 1
+	}
+	var ones, rot uint
+	if val&1 == 0 {
+		tz := uint(bits.TrailingZeros64(val))
+		shifted := val >> tz
+		if shifted&(shifted+1) != 0 {
+			return 0, false
+		}
+		ones = uint(bits.Len64(shifted))
+		rot = (size - tz) % size
+	} else {
+		inv := (^val) & mask
+		tz := uint(bits.TrailingZeros64(inv))
+		shifted := inv >> tz
+		if shifted&(shifted+1) != 0 {
+			return 0, false
+		}
+		zeros := uint(bits.Len64(shifted))
+		ones = size - zeros
+		rot = (ones - tz) % size
+	}
+	var nBit, imms uint32
+	if size == 64 {
+		nBit = 1
+		imms = uint32(ones - 1)
+	} else {
+		imms = uint32((^(size*2 - 1) & 0x3f) | (ones - 1))
+	}
+	return nBit<<22 | uint32(rot)<<16 | imms<<10, true
 }
 
 // Share immediate eligibility and encoding between standalone selection and
@@ -310,18 +407,32 @@ func armRegisterImmediate(op uint32, dst, left byte, value uint64) (uint32, bool
 	ins, ok := uint32(0), false
 	switch op {
 	case 0x6a, 0x7c, 0x6b, 0x7d:
+		neg := -value
+		if !wide {
+			neg = uint64(uint32(neg))
+		}
+		sub := op == 0x6b || op == 0x7d
 		if value < 4096 {
 			ins, ok = 0x11000000|uint32(value)<<10, true
-			if op == 0x6b || op == 0x7d {
-				ins |= 1 << 30
-			}
+		} else if value&4095 == 0 && value>>12 < 4096 {
+			ins, ok = 0x11400000|uint32(value>>12)<<10, true
+		} else if neg < 4096 {
+			ins, ok, sub = 0x11000000|uint32(neg)<<10, true, !sub
+		} else if neg&4095 == 0 && neg>>12 < 4096 {
+			ins, ok, sub = 0x11400000|uint32(neg>>12)<<10, true, !sub
 		}
-	case 0x71, 0x83:
-		if value != 0 && value != ^uint64(0) && value&(value+1) == 0 {
-			ins, ok = 0x53000000|uint32(bits.Len64(value)-1)<<10, true
-			if wide {
-				ins |= 1 << 22
+		if ok && sub {
+			ins |= 1 << 30
+		}
+	case 0x71, 0x83, 0x72, 0x84, 0x73, 0x85:
+		if imm, valid := armLogicalImmediate(value, wide); valid {
+			base := uint32(0x12000000) // and
+			if op == 0x72 || op == 0x84 {
+				base = 0x32000000 // orr
+			} else if op == 0x73 || op == 0x85 {
+				base = 0x52000000 // eor
 			}
+			ins, ok = base|imm, true
 		}
 	case 0x6c, 0x7e:
 		if value > 2 && (value-1)&(value-2) == 0 {
@@ -370,6 +481,13 @@ func (e *functionEmitter) registerImmediate(op uint32, dst, left slots.Slot, val
 	l, lok := e.registers[left]
 	if !dok || !lok {
 		return false
+	}
+	if op >= 0x46 && op <= 0x5a && op != 0x50 {
+		if !e.registerCompareImmediateFlags(l, op, value) {
+			return false
+		}
+		e.emitCompareResult(d, op)
+		return true
 	}
 	if e.a.arch == "arm64" {
 		word, ok := armRegisterImmediate(op, d, l, value)
@@ -421,8 +539,15 @@ func (e *functionEmitter) registerImmediate(op uint32, dst, left slots.Slot, val
 
 func (e *functionEmitter) registerCompare(dst, left, right byte, op uint32) {
 	e.registerCompareFlags(left, right, op)
+	e.emitCompareResult(dst, op)
+}
+
+func (e *functionEmitter) emitCompareResult(dst byte, op uint32) {
 	a := e.a
 	if a.arch == "arm64" {
+		if e.skipCompareResult {
+			return
+		}
 		cc := uint32(armIntegerCondition(op))
 		a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | uint32(dst))
 		return
@@ -455,18 +580,28 @@ func (e *functionEmitter) registerCompareFlags(left, right byte, op uint32) {
 }
 
 // The same eligibility result is used before deleting a literal and while
-// emitting the comparison. ARM64 returns its shifted imm12 instruction field;
-// x86 returns the normalized value representable by a sign-extended imm32.
+// emitting the comparison. ARM64 returns its complete CMP/CMN immediate opcode
+// word (excluding wide bit and Rn); x86 returns the sign-extended imm32 value.
 func comparisonImmediate(arch string, wide bool, value uint64) (uint64, bool) {
 	if !wide {
 		value = uint64(uint32(value))
 	}
 	if arch == "arm64" {
 		if value < 4096 {
-			return value << 10, true
+			return 0x7100001f | value<<10, true
 		}
 		if value&4095 == 0 && value>>12 < 4096 {
-			return value>>12<<10 | 1<<22, true
+			return 0x7140001f | value>>12<<10, true
+		}
+		neg := -value
+		if !wide {
+			neg = uint64(uint32(neg))
+		}
+		if neg < 4096 {
+			return 0x3100001f | neg<<10, true
+		}
+		if neg&4095 == 0 && neg>>12 < 4096 {
+			return 0x3140001f | neg>>12<<10, true
 		}
 		return 0, false
 	}
@@ -480,7 +615,7 @@ func (e *functionEmitter) registerCompareImmediateFlags(left byte, op uint32, va
 		return false
 	}
 	if e.a.arch == "arm64" {
-		e.a.arm(wide, 0x7100001f|uint32(bits)|uint32(left)<<5)
+		e.a.arm(wide, uint32(bits)|uint32(left)<<5)
 		return true
 	}
 	rex := byte(0x40) | left>>3

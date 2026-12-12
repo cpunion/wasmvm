@@ -111,19 +111,32 @@ func (e *Execution) adoptNativeFrames(batch *state.NativeFrames) error {
 				return wasm.ErrInvalid
 			}
 			target, ok := e.store.Function(instance.Functions[index])
-			if !ok || target != callee {
+			if !ok {
+				return wasm.ErrInvalid
+			}
+			if f.TailChild {
+				if !e.store.FunctionResultsCompatible(callee.TypeID, target.TypeID) {
+					return wasm.ErrInvalid
+				}
+			} else if target != callee {
 				return wasm.ErrInvalid
 			}
 		case 0x11, 0x14:
-			if count == 0 || uint64(index) >= uint64(len(instance.Types)) ||
-				!e.store.FunctionSubtype(callee.TypeID, instance.Types[index]) {
+			if count == 0 || uint64(index) >= uint64(len(instance.Types)) {
+				return wasm.ErrInvalid
+			}
+			if f.TailChild {
+				if !e.store.FunctionResultsCompatible(callee.TypeID, instance.Types[index]) {
+					return wasm.ErrInvalid
+				}
+			} else if !e.store.FunctionSubtype(callee.TypeID, instance.Types[index]) {
 				return wasm.ErrInvalid
 			}
 			count--
 		default:
 			return wasm.ErrInvalid
 		}
-		if uint64(count) != uint64(len(callee.Signature.Params)) ||
+		if !f.TailChild && uint64(count) != uint64(len(callee.Signature.Params)) ||
 			uint64(call.Extra)+uint64(call.Count)+uint64(len(callee.Signature.Results)) > uint64(len(code.Args)) {
 			return wasm.ErrInvalid
 		}

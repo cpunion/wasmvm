@@ -258,3 +258,22 @@ func (r *TypeRegistry) Subtype(actual, expected wasm.ValueType) bool {
 func (r *TypeRegistry) FunctionSubtype(actual, expected uint32) bool {
 	return r.Subtype(wasm.CanonicalFunctionReference(actual, false), wasm.CanonicalFunctionReference(expected, false))
 }
+func (r *TypeRegistry) FunctionResultsCompatible(actual, expected uint32) bool {
+	if actual == expected {
+		return true
+	}
+	if uint64(actual) >= uint64(len(r.Types)) || uint64(expected) >= uint64(len(r.Types)) {
+		return false
+	}
+	a, b := r.Types[actual], r.Types[expected]
+	if a.Definition.Kind != FunctionKind || b.Definition.Kind != FunctionKind ||
+		len(a.Function.Results) != len(b.Function.Results) {
+		return false
+	}
+	for i := range a.Function.Results {
+		if a.Function.Results[i] != b.Function.Results[i] && !r.Subtype(a.Function.Results[i], b.Function.Results[i]) {
+			return false
+		}
+	}
+	return true
+}

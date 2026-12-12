@@ -54,13 +54,6 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 	if s.closed {
 		return
 	}
-	marked := s.markInstances
-	if marked == nil {
-		marked = make(map[*Instance]bool, max(1, len(s.instances)))
-		s.markInstances = marked
-	} else {
-		clear(marked)
-	}
 	queue := s.markQueue[:0]
 	objects := s.markObjects[:cap(s.markObjects)]
 	pending := 0
@@ -72,8 +65,8 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 		headers = unsafe.Slice((*heapObject)(unsafe.Pointer(unsafe.SliceData(s.nativeHeap.views))), len(s.nativeHeap.views)/4)
 	}
 	mark := func(in *Instance) {
-		if in != nil && in.Owner == s && !in.disposed && !marked[in] {
-			marked[in] = true
+		if in != nil && in.Owner == s && !in.disposed && !in.marked {
+			in.marked = true
 			queue = appendValue(queue, in)
 		}
 	}
@@ -325,17 +318,19 @@ func (s *Store) CollectReferences(roots []ReferenceValue, active []*Instance, ex
 	}
 	s.heapThreshold = max(1<<20, s.usage.HeapBytes*2)
 	s.markObjects = objects[:0]
-	clear(queue)
-	s.markQueue = queue[:0]
 	kept := s.instances[:0]
 	for _, in := range s.instances {
-		if marked[in] {
+		if in.marked {
 			kept = appendValue(kept, in)
 		} else {
 			s.dispose(in)
 		}
 	}
-	clear(marked)
+	for _, in := range queue {
+		in.marked = false
+	}
+	clear(queue)
+	s.markQueue = queue[:0]
 	clear(s.instances[len(kept):])
 	s.instances = kept
 	// Never reuse an interior identity. Removing a suffix is safe because no
@@ -523,7 +518,6 @@ func (s *Store) Close() {
 	s.heap = nil
 	s.heapObjects = nil
 	s.markObjects = nil
-	s.markInstances = nil
 	s.markQueue = nil
 	if s.nativeHeap != nil {
 		s.nativeHeap.close()

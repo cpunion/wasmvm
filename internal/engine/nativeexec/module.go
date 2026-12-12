@@ -144,7 +144,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	hasCalls := false
 	for _, f := range m.Functions {
 		for _, in := range f.Code {
-			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 {
+			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x12 || in.Op == 0x14 {
 				hasCalls = true
 				break
 			}
@@ -165,7 +165,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			var seen map[uint32]bool
 			for _, f := range m.Functions {
 				for _, in := range f.Code {
-					if in.Op == 0x11 || in.Op == 0x14 || in.Op == 0x10 && callees[f.Sources[in.Source].Wasm.A] != nil {
+					if in.Op == 0x11 || in.Op == 0x14 || (in.Op == 0x10 || in.Op == 0x12) && callees[f.Sources[in.Source].Wasm.A] != nil {
 						linkedCallees = callees
 					}
 					if in.Op == 0x23 || in.Op == 0x24 {

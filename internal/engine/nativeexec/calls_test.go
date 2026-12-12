@@ -515,3 +515,94 @@ func TestGeneratedCallCancellationDropsHiddenFrames(t *testing.T) {
 		t.Fatal("did not enter or retire native call chain", e.Footprint(), n.callWords)
 	}
 }
+
+func TestGeneratedLinkedTailCalls(t *testing.T) {
+	if !native.Available {
+		t.Skip("native platform unavailable")
+	}
+	// func 0 (host import): (i32) -> (i32)
+	// func 1 (entry): calls func 2(n, a, b)
+	// func 2 (ping): if n == 0 return a; else if n == 1 call host(a) then return; else return_call func 3(n-1, b, a+1) (cycles args 1 and 2!)
+	// func 3 (pong): return_call func 2(n-1, b, a+2)
+	sigHost := module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}}
+	sigEntry := module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}
+	d := &module.Module{
+		Types:   []module.FuncType{sigHost, sigEntry},
+		Imports: []module.Import{{Module: "env", Name: "host", Kind: 0, Type: 0}},
+		Functions: []module.Function{
+			{Type: 1, Body: module.Expr{
+				{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x20, A: 2},
+				{Op: 0x10, A: 2}, {Op: 0xb},
+			}},
+			{Type: 1, Body: module.Expr{
+				{Op: 0x20, A: 0}, {Op: 0x45},
+				{Op: 0x04, Block: -64}, {Op: 0x20, A: 1}, {Op: 0x0f}, {Op: 0x0b},
+				{Op: 0x20, A: 0}, {Op: 0x41, Bits: 1}, {Op: 0x46},
+				{Op: 0x04, Block: -64}, {Op: 0x20, A: 1}, {Op: 0x10, A: 0}, {Op: 0x0f}, {Op: 0x0b},
+				{Op: 0x20, A: 0}, {Op: 0x41, Bits: 1}, {Op: 0x6b},
+				{Op: 0x20, A: 2},
+				{Op: 0x20, A: 1}, {Op: 0x41, Bits: 1}, {Op: 0x6a},
+				{Op: 0x12, A: 3}, {Op: 0xb},
+			}},
+			{Type: 1, Body: module.Expr{
+				{Op: 0x20, A: 0}, {Op: 0x45},
+				{Op: 0x04, Block: -64}, {Op: 0x20, A: 1}, {Op: 0x0f}, {Op: 0x0b},
+				{Op: 0x20, A: 0}, {Op: 0x41, Bits: 1}, {Op: 0x6b},
+				{Op: 0x20, A: 2},
+				{Op: 0x20, A: 1},
+				{Op: 0x12, A: 2}, {Op: 0xb},
+			}},
+		},
+	}
+	m := callSlots(t, d, wasm.Core3Features)
+	for _, metered := range []bool{false, true} {
+		s := state.NewNative(state.DefaultLimits())
+		t.Cleanup(s.Close)
+		hostFn, err := s.NewHost(sigHost, "host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := s.Allocate(m, func(string, string) (state.Extern, bool) { return hostFn, true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// MaxFrames=8 proves 101 mutual tail calls execute in constant frame depth!
+		limits := execute.Limits{MaxFrames: 8, MaxSlots: 2048}
+		e, _ := callExecution(t, s, m, in, metered, limits)
+		if err := e.Rebind(context.Background(), limits, metered, 100000); err != nil {
+			t.Fatal(err)
+		}
+		// Every 2 hops: ping(n,a,b) -> pong(n-1,b,a+1) -> ping(n-2,a+1,b), so a increases by +1 per pair.
+		// Even n=100 stays entirely inside linked native tail calls; odd n=101 exits via host call from tail-replaced child.
+		for _, tc := range []struct {
+			n, a, b, want uint64
+			wantHost      int
+		}{
+			{100, 10, 20, 10 + 50, 0},
+			{101, 10, 20, 10 + 50 + 1000, 1},
+		} {
+			hostCalls := 0
+			if err := e.Start(in.Functions[1], []value.Value{{Lo: tc.n}, {Lo: tc.a}, {Lo: tc.b}}); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				st := e.Run()
+				if st == execute.Done {
+					break
+				}
+				if st == execute.HostRequest {
+					hostCalls++
+					arg := e.Host().Args[0].Lo
+					if err := e.ResumeHost([]value.Value{{Lo: arg + 1000}}, nil); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				t.Fatalf("metered=%v n=%d status=%v err=%v", metered, tc.n, st, e.Err())
+			}
+			if got := e.Results()[0].Lo; got != tc.want || hostCalls != tc.wantHost {
+				t.Fatalf("metered=%v n=%d got=%d want=%d hostCalls=%d", metered, tc.n, got, tc.want, hostCalls)
+			}
+		}
+	}
+}

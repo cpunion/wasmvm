@@ -1,6 +1,9 @@
 package codegen
 
-import "github.com/cpunion/wasmvm/internal/compiler/slots"
+import (
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/compiler/slots"
+)
 
 // combineMultiplyAdd selects an integer MADD along an uninterrupted path. It
 // preserves the intermediate product as sum-addend, outside the result's
@@ -134,6 +137,10 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 // reader, poll, trap or helper exit. Entry at another PC makes no assumption
 // about its value. The 256-instruction poll interval bounds this scan.
 func (e *functionEmitter) overwrittenBeforeExit(pc int, slot slots.Slot) bool {
+	return e.overwrittenBeforeExitDepth(pc, slot, 2)
+}
+
+func (e *functionEmitter) overwrittenBeforeExitDepth(pc int, slot slots.Slot, depth int) bool {
 	limit := e.codeLimit()
 	if e.regionEnd != 0 {
 		// Selection stops at remapped accesses; observation scans may cross
@@ -161,6 +168,49 @@ func (e *functionEmitter) overwrittenBeforeExit(pc int, slot slots.Slot) bool {
 		}
 		in := e.f.Code[pc]
 		op := in.Op
+		if op >= slots.ControlBase && depth > 0 && !e.needsControlPoll(pc) {
+			kind := ir.TermKind(op - slots.ControlBase)
+			if kind == ir.Jump {
+				edge := e.f.Edges[in.Extra]
+				if edge.PC > uint32(pc) && int(edge.PC) < limit && edge.PC/256 == uint32(pc)/256 &&
+					(e.allocationPlans == nil || e.allocationPlans[edge.PC] == e.allocationPlans[pc]) {
+					for _, m := range e.f.Moves[edge.Start : edge.Start+edge.Count] {
+						if e.frameRead(m.Src) == slot {
+							return false
+						}
+						if m.Dst == slot {
+							return true
+						}
+					}
+					pc = int(edge.PC) - 1
+					continue
+				}
+			} else if kind == ir.If && e.frameRead(in.A) != slot {
+				allOverwritten := true
+				for i := uint32(0); i < 2; i++ {
+					edge := e.f.Edges[in.Extra+i]
+					if edge.PC <= uint32(pc) || int(edge.PC) >= limit || edge.PC/256 != uint32(pc)/256 ||
+						e.allocationPlans != nil && e.allocationPlans[edge.PC] != e.allocationPlans[pc] {
+						allOverwritten = false
+						break
+					}
+					killed := false
+					for _, m := range e.f.Moves[edge.Start : edge.Start+edge.Count] {
+						if e.frameRead(m.Src) == slot {
+							return false
+						}
+						if m.Dst == slot {
+							killed = true
+						}
+					}
+					if !killed && !e.overwrittenBeforeExitDepth(int(edge.PC), slot, depth-1) {
+						allOverwritten = false
+						break
+					}
+				}
+				return allOverwritten
+			}
+		}
 		guardedField := e.structLoop != nil && e.isLoopStructAccess(in, e.structLoop)
 		if !guardedField && (!plainOpcode(op) || scalarCanTrap(op) || isMemoryAccess(op) && !e.provenPCs[pc]) {
 			return false
@@ -187,6 +237,50 @@ func (e *functionEmitter) overwrittenBeforeExit(pc int, slot slots.Slot) bool {
 		return e.loopDeadOnBackedge[slot]
 	}
 	return false
+}
+
+// canSkipCompareResult reports whether an ARM64 comparison immediately feeds a
+// non-polling compareBranchFallthrough whose destination slot is unread on both
+// edges and overwritten before any exit on both targets.
+func (e *functionEmitter) canSkipCompareResult(cmpPC int, dst slots.Slot) bool {
+	if !e.unmetered || e.a.arch != "arm64" || e.regionEnd != 0 || dst == slots.NoSlot || cmpPC+1 >= e.codeLimit() {
+		return false
+	}
+	ifPC := cmpPC + 1
+	in := e.f.Code[cmpPC]
+	next := e.f.Code[ifPC]
+	if in.Op < 0x45 || in.Op > 0x5a || next.Op != slots.ControlBase+uint32(ir.If) || next.A != dst {
+		return false
+	}
+	if ifPC%256 == 0 || e.needsControlPoll(ifPC) {
+		return false
+	}
+	if e.allocationPlans != nil && e.allocationPlans[ifPC] != e.allocationPlans[cmpPC] {
+		return false
+	}
+	limit := e.codeLimit()
+	for i := uint32(0); i < 2; i++ {
+		edge := e.f.Edges[next.Extra+i]
+		if edge.PC <= uint32(ifPC) || int(edge.PC) >= limit || edge.PC/256 != uint32(ifPC)/256 {
+			return false
+		}
+		if e.allocationPlans != nil && e.allocationPlans[edge.PC] != e.allocationPlans[ifPC] {
+			return false
+		}
+		killed := false
+		for _, m := range e.f.Moves[edge.Start : edge.Start+edge.Count] {
+			if e.frameRead(m.Src) == dst {
+				return false
+			}
+			if m.Dst == dst {
+				killed = true
+			}
+		}
+		if !killed && !e.overwrittenBeforeExitDepth(int(edge.PC), dst, 1) {
+			return false
+		}
+	}
+	return true
 }
 
 // Operand reads precede destination writes, including local aliases. Both

@@ -52,6 +52,28 @@ func (a *assembler) compact() error {
 			binary.LittleEndian.PutUint32(a.code[r.position:], r.instruction)
 		}
 	}
+	for i, r := range a.addresses {
+		if r.extra == 0 {
+			continue
+		}
+		target, ok := a.labelAt(r.label)
+		if !ok {
+			return wasm.ErrInvalid
+		}
+		steps := arm64AddressSteps(int64(target) - int64(r.position))
+		if steps > int(r.extra) {
+			return wasm.ErrLimit
+		}
+		for k := steps + 1; k <= int(r.extra); k++ {
+			at := r.position + k*4
+			mask := uint64(1) << ((at / 4) % 64)
+			if blocks[at/256].prefix&mask != 0 {
+				return wasm.ErrInvalid
+			}
+			blocks[at/256].removed |= mask
+		}
+		a.addresses[i].extra = uint8(steps)
+	}
 	var removed uint64
 	for i := range blocks {
 		blocks[i].prefix = removed

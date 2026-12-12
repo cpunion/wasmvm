@@ -236,18 +236,50 @@ func (a *assembler) finish() ([]byte, error) {
 		if !ok {
 			return nil, wasm.ErrInvalid
 		}
-		delta := int64(target) - int64(r.position)
-		if delta < -(1<<20) || delta >= 1<<20 {
+		rem := int64(target) - int64(r.position)
+		for k := 0; k < int(r.extra); k++ {
+			var ins uint32
+			if rem >= 1<<20 {
+				s := min(rem>>12, 4095)
+				ins = 0x914001ad | uint32(s)<<10 // add x13, x13, #s, lsl #12
+				rem -= s << 12
+			} else if rem < -(1 << 20) {
+				s := min((-rem)>>12, 4095)
+				ins = 0xd14001ad | uint32(s)<<10 // sub x13, x13, #s, lsl #12
+				rem += s << 12
+			} else {
+				ins = 0xd503201f // nop
+			}
+			binary.LittleEndian.PutUint32(a.code[r.position+4*(k+1):], ins)
+		}
+		if rem < -(1<<20) || rem >= 1<<20 {
 			return nil, wasm.ErrLimit
 		}
-		u := uint32(delta) & ((1 << 21) - 1)
+		u := uint32(rem) & ((1 << 21) - 1)
 		binary.LittleEndian.PutUint32(a.code[r.position:], 0x1000000d|(u&3)<<29|(u>>2)<<5) // ADR x13
 	}
 	return a.code, nil
 }
 
+func arm64AddressSteps(delta int64) int {
+	const step = int64(4095) << 12
+	steps := 0
+	for delta >= 1<<20 {
+		delta -= step
+		steps++
+	}
+	for delta < -(1 << 20) {
+		delta += step
+		steps++
+	}
+	return steps
+}
+
 type tableRelocation struct{ position, label, base int }
-type addressRelocation struct{ position, label int }
+type addressRelocation struct {
+	position, label int
+	extra           uint8
+}
 
 // dispatch emits a relative jump table. A checked index is in rax/x9; no table
 // entry contains an absolute address, and all targets are compiler-owned labels.
@@ -259,7 +291,7 @@ func (a *assembler) dispatch(labels []int) {
 		a.word(0)
 		a.bytes(0x48, 0x63, 0x0c, 0x82, 0x48, 0x01, 0xd1, 0xff, 0xe1)
 	} else {
-		a.addresses = append(a.addresses, addressRelocation{len(a.code), base})
+		a.addresses = append(a.addresses, addressRelocation{position: len(a.code), label: base})
 		a.word(0)
 		a.word(0xb8a979ae)
 		a.word(0x8b0e01ad)

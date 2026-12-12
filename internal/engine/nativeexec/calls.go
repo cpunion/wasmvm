@@ -140,11 +140,12 @@ func (e *Execution) publishCallFrames(out *state.NativeFrames) error {
 		word := (nativeabi.CallHeaderBytes + i*nativeabi.CallFrameBytes) / 8
 		site := e.callWords[word+nativeabi.CallFunctionOffset/8]
 		fn, ok := linkedFunction(out.Function.Instance, uint64(uint32(site)))
-		used, pc := e.callWords[word+nativeabi.CallUsedOffset/8], site>>32
+		tail := site>>63 != 0
+		used, pc := e.callWords[word+nativeabi.CallUsedOffset/8], (site>>32)&0x7fffffff
 		if !ok || used%16 != 0 || used/16 > uint64(len(e.values)) || pc >= uint64(len(fn.Code.Code)) {
 			return wasm.ErrInvalid
 		}
-		e.callFrames[i] = state.NativeFrame{Function: fn, Base: int(used / 16), PC: uint32(pc + 1), CallPC: uint32(pc)}
+		e.callFrames[i] = state.NativeFrame{Function: fn, Base: int(used / 16), PC: uint32(pc + 1), CallPC: uint32(pc), TailChild: tail}
 	}
 	fn, ok := linkedFunction(out.Function.Instance, e.entryState.Function)
 	used := e.entryState.Used

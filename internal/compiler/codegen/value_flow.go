@@ -10,10 +10,10 @@ import (
 )
 
 type valueFlowNode struct {
-	slot               slots.Slot
-	first, last, block int
-	inputs, count      int
 	weight             uint64
+	slot               slots.Slot
+	first, last, block int32
+	inputs, count      int32
 	phi, opaque        bool
 }
 
@@ -64,7 +64,7 @@ func (g *valueFlow) tuple(n uint64) {
 func (g *valueFlow) node(s slots.Slot, block, pc, inputs, count int) int {
 	g.charge(1)
 	id := len(g.nodes)
-	g.nodes = append(g.nodes, valueFlowNode{slot: s, block: block, first: pc, last: pc, inputs: inputs, count: count})
+	g.nodes = append(g.nodes, valueFlowNode{slot: s, block: int32(block), first: int32(pc), last: int32(pc), inputs: int32(inputs), count: int32(count)})
 	return id
 }
 
@@ -94,7 +94,9 @@ func (g *valueFlow) endValue(block int, s slots.Slot) int {
 }
 
 func (g *valueFlow) touch(id, pc int, weight uint64) {
-	g.nodes[id].last = max(g.nodes[id].last, pc)
+	if int32(pc) > g.nodes[id].last {
+		g.nodes[id].last = int32(pc)
+	}
 	g.nodes[id].weight += weight
 }
 
@@ -295,7 +297,7 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 			g.touch(value, g.blocks[e.from].end-1, 0)
 			g.inputs = append(g.inputs, value)
 		}
-		g.nodes[id].inputs, g.nodes[id].count = first, len(g.inputs)-first
+		g.nodes[id].inputs, g.nodes[id].count = int32(first), int32(len(g.inputs)-first)
 	}
 	return g
 }
@@ -306,7 +308,7 @@ func buildValueFlow(f *slots.Function, starts []int, regions map[int]memoryRegio
 func (g *valueFlow) intervals() []registerInterval {
 	intervals := make([]registerInterval, 0, len(g.nodes))
 	for _, node := range g.nodes {
-		intervals = append(intervals, registerInterval{slot: node.slot, first: node.first, last: node.last, priority: node.weight})
+		intervals = append(intervals, registerInterval{slot: node.slot, first: int(node.first), last: int(node.last), priority: node.weight})
 	}
 	return mergeValueIntervals(intervals)
 }

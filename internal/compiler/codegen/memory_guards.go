@@ -47,9 +47,12 @@ func (e *functionEmitter) memoryGuards(start, end int, proven map[int]bool) (map
 	get := func(s slots.Slot) affineAddress {
 		v, ok := values[s]
 		if !ok && local(s) {
-			v = affineAddress{root: addressRoot{s, versions[s]}, affine: true}
+			return affineAddress{root: addressRoot{s, versions[s]}, affine: true}
 		}
 		if v.affine && versions[v.root.local] != v.root.version {
+			if local(s) {
+				return affineAddress{root: addressRoot{s, versions[s]}, affine: true}
+			}
 			v.affine = false
 		}
 		return v
@@ -60,7 +63,9 @@ func (e *functionEmitter) memoryGuards(start, end int, proven map[int]bool) (map
 		}
 		if local(s) {
 			versions[s]++
-			v.root, v.bias, v.affine = addressRoot{s, versions[s]}, 0, true
+			if !v.affine || v.root.local == s {
+				v.root, v.bias, v.affine = addressRoot{s, versions[s]}, 0, true
+			}
 		}
 		values[s] = v
 	}
@@ -177,6 +182,19 @@ func (e *functionEmitter) emitMemoryGuard(g memoryGuard, cold int) {
 // permits an exact 2^32 end. W9 zero-extends before the final 64-bit length check;
 // the original mutable operand is unchanged on either checked fallback.
 func (e *functionEmitter) compactMemoryGuardARM64(g memoryGuard, cold int) {
+	if g.before == 0 && g.after < 4096 && !e.memoryViews && e.memoryMinimum >= g.after {
+		if r, cached := e.registers[g.address]; cached {
+			if g.after == 1 {
+				e.a.word(0xeb20423f | uint32(r)<<16) // cmp x17, wR, uxtw
+				e.a.branch(cold, true, 9)            // b.ls cold
+			} else {
+				e.a.word(0xd100022a | uint32(g.after)<<10) // sub x10, x17, #after
+				e.a.word(0xeb20415f | uint32(r)<<16)       // cmp x10, wR, uxtw
+				e.a.branch(cold, true, 3)                  // b.lo cold
+			}
+			return
+		}
+	}
 	r, cached := e.registers[g.address]
 	if !cached {
 		e.slotLoad(g.address, 0, false, false)

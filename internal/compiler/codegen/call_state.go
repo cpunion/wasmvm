@@ -9,7 +9,7 @@ import "github.com/cpunion/wasmvm/internal/compiler/nativeabi"
 const callUsed, callDepth, callTop = byte(8), byte(9), byte(10)
 
 func (e *functionEmitter) loopCallRegisters(start int, r memoryRegion) []byte {
-	if e.a.arch != "arm64" || !e.frameRegisters || r.loop == nil || r.loop.memory == nil || start%256 == 0 {
+	if e.a.arch != "arm64" || !e.frameRegisters || e.leafCallRegisters || r.loop == nil || r.loop.memory == nil || start%256 == 0 {
 		return nil
 	}
 	// The memory-loop proof excludes trapping scalars, calls and interior
@@ -18,7 +18,7 @@ func (e *functionEmitter) loopCallRegisters(start int, r memoryRegion) []byte {
 }
 
 func (e *functionEmitter) usesLoopCallRegisters(plan *registerPlan) bool {
-	if plan == nil || !e.frameRegisters || e.a.arch != "arm64" {
+	if plan == nil || !e.frameRegisters || e.leafCallRegisters || e.a.arch != "arm64" {
 		return false
 	}
 	for _, reg := range plan.homes {
