@@ -11,18 +11,18 @@
   },
   {
     "name": "component",
-    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/wasi/host",
+    "packages": "./internal/component/canonical ./internal/component/decode ./internal/component/validate ./pkg/component ./internal/wasi/host ./internal/binary ./internal/core/constant ./internal/core/module ./pkg/wasm",
     "inputs": "component"
   },
   {
     "name": "legacy",
-    "packages": "./pkg/wasi/preview1 ./pkg/wasi/threads ./internal/bench/service ./internal/binary ./internal/core/constant ./internal/core/module ./pkg/wasm",
-    "inputs": "preview1 wasi_threads"
+    "packages": "./pkg/wasi/preview1 ./internal/bench/service",
+    "inputs": "preview1"
   },
   {
     "name": "threads",
-    "packages": "./internal/compat ./internal/core/decode ./internal/core/validate ./internal/compiler/lower ./internal/compiler/slots",
-    "inputs": "core2 core3 core_extensions"
+    "packages": "./pkg/wasi/threads ./internal/compat ./internal/core/decode ./internal/core/validate ./internal/compiler/lower ./internal/compiler/slots",
+    "inputs": "core2 core3 core_extensions wasi_threads"
   },
   {
     "name": "http",
