@@ -241,10 +241,14 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		}
 		bySignature := map[uint32][]uint32{}
 		leafCandidates = map[uint32]bool{}
+		refTotal := map[uint32]int{}
 		var fallbackBySig map[uint32][]uint32
 		for i, f := range m.Functions {
 			fnIdx := importedFunctions + uint32(i)
 			key := keys[definition.Functions[i].Type]
+			if referenced[fnIdx] {
+				refTotal[key]++
+			}
 			if codegen.CanExpandLeaf(f, callees) {
 				leafCandidates[fnIdx] = true
 				if referenced[fnIdx] {
@@ -261,12 +265,23 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				}
 			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
 				leafCandidates[fnIdx] = true
-				if referenced[fnIdx] && len(bySignature[key]) < 4 {
+				if referenced[fnIdx] && len(bySignature[key]) < 4 && codegen.CanExpandGuardedReadOnlyLeaf(f, callees) {
 					bySignature[key] = append(bySignature[key], fnIdx)
 				}
 			}
 		}
+		// Only emit inline indirect dispatch for signatures whose table-referenced
+		// targets are all covered by the <=4 inline leaf candidates; otherwise go
+		// straight to the linked indirect dispatch table without stub checks.
+		for key, total := range refTotal {
+			if total > 4 || len(bySignature[key]) != total {
+				delete(bySignature, key)
+			}
+		}
 		for key, list := range fallbackBySig {
+			if refTotal[key] != 0 {
+				continue
+			}
 			for _, fnIdx := range list {
 				if len(bySignature[key]) >= 4 {
 					break
@@ -365,7 +380,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				if body.Calls != 0 {
 					for _, instruction := range f.Code {
 						source := f.Sources[instruction.Source].Wasm
-						if instruction.Op == 0x10 && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
+						if (instruction.Op == 0x10 || instruction.Op == 0x12) && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
 							wantExpansion[f] = true
 							break
 						}

@@ -102,7 +102,7 @@ type functionEmitter struct {
 	allocationTypes                                              []module.TypeDef
 	hasAllocations                                               bool
 	allocationBatch                                              uint32
-	inlineSlots, inlineFrames                                    uint32
+	inlineSlots, inlineFrames, inlinedOps                        uint32
 	start                                                        int
 	callResumes                                                  []nativeCallResume
 	linkedStart                                                  int

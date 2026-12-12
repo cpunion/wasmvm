@@ -331,3 +331,184 @@ func TestLeafMultiplyAddPreservesAliasesAndSharedProducts(t *testing.T) {
 		}
 	}
 }
+
+func TestExpandedInliningUnaryDiamondSwapAndTail(t *testing.T) {
+	// 1. Unary & extension integer ops on both architectures (and executed on host).
+	unaryOps := []struct {
+		op         uint32
+		param, res wasm.ValueType
+		armOnly    bool
+		in, want   uint64
+	}{
+		{0x67, wasm.I32, wasm.I32, true, 0x00100000, 11},
+		{0x68, wasm.I32, wasm.I32, true, 0x00100000, 20},
+		{0x79, wasm.I64, wasm.I64, true, 1 << 40, 23},
+		{0x7a, wasm.I64, wasm.I64, true, 1 << 40, 40},
+		{0xa7, wasm.I64, wasm.I32, false, 0x123456789abcdef0, 0x9abcdef0},
+		{0xac, wasm.I32, wasm.I64, false, 0x80000001, 0xffffffff80000001},
+		{0xad, wasm.I32, wasm.I64, false, 0x80000001, 0x0000000080000001},
+		{0xc0, wasm.I32, wasm.I32, false, 0x00000081, 0xffffff81},
+		{0xc1, wasm.I32, wasm.I32, false, 0x00008001, 0xffff8001},
+		{0xc2, wasm.I64, wasm.I64, false, 0x0000000000000081, 0xffffffffffffff81},
+		{0xc3, wasm.I64, wasm.I64, false, 0x0000000000008001, 0xffffffffffff8001},
+		{0xc4, wasm.I64, wasm.I64, false, 0x0000000080000001, 0xffffffff80000001},
+	}
+	for _, tc := range unaryOps {
+		callee := &slots.Function{
+			Signature:  module.FuncType{Params: []wasm.ValueType{tc.param}, Results: []wasm.ValueType{tc.res}},
+			LocalCount: 1,
+			Slots:      []wasm.ValueType{tc.param, tc.res},
+			Args:       []slots.Slot{1},
+			Sources:    []ir.Source{{Wasm: module.Instr{Op: tc.op}}},
+			Code: []slots.Instruction{
+				{Op: tc.op, Source: 0, Dst: 1, A: 0, B: slots.NoSlot, C: slots.NoSlot},
+				{Op: slots.ControlBase + uint32(ir.Return), Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Count: 1},
+			},
+		}
+		if !CanExpandLeaf(callee, nil) {
+			t.Fatalf("unary op %#x rejected by CanExpandLeaf", tc.op)
+		}
+		caller := &slots.Function{
+			Signature:  module.FuncType{Params: []wasm.ValueType{tc.param}, Results: []wasm.ValueType{tc.res}},
+			LocalCount: 1,
+			Slots:      []wasm.ValueType{tc.param, tc.res},
+			Args:       []slots.Slot{0, 1, 1},
+			Sources:    []ir.Source{{Wasm: module.Instr{Op: 0x10, A: 7}, Inputs: []wasm.ValueType{tc.param}, Outputs: []wasm.ValueType{tc.res}}},
+			Code: []slots.Instruction{
+				{Op: 0x10, Source: 0, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Count: 1},
+				{Op: slots.ControlBase + uint32(ir.Return), Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 2, Count: 1},
+			},
+		}
+		for _, arch := range []string{"amd64", "arm64"} {
+			if tc.armOnly && arch != "arm64" {
+				continue
+			}
+			compiled, err := CompileFunctionWithConfig(arch, caller, DefaultLimits(), Config{Unmetered: true, DirectCallees: map[uint32]*slots.Function{7: callee}})
+			if err != nil || compiled.InlinedCalls != 1 {
+				t.Fatalf("unary op %#x arch=%s not inlined: %v %v", tc.op, arch, compiled, err)
+			}
+		}
+		if native.Available && (!tc.armOnly || runtime.GOARCH == "arm64") {
+			_, lease, ctx := configuredContext(t, caller, Config{Unmetered: true, DirectCallees: map[uint32]*slots.Function{7: callee}})
+			writeSlot(t, ctx, 16, 0, value.Value{Lo: tc.in})
+			if err := ctx.SetState(native.State{Used: 16, Depth: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if exit, err := ctx.Enter(lease, 0); err != nil || exit != native.Return {
+				t.Fatal(tc.op, exit, err)
+			}
+			if got := readSlot(t, ctx, 16, 1).Lo; got != tc.want {
+				t.Fatalf("unary op %#x: got %#x want %#x", tc.op, got, tc.want)
+			}
+		}
+	}
+
+	// 2. Multi-result register swap cycle: (a, b) -> (b, a) written back into (a, b).
+	swapCallee := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32, wasm.I32}},
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Args:       []slots.Slot{1, 0},
+		Sources:    []ir.Source{{Wasm: module.Instr{Op: 0x0f}}},
+		Code: []slots.Instruction{
+			{Op: slots.ControlBase + uint32(ir.Return), Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Count: 2},
+		},
+	}
+	swapCaller := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32, wasm.I32}},
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Args:       []slots.Slot{0, 1, 0, 1, 0, 1},
+		Sources:    []ir.Source{{Wasm: module.Instr{Op: 0x10, A: 7}, Inputs: []wasm.ValueType{wasm.I32, wasm.I32}, Outputs: []wasm.ValueType{wasm.I32, wasm.I32}}},
+		Code: []slots.Instruction{
+			{Op: 0x10, Source: 0, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Count: 2},
+			{Op: slots.ControlBase + uint32(ir.Return), Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 4, Count: 2},
+		},
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		compiled, err := CompileFunctionWithConfig(arch, swapCaller, DefaultLimits(), Config{Unmetered: true, DirectCallees: map[uint32]*slots.Function{7: swapCallee}})
+		if err != nil || compiled.InlinedCalls != 1 {
+			t.Fatalf("swap cycle arch=%s not inlined: %v %v", arch, compiled, err)
+		}
+	}
+	if native.Available {
+		_, lease, ctx := configuredContext(t, swapCaller, Config{Unmetered: true, DirectCallees: map[uint32]*slots.Function{7: swapCallee}})
+		writeSlot(t, ctx, 16, 0, value.Value{Lo: 111})
+		writeSlot(t, ctx, 16, 1, value.Value{Lo: 222})
+		if err := ctx.SetState(native.State{Used: 16, Depth: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if exit, err := ctx.Enter(lease, 0); err != nil || exit != native.Return {
+			t.Fatal(exit, err)
+		}
+		if a, b := readSlot(t, ctx, 16, 0).Lo, readSlot(t, ctx, 16, 1).Lo; a != 222 || b != 111 {
+			t.Fatalf("swap cycle corrupted values: got (%d,%d) want (222,111)", a, b)
+		}
+	}
+
+	// 3. Pure diamond if-conversion (both 2-sided join and dual-return) + nested return_call.
+	// callee(cond, x): if cond != 0 { return x + 10 } else { return x + 20 }
+	diamondCallee := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}},
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32, wasm.I32},
+		Args:       []slots.Slot{3, 3},
+		Edges:      []slots.Edge{{PC: 1}, {PC: 4}},
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x04}},
+			{Wasm: module.Instr{Op: 0x41, Bits: 10}},
+			{Wasm: module.Instr{Op: 0x6a}},
+			{Wasm: module.Instr{Op: 0x0f}},
+			{Wasm: module.Instr{Op: 0x41, Bits: 20}},
+			{Wasm: module.Instr{Op: 0x6a}},
+			{Wasm: module.Instr{Op: 0x0f}},
+		},
+		Code: []slots.Instruction{
+			{Op: slots.ControlBase + uint32(ir.If), Source: 0, Dst: slots.NoSlot, A: 0, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 2},
+			{Op: 0x41, Source: 1, Dst: 2, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x6a, Source: 2, Dst: 3, A: 1, B: 2, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 3, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 1},
+			{Op: 0x41, Source: 4, Dst: 2, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x6a, Source: 5, Dst: 3, A: 1, B: 2, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 6, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 1, Count: 1},
+		},
+	}
+	// tailWrapper(cond, x): return_call diamondCallee(cond, x)
+	tailWrapper := &slots.Function{
+		Signature:  diamondCallee.Signature,
+		LocalCount: 2,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Args:       []slots.Slot{0, 1},
+		Sources:    []ir.Source{{Wasm: module.Instr{Op: 0x12, A: 8}}},
+		Code: []slots.Instruction{
+			{Op: 0x12, Source: 0, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 2},
+		},
+	}
+	callees := map[uint32]*slots.Function{7: tailWrapper, 8: diamondCallee}
+	if !CanExpandLeaf(tailWrapper, callees) {
+		t.Fatal("diamond + nested return_call not recognized as expandable leaf")
+	}
+	f := leafCaller(tailWrapper, 2, 4)
+	for _, arch := range []string{"amd64", "arm64"} {
+		compiled, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, DirectCallees: callees})
+		if err != nil || compiled.InlinedCalls != 1 {
+			t.Fatalf("diamond+tail arch=%s not inlined: %v %v", arch, compiled, err)
+		}
+	}
+	if native.Available {
+		_, lease, ctx := configuredContext(t, f, Config{Unmetered: true, DirectCallees: callees})
+		for _, tc := range []struct{ cond, x, want uint64 }{{1, 5, 15}, {0, 5, 25}} {
+			writeSlot(t, ctx, 16, 0, value.Value{Lo: tc.cond})
+			writeSlot(t, ctx, 16, 1, value.Value{Lo: tc.x})
+			if err := ctx.SetState(native.State{Used: 16, Depth: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if exit, err := ctx.Enter(lease, 0); err != nil || exit != native.Return {
+				t.Fatal(tc, exit, err)
+			}
+			if got := readSlot(t, ctx, 16, 2).Lo; got != tc.want {
+				t.Fatalf("diamond+tail %+v: got %d want %d", tc, got, tc.want)
+			}
+		}
+	}
+}

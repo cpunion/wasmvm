@@ -150,7 +150,7 @@ func (e *functionEmitter) canRegisterInteger(op uint32, dst, left, right slots.S
 	if op >= 0x45 && op <= 0x5a {
 		return rok || op == 0x45 || op == 0x50
 	}
-	if e.a.arch == "arm64" && armIntegerUnary(op) {
+	if e.a.arch == "arm64" && armIntegerUnary(op) || e.a.arch == "amd64" && x86IntegerUnary(op) {
 		return true
 	}
 	if !rok || op < 0x67 || op > 0x8a {
@@ -243,6 +243,10 @@ func (e *functionEmitter) registerInteger(op uint32, dst, left, right slots.Slot
 		}
 		return e.armEmitBinary(op, d, l, r, wide)
 	}
+	if x86IntegerUnary(op) {
+		e.x86EmitUnary(op, d, l)
+		return true
+	}
 	kind := op - 0x67
 	if wide {
 		kind = op - 0x79
@@ -279,6 +283,38 @@ func (e *functionEmitter) registerInteger(op uint32, dst, left, right slots.Slot
 	}
 	e.x86RegisterBinary(opcode, d, r, wide)
 	return true
+}
+
+func x86IntegerUnary(op uint32) bool {
+	return op == 0xa7 || op == 0xac || op == 0xad || op >= 0xc0 && op <= 0xc4
+}
+
+func (e *functionEmitter) x86EmitUnary(op uint32, d, l byte) {
+	a := e.a
+	switch op {
+	case 0xa7, 0xad:
+		e.registerMove(d, l, false) // mov r32d, r32l (zero-extends to 64 bits)
+	case 0xac, 0xc4:
+		a.bytes(0x48|(d>>3)<<2|l>>3, 0x63, 0xc0|(d&7)<<3|l&7) // movsxd r64d, r32l
+	case 0xc0, 0xc2:
+		rex := byte(0x40) | (d>>3)<<2 | l>>3
+		if op == 0xc2 {
+			rex |= 8
+		}
+		if rex != 0x40 || l >= 4 {
+			a.bytes(rex)
+		}
+		a.bytes(0x0f, 0xbe, 0xc0|(d&7)<<3|l&7) // movsx r{32,64}d, r8l
+	case 0xc1, 0xc3:
+		rex := byte(0x40) | (d>>3)<<2 | l>>3
+		if op == 0xc3 {
+			rex |= 8
+		}
+		if rex != 0x40 {
+			a.bytes(rex)
+		}
+		a.bytes(0x0f, 0xbf, 0xc0|(d&7)<<3|l&7) // movsx r{32,64}d, r16l
+	}
 }
 
 func x86IntegerBinaryOpcode(kind uint32) byte {

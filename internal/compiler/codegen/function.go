@@ -365,6 +365,17 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.sharedDefaultMemory = e.sharedDefaultMemory && e.memoryViews
+	if config.GuardedMemory && unmetered && !e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536 && len(config.DirectCallees) != 0 {
+		for _, in := range f.Code {
+			if in.Op == 0x10 || in.Op == 0x12 {
+				callee := config.DirectCallees[f.Sources[in.Source].Wasm.A]
+				if callee != nil && !CanExpandLeaf(callee, config.DirectCallees) && CanExpandGuardedLeaf(callee, config.DirectCallees) {
+					e.usesMemory = true
+					break
+				}
+			}
+		}
+	}
 	e.guardedMemory = config.GuardedMemory && unmetered && e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
 	// Leaf functions with high register pressure on ARM64 can save x26-x28
 	// across the whole body and reclaim all 18 integer registers.
@@ -809,8 +820,15 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 		case op == 0x12 || op == 0x13 || op == 0x15:
 			out.Calls++
-			if op == 0x12 && e.linkedTailCall(pc, config.LinkedCallees[src.Wasm.A]) {
-				continue
+			if op == 0x12 {
+				if callee := config.DirectCallees[src.Wasm.A]; e.inlineTailLeaf(pc, callee, config.DirectCallees) {
+					out.InlinedCalls++
+					out.InlineSlots = max(out.InlineSlots, uint32(len(callee.Slots)))
+					continue
+				}
+				if e.linkedTailCall(pc, config.LinkedCallees[src.Wasm.A]) {
+					continue
+				}
 			}
 			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
 			// Tail calls discard this continuation in the common frame driver.

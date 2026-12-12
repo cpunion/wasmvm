@@ -17,9 +17,11 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 		return pc, 0, false
 	}
 	type candidate struct {
-		index uint32
-		code  []byte
-		label int
+		index     uint32
+		code      []byte
+		trapSites []guardTrapSite
+		a         *assembler
+		label     int
 	}
 	var candidates []candidate
 	end, needed, frames := pc, uint32(0), uint32(0)
@@ -38,9 +40,10 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 		if !matching {
 			continue
 		}
-		a := assembler{arch: e.a.arch, bounded: true, limit: e.a.limit}
+		a := assembler{arch: e.a.arch, bounded: true, limit: e.a.limit, labels: make([]int, 1, 8)}
 		t := *e
 		t.a = &a
+		t.guardTrapSites = nil
 		t.inlineSlots, t.inlineFrames = 0, 0
 		last, ok := t.inlineLeaf(pc, callee, config.DirectCallees)
 		if !ok || len(candidates) != 0 && last != end {
@@ -48,7 +51,7 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 		}
 		end, needed = last, max(needed, t.inlineSlots)
 		frames = max(frames, t.inlineFrames)
-		candidates = append(candidates, candidate{index, a.code, e.a.label()})
+		candidates = append(candidates, candidate{index, a.code, t.guardTrapSites, &a, e.a.label()})
 	}
 	if len(candidates) == 0 {
 		return pc, 0, false
@@ -89,14 +92,28 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 		e.branch(c.label, "eq")
 	}
 	e.a.branch(fallback, false, 0)
+	linkedFallback := len(config.LinkedSignatures) != 0 && end == pc
 	for i, c := range candidates {
 		e.a.mark(c.label)
-		e.a.bytes(c.code...)
-		if i != len(candidates)-1 {
+		if len(c.trapSites) == 0 {
+			e.a.bytes(c.code...)
+		} else {
+			t := functionEmitter{guardTrapSites: c.trapSites}
+			e.spliceLeafCode(c.a, &t)
+		}
+		if linkedFallback || i != len(candidates)-1 {
 			e.a.branch(done, false, 0)
 		}
 	}
-	e.callExits = append(e.callExits, nativeCallExit{fallback, pc, uint64(source.Wasm.Offset), e.currentRegisterPlan()})
+	if linkedFallback {
+		e.a.mark(fallback)
+		if !e.linkedIndirect(pc, config) {
+			e.contextConst(nativeabi.SourceOffset, uint64(source.Wasm.Offset))
+			e.leave(nativeabi.Call, uint64(pc), uint64(pc+1))
+		}
+	} else {
+		e.callExits = append(e.callExits, nativeCallExit{fallback, pc, uint64(source.Wasm.Offset), e.currentRegisterPlan()})
+	}
 	e.a.mark(done)
 	return end, needed, true
 }

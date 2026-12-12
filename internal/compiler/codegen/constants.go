@@ -53,9 +53,9 @@ func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64
 		return true
 	}
 	for pc, in := range e.f.Code {
-		if in.Op == 0x10 {
+		if in.Op == 0x10 || in.Op == 0x12 {
 			callee := config.DirectCallees[e.f.Sources[in.Source].Wasm.A]
-			if plan, ok := planLeafExpressions(callee, e.f.Args[in.Extra:in.Extra+in.Count], config.DirectCallees, e.guardedMemory); ok && !score(plan, frequency(frequencies, pc)) {
+			if plan, ok := planLeafExpressions(callee, e.f.Args[in.Extra:in.Extra+in.Count], config.DirectCallees, e.guardedMemory, e.guardedMemory); ok && !score(plan, frequency(frequencies, pc)) {
 				return weights
 			}
 		} else if in.Op == 0x11 {
@@ -69,7 +69,7 @@ func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64
 				for i := range inputs {
 					inputs[i] = slots.Slot(i)
 				}
-				if plan, ok := planLeafExpressions(callee, inputs, config.DirectCallees, false); ok && !score(plan, frequency(frequencies, pc)) {
+				if plan, ok := planLeafExpressions(callee, inputs, config.DirectCallees, e.guardedMemory, false); ok && !score(plan, frequency(frequencies, pc)) {
 					return weights
 				}
 			}

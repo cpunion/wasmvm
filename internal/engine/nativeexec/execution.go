@@ -398,6 +398,17 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			entry = active.ordinary
 			if e.metered {
 				entry = active.metered
+			} else if active.hasExpansion && s.Depth <= maxFrames &&
+				uint64(active.inlineFrames) <= maxFrames-s.Depth &&
+				uint64(base)+uint64(len(fn.Code.Slots))+uint64(active.inlineSlots) <= maxSlots {
+				if active.usesRuntimeData && s.Payload[2] == 0 {
+					var err error
+					s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, nil, active.globals)
+					if err != nil {
+						return 0, s.Fuel, err
+					}
+				}
+				entry = active.expanded
 			}
 		}
 		switch exit {

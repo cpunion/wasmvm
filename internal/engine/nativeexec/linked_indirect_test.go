@@ -27,7 +27,7 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 	for range count {
 		d.Functions = append(d.Functions, module.Function{Body: module.Expr{{Op: 0x41}, {Op: 0x11}, {Op: 0xb}}})
 	}
-	m := callSlots(t, d)
+	m := callSlots(t, d, wasm.Core3Features)
 	config := codegen.Config{SharedDispatch: true, FunctionCount: count, TableCount: 1,
 		LinkedCallees: map[uint32]*slots.Function{}, LinkedSignatures: make([]uint32, count), LinkedTypeLabels: m.IR.Validated.TypeLabels()}
 	for i, f := range m.Functions {
@@ -110,7 +110,7 @@ func TestLinkedIndirectRetargetingFallbacksAndQuotas(t *testing.T) {
 		d.Functions = append(d.Functions, module.Function{Body: module.Expr{{Op: 0x20}, {Op: 0x41, Bits: i}, {Op: 0x6a}, {Op: 0xb}}})
 	}
 	d.Functions = append(d.Functions, module.Function{Type: 1, Body: module.Expr{{Op: 0x42}, {Op: 0xb}}})
-	m := callSlots(t, d)
+	m := callSlots(t, d, wasm.Core3Features)
 	for _, metered := range []bool{false, true} {
 		s := state.NewNative(state.DefaultLimits())
 		t.Cleanup(s.Close)
@@ -232,7 +232,7 @@ func TestLinkedIndirectLargeCalleeAndLiveCallerRegs(t *testing.T) {
 			},
 		},
 	}
-	m := callSlots(t, d)
+	m := callSlots(t, d, wasm.Core3Features)
 	s := state.NewNative(state.DefaultLimits())
 	t.Cleanup(s.Close)
 	in, err := s.Allocate(m, nil)
@@ -251,5 +251,92 @@ func TestLinkedIndirectLargeCalleeAndLiveCallerRegs(t *testing.T) {
 		if status := e.Run(); status != execute.Done || e.Results()[0].Lo != tc.want {
 			t.Fatal(tc, status, e.Err(), e.Results())
 		}
+	}
+}
+
+func TestGuardedStoreInliningOrderingUsesMemoryAndTailCall(t *testing.T) {
+	if !native.Available || !native.GuardPagesSupported() {
+		t.Skip("guarded native platform unavailable")
+	}
+	// fn 0 (caller has NO memory ops of its own): calls fn 1 (guarded store+load), then calls fn 2 (return_call fn 1).
+	// fn 1(addr, val): stores val at [addr], loads [addr], stores val+1 at [addr+4], returns loaded val.
+	// fn 2(addr, val): return_call fn 1(addr, val).
+	sig2 := module.FuncType{Params: []wasm.ValueType{wasm.I32, wasm.I32}, Results: []wasm.ValueType{wasm.I32}}
+	d := &module.Module{
+		Types:    []module.FuncType{sig2},
+		Memories: []module.Limits{{Min: 1, Max: 1, HasMax: true}},
+		Functions: []module.Function{
+			{
+				Type: 0,
+				Body: module.Expr{
+					{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x10, A: 1},
+					{Op: 0x20, A: 0}, {Op: 0x41, Bits: 8}, {Op: 0x6a},
+					{Op: 0x20, A: 1}, {Op: 0x41, Bits: 10}, {Op: 0x6a},
+					{Op: 0x10, A: 2},
+					{Op: 0x6a}, {Op: 0xb},
+				},
+			},
+			{
+				Type: 0,
+				Body: module.Expr{
+					// [addr] = val
+					{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x36, A: 2, B: 0},
+					// load [addr] (must observe val just stored!)
+					{Op: 0x20, A: 0}, {Op: 0x28, A: 2, B: 0},
+					// [addr+4] = val + 1 (if addr == 65532, traps AFTER first store committed!)
+					{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x41, Bits: 1}, {Op: 0x6a}, {Op: 0x36, A: 2, B: 4},
+					{Op: 0xb},
+				},
+			},
+			{
+				Type: 0,
+				Body: module.Expr{
+					{Op: 0x20, A: 0}, {Op: 0x20, A: 1}, {Op: 0x12, A: 1}, {Op: 0xb},
+				},
+			},
+		},
+	}
+	m := callSlots(t, d, wasm.Core3Features)
+	s := state.NewNative(state.DefaultLimits())
+	t.Cleanup(s.Close)
+	in, err := s.Allocate(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := callExecution(t, s, m, in, false, execute.Limits{MaxFrames: 64, MaxSlots: 1024})
+	gotWord := func(off uint64) uint32 {
+		var buf [4]byte
+		if !in.Memories[0].Read(off, buf[:]) {
+			t.Fatalf("read memory at %d failed", off)
+		}
+		return uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
+	}
+	// Normal call: writes [0]=42, [4]=43, [8]=52, [12]=53, returns 42+52=94.
+	if err := e.Start(in.Functions[0], []value.Value{{Lo: 0}, {Lo: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.Run(); st != execute.Done || e.Results()[0].Lo != 94 {
+		t.Fatalf("guarded store inline failed: status=%v err=%v res=%v", st, e.Err(), e.Results())
+	}
+	if gotWord(0) != 42 || gotWord(4) != 43 || gotWord(8) != 52 || gotWord(12) != 53 {
+		t.Fatalf("unexpected memory after inlined stores: %d %d %d %d", gotWord(0), gotWord(4), gotWord(8), gotWord(12))
+	}
+	// Trap ordering test: addr=65532 -> [65532]=99 succeeds, then [65536] traps OOB.
+	if err := e.Start(in.Functions[0], []value.Value{{Lo: 65532}, {Lo: 99}}); err != nil {
+		t.Fatal(err)
+	}
+	var trap *wasm.Trap
+	if st := e.Run(); st != execute.Failed || !errors.As(e.Err(), &trap) || trap.Code != wasm.TrapMemoryBounds {
+		t.Fatalf("expected OOB trap, got status=%v err=%v", st, e.Err())
+	}
+	if gotWord(65532) != 99 {
+		t.Fatalf("first store was not committed before second store trapped: got %d want 99", gotWord(65532))
+	}
+	// Root-frame return_call fallback test (callTop == 0 on fn 2).
+	if err := e.Start(in.Functions[2], []value.Value{{Lo: 16}, {Lo: 77}}); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.Run(); st != execute.Done || e.Results()[0].Lo != 77 || gotWord(16) != 77 || gotWord(20) != 78 {
+		t.Fatalf("root return_call fallback failed: status=%v err=%v res=%v mem=(%d,%d)", st, e.Err(), e.Results(), gotWord(16), gotWord(20))
 	}
 }
