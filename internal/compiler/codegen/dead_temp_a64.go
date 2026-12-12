@@ -286,3 +286,97 @@ func (e *functionEmitter) deadTempConsumer(defPC int, dst slots.Slot) (usePC int
 	}
 	return 0, false, false
 }
+
+func armZeroExt32Producer(op uint32) bool {
+	return op == 0x41 || op == 0xd1 || op >= 0x45 && op <= 0x5a ||
+		op == 0x67 || op == 0x68 || op >= 0x6a && op <= 0x6c || op >= 0x71 && op <= 0x78 ||
+		op == 0xa7 || op == 0xc0 || op == 0xc1 || op == 0x28 || op >= 0x2c && op <= 0x2f
+}
+
+// computeSlotZeroExt32 proves which non-parameter i32 slots on ARM64 always
+// hold zero-extended 32-bit values across all control-flow paths, allowing
+// i64.extend_i32_u (0xad) to become a no-op (when d==l) or full-64 copy.
+func (e *functionEmitter) computeSlotZeroExt32() []bool {
+	if e.a.arch != "arm64" || !e.unmetered || (!e.frameRegisters && !e.guardedMemory) ||
+		len(e.f.Handlers) != 0 || len(e.f.Prompts) != 0 || len(e.f.Slots) == 0 {
+		return nil
+	}
+	if e.valueFlow == nil {
+		return nil
+	}
+	nParams := len(e.f.Signature.Params)
+	z := make([]bool, len(e.f.Slots))
+	anyCandidate := false
+	for i := nParams; i < len(e.f.Slots); i++ {
+		if e.f.Slots[i] == wasm.I32 {
+			z[i] = true
+			anyCandidate = true
+		}
+	}
+	if !anyCandidate {
+		return nil
+	}
+	for _, n := range e.valueFlow.nodes {
+		if n.opaque && int(n.slot) < len(z) {
+			z[n.slot] = false
+		}
+	}
+	for _, in := range e.f.Code {
+		op := in.Op
+		if op == 0x10 || op == 0x11 || op == 0x14 || op>>16 == 0xfb || op >= 0xe0 && op <= 0xe6 {
+			nOut := uint32(len(e.f.Sources[in.Source].Outputs))
+			for _, s := range e.f.Args[in.Extra+in.Count : in.Extra+in.Count+nOut] {
+				if int(s) < len(z) {
+					z[s] = false
+				}
+			}
+			continue
+		}
+		if op == 0x20 || op == 0x21 || op == 0x22 || op == 0x1b || op == 0x1c {
+			continue
+		}
+		if in.Dst != slots.NoSlot && !armZeroExt32Producer(op) {
+			z[in.Dst] = false
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, in := range e.f.Code {
+			switch in.Op {
+			case 0x20:
+				local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+				if in.Dst != slots.NoSlot && z[in.Dst] && !z[local] {
+					z[in.Dst] = false
+					changed = true
+				}
+			case 0x21, 0x22:
+				local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+				srcZ := in.A != slots.NoSlot && z[in.A]
+				if z[local] && !srcZ {
+					z[local] = false
+					changed = true
+				}
+				if in.Dst != slots.NoSlot && z[in.Dst] && !srcZ {
+					z[in.Dst] = false
+					changed = true
+				}
+			case 0x1b, 0x1c:
+				if in.Dst != slots.NoSlot && z[in.Dst] && (in.A == slots.NoSlot || !z[in.A] || in.B == slots.NoSlot || !z[in.B]) {
+					z[in.Dst] = false
+					changed = true
+				}
+			}
+		}
+		for _, m := range e.f.Moves {
+			if z[m.Dst] && !z[m.Src] {
+				z[m.Dst] = false
+				changed = true
+			}
+		}
+	}
+	return z
+}
+
+func (e *functionEmitter) isSlotZeroExt32(slot slots.Slot) bool {
+	return !e.inColdEntry && e.slotZeroExt32 != nil && int(slot) < len(e.slotZeroExt32) && e.slotZeroExt32[slot]
+}

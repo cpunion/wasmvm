@@ -138,6 +138,26 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 			}
 		}
 		if r, ok := e.readIntegerHome(in.A); ok {
+			if offset != 0 && offset%uint64(size) == 0 && offset/uint64(size) < 4096 && (!vector || vectorDirectMemory(in.Op)) &&
+				(offset >= 4096 || e.hasSiblingMemoryBase(in.A)) {
+				// Only materialize x9 = x16 + uxtw(wR) for small offsets when a
+				// sibling access in the same straight-line run reuses the same
+				// base register (so peepholeARM64 CSEs the add); single accesses
+				// keep add x9, x16, #off off the dynamic address dependency chain.
+				e.a.word(0x8b204209 | uint32(r)<<16)
+				if guarded {
+					e.beginGuardTrap(source.Offset)
+				}
+				if vector {
+					e.vectorMemoryARM64(in, load, size, 9, 31, uint32(offset)/size)
+				} else {
+					e.memoryARM64(in, load, size, 9, 31, uint32(offset)/size)
+				}
+				if guarded {
+					e.finishGuardTrap()
+				}
+				return
+			}
 			if offset < 4096 && (!vector || vectorDirectMemory(in.Op)) {
 				// Offset the stable base first, keeping the dynamic address off
 				// the addition dependency chain. UXTW still widens the i32 index.
@@ -153,22 +173,6 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 					e.vectorMemoryARM64(in, load, size, base, r, 0)
 				} else {
 					e.memoryARM64(in, load, size, base, r, 0)
-				}
-				if guarded {
-					e.finishGuardTrap()
-				}
-				return
-			}
-			if offset%uint64(size) == 0 && offset/uint64(size) < 4096 && (!vector || vectorDirectMemory(in.Op)) {
-				// Larger scaled immediates use a widened complete address.
-				e.a.word(0x8b204209 | uint32(r)<<16)
-				if guarded {
-					e.beginGuardTrap(source.Offset)
-				}
-				if vector {
-					e.vectorMemoryARM64(in, load, size, 9, 31, uint32(offset)/size)
-				} else {
-					e.memoryARM64(in, load, size, 9, 31, uint32(offset)/size)
 				}
 				if guarded {
 					e.finishGuardTrap()
@@ -622,4 +626,117 @@ func (e *functionEmitter) selectMemory(index uint32) {
 	}
 	e.runtimeLoad(0, offset+8)
 	e.registerMove(base, e.operandRegister(0), true)
+}
+
+// hasSiblingMemoryBase reports whether another nearby memory access in the
+// same straight-line bucket shares baseSlot as its i32 address with an aligned
+// non-zero offset (without overwriting baseSlot or clobbering x9 in between),
+// making x9 = x16 + uxtw(wBase) CSE profitable over add x9, x16, #off.
+func (e *functionEmitter) hasSiblingMemoryBase(baseSlot slots.Slot) bool {
+	pc := e.currentPC
+	if pc < 0 || e.inColdEntry || baseSlot == slots.NoSlot {
+		return false
+	}
+	if _, resident := e.registers[e.frameRead(baseSlot)]; !resident {
+		return false
+	}
+	// Check both backward (already materialized x9) and forward (will reuse x9).
+	checkMatch := func(k int) bool {
+		other := e.f.Code[k]
+		if !isMemoryAccess(other.Op) || other.A != baseSlot {
+			return false
+		}
+		_, sz := memoryAccess(other.Op)
+		off := e.f.Sources[other.Source].Wasm.MemoryOffset()
+		return off != 0 && off%uint64(sz) == 0 && off/uint64(sz) < 4096
+	}
+	clobbersX9OrBase := func(k int) bool {
+		if k%256 == 0 || e.branchTargets != nil && k < len(e.branchTargets) && e.branchTargets[k] {
+			return true
+		}
+		in := e.f.Code[k]
+		if in.Op >= slots.ControlBase || in.Op >= 0x10 && in.Op <= 0x15 {
+			return true
+		}
+		if in.Dst == baseSlot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == baseSlot {
+			return true
+		}
+		// Another memory access with a different base or offset >= 4096 clobbers x9.
+		if isMemoryAccess(in.Op) && in.A != baseSlot {
+			return true
+		}
+		return false
+	}
+	bucketStart := (pc / 256) * 256
+	for k := pc - 1; k >= max(bucketStart, pc-6); k-- {
+		if clobbersX9OrBase(k) {
+			break
+		}
+		if checkMatch(k) {
+			return true
+		}
+	}
+	bucketEnd := min(len(e.f.Code), bucketStart+256)
+	for k := pc + 1; k < min(bucketEnd, pc+7); k++ {
+		if clobbersX9OrBase(k) {
+			break
+		}
+		if checkMatch(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// combineGuardedConstantMemory folds i32.const C; guarded load/store into a
+// single direct base-plus-immediate access ([x16, #total] / [r10 + total])
+// when the constant temporary is dead after the memory operation.
+func (e *functionEmitter) combineGuardedConstantMemory(pc int) (int, bool) {
+	if !e.unmetered || !e.guardedMemory || (e.a.arch != "arm64" && e.a.arch != "amd64") ||
+		pc+1 >= e.codeLimit() || pc/256 != (pc+1)/256 {
+		return 0, false
+	}
+	constant, mem := e.f.Code[pc], e.f.Code[pc+1]
+	if constant.Op != 0x41 || constant.Dst == slots.NoSlot || !e.isGuardedMemoryAccess(mem) ||
+		mem.A != constant.Dst || e.elidedPCs[pc] || e.elidedPCs[pc+1] {
+		return 0, false
+	}
+	load, size := memoryAccess(mem.Op)
+	if !load && mem.B == constant.Dst {
+		return 0, false
+	}
+	vector := nativeVectorMemoryOpcode(mem.Op)
+	if vector && !vectorDirectMemory(mem.Op) {
+		return 0, false
+	}
+	total := uint64(uint32(e.f.Sources[constant.Source].Wasm.Bits)) + e.f.Sources[mem.Source].Wasm.MemoryOffset()
+	if e.a.arch == "arm64" {
+		if total > nativeabi.GuardedMemoryMaxOffset || total%uint64(size) != 0 || total/uint64(size) >= 4096 {
+			return 0, false
+		}
+	} else {
+		if total > 0x7fffffff {
+			return 0, false
+		}
+	}
+	deadConst := load && constant.Dst == mem.Dst || e.isDeadTemp(pc, constant.Dst, 1) || e.overwrittenBeforeExit(pc+2, constant.Dst)
+	if !deadConst {
+		e.literal(constant)
+	}
+	savedPC := e.currentPC
+	e.currentPC = pc + 1
+	e.beginGuardTrap(e.f.Sources[mem.Source].Wasm.Offset)
+	if e.a.arch == "arm64" {
+		if vector {
+			e.vectorMemoryARM64(mem, load, size, 16, 31, uint32(total)/size)
+		} else {
+			e.memoryARM64(mem, load, size, 16, 31, uint32(total)/size)
+		}
+	} else {
+		e.memoryAMD64At(mem, load, size, 4, uint32(total))
+	}
+	e.finishGuardTrap()
+	e.currentPC = savedPC
+	e.directMemoryOperands++
+	return pc + 1, true
 }

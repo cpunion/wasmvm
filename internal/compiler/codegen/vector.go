@@ -133,6 +133,21 @@ func (e *functionEmitter) forgetVectorAliases(slot slots.Slot) {
 // Expensive vector literals are immutable for an entry. Stable ordering keeps
 // code bytes independent of map iteration and preserves all cold continuations.
 func (e *functionEmitter) prepareVectorConstants() {
+	e.selectVectorConstants()
+	e.reloadVectorConstants()
+}
+
+func (e *functionEmitter) selectVectorConstants() {
+	hasVector := false
+	for _, in := range e.f.Code {
+		if in.Op>>16 == 0xfd {
+			hasVector = true
+			break
+		}
+	}
+	if !hasVector {
+		return
+	}
 	weights := map[[2]uint64]int{}
 	// Prefer literals on backward-edge spans over one-time initialization.
 	// Difference intervals bound the analysis by instructions plus CFG edges;
@@ -204,7 +219,6 @@ func (e *functionEmitter) prepareVectorConstants() {
 	for i, v := range values[:min(len(values), len(pool))] {
 		e.vectorConstants[v] = pool[i]
 	}
-	e.reloadVectorConstants()
 }
 
 // Reuse the immutable entry plan at private returns. Register order preserves

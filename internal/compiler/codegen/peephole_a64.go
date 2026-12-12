@@ -113,11 +113,17 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 	var pending [32]arm64PendingStore
 	pendingLen := 0
 	var zeroExt32 uint32 // bit r set iff xR's upper 32 bits are known zero
+	var memBaseValid bool
+	var memBaseSrc byte
+	var memConstValid bool
+	var memConstImm uint32
 
 	flush := func() {
 		cacheLen = 0
 		pendingLen = 0
 		zeroExt32 = 0
+		memBaseValid = false
+		memConstValid = false
 	}
 	clearPendingOffset := func(off uint32) {
 		for i := 0; i < pendingLen; i++ {
@@ -135,6 +141,12 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 		if r == 12 {
 			flush()
 			return
+		}
+		if r == 9 || r == 16 || (memBaseValid && r == memBaseSrc) {
+			memBaseValid = false
+		}
+		if r == 9 || r == 16 {
+			memConstValid = false
 		}
 		bit := uint32(1) << r
 		out := 0
@@ -349,6 +361,34 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 					}
 				}
 			}
+			continue
+		}
+		// add x9, x16, wR, uxtw: host-pointer CSE for sibling field offsets.
+		if w&0xffe0ffff == 0x8b204209 {
+			src := byte((w >> 16) & 31)
+			if memBaseValid && memBaseSrc == src {
+				removeAt(pos)
+				continue
+			}
+			killReg(9)
+			zeroExt32 &^= uint32(1) << 9
+			if src != 9 && src < 31 {
+				memBaseValid = true
+				memBaseSrc = src
+			}
+			continue
+		}
+		// add x9, x16, #imm12: host-pointer CSE for repeated unaligned offsets.
+		if w&0xffc003ff == 0x91000209 {
+			imm := (w >> 10) & 0xfff
+			if memConstValid && memConstImm == imm {
+				removeAt(pos)
+				continue
+			}
+			killReg(9)
+			zeroExt32 &^= uint32(1) << 9
+			memConstValid = true
+			memConstImm = imm
 			continue
 		}
 		writes, rd, wide, readsFrame, safe := decodeARM64StraightLine(w)

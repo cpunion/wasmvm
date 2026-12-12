@@ -174,7 +174,13 @@ func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot
 	if op >= 0x45 && op <= 0x5a {
 		e.registerCompare(out, l, r, op)
 	} else if armIntegerUnary(op) {
-		e.armEmitUnary(op, out, l, wide)
+		if op == 0xad && e.isSlotZeroExt32(left) {
+			if out != l {
+				e.a.word(0xaa0003e0 | uint32(l)<<16 | uint32(out)) // mov xD, xL
+			}
+		} else {
+			e.armEmitUnary(op, out, l, wide)
+		}
 	} else {
 		e.armEmitBinary(op, out, l, r, wide)
 	}

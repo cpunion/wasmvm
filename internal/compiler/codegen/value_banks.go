@@ -8,13 +8,27 @@ import (
 )
 
 var (
-	arm64FloatRegisterPool = [...]byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+	arm64FloatRegisterPool = [...]byte{8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
 	amd64FloatRegisterPool = [...]byte{3, 4, 5, 6, 7, 8, 9, 10}
 )
 
 func (e *functionEmitter) floatRegisterPool() []byte {
 	if e.a.arch == "arm64" {
-		return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
+		if len(e.vectorConstants) == 0 {
+			return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
+		}
+		var used [32]bool
+		for _, r := range e.vectorConstants {
+			used[r] = true
+		}
+		n := 0
+		for _, r := range arm64FloatRegisterPool {
+			if !used[r] {
+				e.floatPoolBuf[n] = r
+				n++
+			}
+		}
+		return e.floatPoolBuf[:n:n]
 	}
 	return amd64FloatRegisterPool[:len(amd64FloatRegisterPool):len(amd64FloatRegisterPool)]
 }

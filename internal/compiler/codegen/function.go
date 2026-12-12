@@ -526,9 +526,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	var initialPlan *registerPlan
 	if unmetered {
+		e.selectVectorConstants()
 		e.selectRegisters(config, regions)
 		regions = e.addStructLoops(regions)
-		e.prepareVectorConstants()
+		e.reloadVectorConstants()
 		e.prepareConstants()
 		e.prepareRuntimeRegisters(config)
 		e.prepareHeapCaches()
@@ -639,6 +640,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			}
 		}
 		e.branchTargets = isTarget
+		e.slotZeroExt32 = e.computeSlotZeroExt32()
 		if len(f.Code) <= 8192 {
 			omitPCLabel = e.planOmitPCLabels(isTarget)
 		}

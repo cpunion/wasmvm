@@ -239,6 +239,12 @@ func (e *functionEmitter) registerInteger(op uint32, dst, left, right slots.Slot
 	wide := integerWide(op)
 	if e.a.arch == "arm64" {
 		if armIntegerUnary(op) {
+			if op == 0xad && e.isSlotZeroExt32(left) {
+				if d != l {
+					e.a.word(0xaa0003e0 | uint32(l)<<16 | uint32(d)) // mov xD, xL
+				}
+				return true
+			}
 			e.armEmitUnary(op, d, l, wide)
 			return true
 		}

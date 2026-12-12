@@ -1,6 +1,49 @@
 package codegen
 
-import "github.com/cpunion/wasmvm/internal/compiler/slots"
+import (
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/compiler/slots"
+)
+
+func commutedImmediateOp(op uint32) (uint32, bool) {
+	switch op {
+	case 0x46, 0x47, 0x51, 0x52, 0x6a, 0x6c, 0x71, 0x72, 0x73, 0x7c, 0x7e, 0x83, 0x84, 0x85:
+		return op, true
+	case 0x48:
+		return 0x4a, true
+	case 0x4a:
+		return 0x48, true
+	case 0x49:
+		return 0x4b, true
+	case 0x4b:
+		return 0x49, true
+	case 0x4c:
+		return 0x4e, true
+	case 0x4e:
+		return 0x4c, true
+	case 0x4d:
+		return 0x4f, true
+	case 0x4f:
+		return 0x4d, true
+	case 0x53:
+		return 0x55, true
+	case 0x55:
+		return 0x53, true
+	case 0x54:
+		return 0x56, true
+	case 0x56:
+		return 0x54, true
+	case 0x57:
+		return 0x59, true
+	case 0x59:
+		return 0x57, true
+	case 0x58:
+		return 0x5a, true
+	case 0x5a:
+		return 0x58, true
+	}
+	return 0, false
+}
 
 // Select a literal operand without materializing a dead temporary. Every
 // interior instruction retains an independent generic continuation.
@@ -9,7 +52,24 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 		return 0, false
 	}
 	constant, in := e.f.Code[pc], e.f.Code[pc+1]
-	if (constant.Op != 0x41 && constant.Op != 0x42) || constant.Dst != in.B || constant.Dst == in.A {
+	if constant.Op != 0x41 && constant.Op != 0x42 {
+		return 0, false
+	}
+	op, left := in.Op, in.A
+	if constant.Dst == in.B && constant.Dst != in.A {
+		// Right operand is the literal.
+	} else if constant.Dst == in.A && constant.Dst != in.B && in.B != slots.NoSlot {
+		swapped, ok := commutedImmediateOp(in.Op)
+		if !ok {
+			return 0, false
+		}
+		// Never reverse an asymmetric comparison when a following branch can
+		// consume its CPU flags using the original unswapped opcode.
+		if swapped != in.Op && pc+2 < len(e.f.Code) && e.f.Code[pc+2].Op == slots.ControlBase+uint32(ir.If) && e.f.Code[pc+2].A == in.Dst {
+			return 0, false
+		}
+		op, left = swapped, in.B
+	} else {
 		return 0, false
 	}
 	bits := e.f.Sources[constant.Source].Wasm.Bits
@@ -18,12 +78,12 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 		next := e.f.Code[pc+2]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original {
 			dst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
-			if e.canRegisterImmediate(in.Op, dst, in.A, bits) || e.canFrameImmediate(in.Op, dst, in.A, bits) {
+			if e.canRegisterImmediate(op, dst, left, bits) || e.canFrameImmediate(op, dst, left, bits) {
 				in.Dst, end = dst, pc+2
 			}
 		}
 	}
-	if !e.canRegisterImmediate(in.Op, in.Dst, in.A, bits) && !e.canFrameImmediate(in.Op, in.Dst, in.A, bits) {
+	if !e.canRegisterImmediate(op, in.Dst, left, bits) && !e.canFrameImmediate(op, in.Dst, left, bits) {
 		return 0, false
 	}
 	// ARM forwarding does not revive a literal overwritten by the original
@@ -33,7 +93,9 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	if (e.a.arch != "arm64" || constant.Dst != original) && constant.Dst != in.Dst && !deadLiteral {
 		e.literal(constant)
 	}
-	skip := end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
+	// Only elide comparison result materialization when the condition code matches
+	// the original instruction opcode expected by compareBranchFallthrough.
+	skip := op == in.Op && end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
 	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
 	savedPC := e.currentPC
 	if end == pc+1 {
@@ -41,8 +103,8 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	} else {
 		e.currentPC = -1
 	}
-	if !e.registerImmediate(in.Op, in.Dst, in.A, bits) {
-		e.frameImmediate(in.Op, in.Dst, in.A, bits)
+	if !e.registerImmediate(op, in.Dst, left, bits) {
+		e.frameImmediate(op, in.Dst, left, bits)
 	}
 	e.currentPC = savedPC
 	e.skipCompareResult = false

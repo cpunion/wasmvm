@@ -39,6 +39,10 @@ func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (in
 		out.FusedIntegers++
 		return end, true
 	}
+	if end, ok := e.combineExtendedInteger(pc); ok {
+		out.FusedIntegers++
+		return end, true
+	}
 	if end, ok := e.logicalShift(pc, in); ok {
 		out.FusedIntegers++
 		return end, true
@@ -87,6 +91,9 @@ func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (in
 	}
 	if end, ok := e.combineIntegerConstant(pc); ok {
 		out.FusedIntegers++
+		return end, true
+	}
+	if end, ok := e.combineGuardedConstantMemory(pc); ok {
 		return end, true
 	}
 	if e.forwardScalarResult(pc) {
