@@ -105,6 +105,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 			return err
 		}
 		fn.ValueSlots, fn.BlockPC = nil, nil
+		fn.CompactSources()
 		def.Functions[index].Body, def.Functions[index].Locals = nil, nil
 		return nil
 	})

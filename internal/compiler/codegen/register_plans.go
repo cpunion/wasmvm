@@ -79,6 +79,7 @@ func (e *functionEmitter) overwrittenAtTarget(targetPC int, slot slots.Slot) boo
 		guardedMemory:   e.guardedMemory,
 		allocationPlans: e.allocationPlans,
 		allocationLimit: e.allocationBlockEnd(targetPC),
+		pollCache:       e.ensurePollCache(),
 	}
 	return scan.overwrittenBeforeExit(targetPC, slot)
 }

@@ -35,9 +35,16 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	}
 	skip := end == pc+1 && e.canSkipCompareResult(pc+1, in.Dst)
 	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
+	savedPC := e.currentPC
+	if end == pc+1 {
+		e.currentPC = pc + 1
+	} else {
+		e.currentPC = -1
+	}
 	if !e.registerImmediate(in.Op, in.Dst, in.A, bits) {
 		e.frameImmediate(in.Op, in.Dst, in.A, bits)
 	}
+	e.currentPC = savedPC
 	e.skipCompareResult = false
 	if end != pc+1 {
 		if !e.isDeadTemp(pc+1, original, 1) && !e.overwrittenBeforeExit(end+1, original) {

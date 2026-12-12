@@ -499,3 +499,44 @@ func FuzzSlots(f *testing.F) {
 		}
 	})
 }
+
+func TestCompactSources(t *testing.T) {
+	f := &Function{
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x01, Offset: 10}}, // unused
+			{Wasm: module.Instr{Op: 0x41, Offset: 20}}, // used by code[0]
+			{Wasm: module.Instr{Op: 0x01, Offset: 30}}, // unused
+			{Wasm: module.Instr{Op: 0x01, Offset: 40}}, // unused
+			{Wasm: module.Instr{Op: 0xe3, Offset: 50}}, // used by Prompts
+			{Wasm: module.Instr{Op: 0x0f, Offset: 60}}, // used by code[1]
+		},
+		Code: []Instruction{
+			{Op: 0x41, Source: 1, Dst: 0, A: NoSlot, B: NoSlot, C: NoSlot},
+			{Op: ControlBase + uint32(ir.Return), Source: 5, Dst: NoSlot, A: NoSlot, B: NoSlot, C: NoSlot},
+		},
+		Prompts: map[uint32][]Catch{
+			4: {{Kind: 0, PC: 1}},
+		},
+	}
+	f.CompactSources()
+	if len(f.Sources) != 3 {
+		t.Fatalf("expected 3 compacted sources, got %d", len(f.Sources))
+	}
+	if f.Sources[f.Code[0].Source].Wasm.Offset != 20 || f.Sources[f.Code[1].Source].Wasm.Offset != 60 {
+		t.Fatalf("code source remap mismatch: %+v", f.Code)
+	}
+	foundPrompt := false
+	for src := range f.Prompts {
+		if f.Sources[src].Wasm.Offset == 50 {
+			foundPrompt = true
+		}
+	}
+	if !foundPrompt {
+		t.Fatalf("prompt source remap lost offset 50: %+v", f.Prompts)
+	}
+	// Already dense (>=75% used): no-op.
+	f.CompactSources()
+	if len(f.Sources) != 3 {
+		t.Fatalf("dense sources should stay length 3, got %d", len(f.Sources))
+	}
+}

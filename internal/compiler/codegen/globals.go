@@ -95,12 +95,15 @@ func (e *functionEmitter) globalInstruction(in slots.Instruction, config Config)
 			e.floatFromInteger(reg, source, typ == wasm.F64)
 		} else if reg, allocated := e.registers[in.Dst]; allocated {
 			e.registerMove(reg, source, true)
+		} else if reg, allocated := e.tryAllocDeadTemp(e.currentPC, in.Dst); allocated {
+			e.registerMove(reg, source, true)
 		} else {
 			e.registerMove(e.operandRegister(0), source, true)
 			e.slotStore(in.Dst, 0, false)
 		}
 		return true
 	}
+	e.flushDeadTempReg(11)
 	base := e.runtimeBase(offset)
 	srcSlot := in.A
 	if in.Op == 0x24 {
@@ -144,9 +147,20 @@ func (e *functionEmitter) globalInstruction(in slots.Instruction, config Config)
 			e.globalRegisterMemory(r, base, in.Op == 0x24, typ)
 			return true
 		}
-		if r, ok := e.registers[slot]; ok {
-			e.globalRegisterMemory(r, base, in.Op == 0x24, typ)
-			return true
+		if in.Op == 0x24 {
+			if r, ok := e.readIntegerHome(slot); ok {
+				e.globalRegisterMemory(r, base, true, typ)
+				return true
+			}
+		} else {
+			if r, ok := e.registers[slot]; ok {
+				e.globalRegisterMemory(r, base, false, typ)
+				return true
+			}
+			if r, ok := e.tryAllocDeadTemp(e.currentPC, slot); ok {
+				e.globalRegisterMemory(r, base, false, typ)
+				return true
+			}
 		}
 	}
 	e.registerMove(e.operandRegister(2), base, true)

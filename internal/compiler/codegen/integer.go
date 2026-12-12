@@ -62,6 +62,7 @@ type assembler struct {
 	loopLabels          []int
 	alignBuf            []byte
 	peepholeBarriers    []uint64
+	peepholeTraps       []uint64
 	nonBranch           []bool
 }
 

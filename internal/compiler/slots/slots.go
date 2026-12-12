@@ -607,3 +607,50 @@ func (c *slotCompiler) compileFunction(f *ir.Function, budget *budget) *Function
 	}
 	return out
 }
+
+// CompactSources drops unreferenced decoded instruction schemas (such as block,
+// loop, end, else, nop, and coalesced local.get entries) and renumbers Code
+// and Prompts source indices into a dense slice before native codegen.
+func (f *Function) CompactSources() {
+	if f == nil || f.image != nil || len(f.Sources) == 0 {
+		return
+	}
+	remap := make([]uint32, len(f.Sources))
+	var used uint32
+	for _, in := range f.Code {
+		if int(in.Source) < len(remap) && remap[in.Source] == 0 {
+			used++
+			remap[in.Source] = used
+		}
+	}
+	for src := range f.Prompts {
+		if int(src) < len(remap) && remap[src] == 0 {
+			used++
+			remap[src] = used
+		}
+	}
+	if int(used)*4 > len(f.Sources)*3 {
+		return
+	}
+	compacted := make([]ir.Source, used)
+	for oldIdx, assigned := range remap {
+		if assigned != 0 {
+			compacted[assigned-1] = f.Sources[oldIdx]
+		}
+	}
+	for i := range f.Code {
+		if int(f.Code[i].Source) < len(remap) {
+			f.Code[i].Source = remap[f.Code[i].Source] - 1
+		}
+	}
+	if len(f.Prompts) != 0 {
+		prompts := make(map[uint32][]Catch, len(f.Prompts))
+		for src, hs := range f.Prompts {
+			if int(src) < len(remap) {
+				prompts[remap[src]-1] = hs
+			}
+		}
+		f.Prompts = prompts
+	}
+	f.Sources = compacted
+}

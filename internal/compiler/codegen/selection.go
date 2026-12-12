@@ -7,6 +7,21 @@ import "github.com/cpunion/wasmvm/internal/compiler/slots"
 // selection, then retain an independent continuation for each consumed PC.
 func (e *functionEmitter) combinePlain(pc, start int, out *CompiledFunction) (int, bool) {
 	in := e.f.Code[pc]
+	if e.hasDeadTemps() {
+		if end, ok := e.combineCompareSelect(pc); ok {
+			out.FusedIntegers++
+			return end, true
+		}
+		if end, ok := e.combineIntegerConstant(pc); ok {
+			out.FusedIntegers++
+			return end, true
+		}
+		if e.forwardScalarResult(pc) {
+			out.ForwardedScalars++
+			return pc + 1, true
+		}
+		return 0, false
+	}
 	if end, ok := e.combineByteSwap(pc); ok {
 		out.FusedIntegers++
 		out.ByteSwaps++

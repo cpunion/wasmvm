@@ -36,18 +36,23 @@ func TestValueFlowPhisAndOrderedEdgeCopyVersions(t *testing.T) {
 	if g == nil {
 		t.Fatal("missing CFG versions")
 	}
-	edge := g.edges[2]
-	zero, one, scratch := edge.values[0], edge.values[1], edge.values[5]
+	zero, _ := g.edgeValue(2, 0)
+	one, _ := g.edgeValue(2, 1)
+	scratch, _ := g.edgeValue(2, 5)
 	if g.nodes[one].count != 1 || g.inputs[g.nodes[one].inputs] != scratch || g.inputs[g.nodes[zero].inputs] == scratch {
 		t.Fatal("scheduled copy cycle lost its intermediate version")
 	}
 	for _, slot := range []slots.Slot{0, 1} {
-		phi := g.nodes[g.blocks[3].entry[slot]]
+		eid, ok := g.blockEntry(3, slot)
+		if !ok {
+			t.Fatal("missing join entry", slot)
+		}
+		phi := g.nodes[eid]
 		if !phi.phi || phi.opaque || phi.count != 2 {
 			t.Fatal("join did not merge both selected edge versions", slot, phi)
 		}
 	}
-	if !g.nodes[g.blocks[0].entry[3]].opaque {
+	if eid, ok := g.blockEntry(0, 3); !ok || !g.nodes[eid].opaque {
 		t.Fatal("entry word became a predecessor equality fact")
 	}
 	intervals := g.intervals()
@@ -73,11 +78,15 @@ func TestValueFlowOpaqueResumeAndTupleOutputs(t *testing.T) {
 	if g == nil {
 		t.Fatal("missing tuple flow")
 	}
-	output := g.nodes[g.blocks[0].current[2]]
+	cid, ok := g.blockCurrent(0, 2)
+	if !ok {
+		t.Fatal("missing call output current")
+	}
+	output := g.nodes[cid]
 	if output.slot != 2 || output.count != 2 {
 		t.Fatal("call outputs were treated as additional inputs", output)
 	}
-	if !g.nodes[g.blocks[1].entry[0]].opaque {
+	if eid, ok := g.blockEntry(1, 0); !ok || !g.nodes[eid].opaque {
 		t.Fatal("driver resume discarded its opaque initial word")
 	}
 	if len(g.accesses) != 7 {

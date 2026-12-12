@@ -137,7 +137,7 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 				return
 			}
 		}
-		if r, ok := e.registers[in.A]; ok {
+		if r, ok := e.readIntegerHome(in.A); ok {
 			if offset < 4096 && (!vector || vectorDirectMemory(in.Op)) {
 				// Offset the stable base first, keeping the dynamic address off
 				// the addition dependency chain. UXTW still widens the i32 index.
@@ -246,7 +246,7 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 		}
 	}
 	if e.a.arch == "arm64" && !proven && !wide && !(e.memoryViews && e.sharedDefaultMemory) && (!vector || vectorDirectMemory(in.Op)) {
-		if r, ok := e.registers[in.A]; ok {
+		if r, ok := e.readIntegerHome(in.A); ok {
 			if offset == 0 && size == 1 {
 				e.a.word(0xeb20423f | uint32(r)<<16) // cmp x17, wR, uxtw
 				e.a.branch(trap, true, 9)            // b.ls trap
@@ -431,7 +431,18 @@ func (e *functionEmitter) memoryARM64Scaled(in slots.Instruction, load bool, siz
 		e.memoryAddressARM64Scaled(ins, r, base, index, scaledOffset, scaled)
 		return
 	}
-	r, cached := e.registers[slot]
+	var r byte
+	var cached bool
+	if load {
+		r, cached = e.registers[slot]
+		if !cached && e.a.arch == "arm64" {
+			if reg, ok := e.tryAllocDeadTemp(e.currentPC, slot); ok {
+				r, cached = reg, true
+			}
+		}
+	} else {
+		r, cached = e.readIntegerHome(slot)
+	}
 	if !cached {
 		r = 10
 		if !load {

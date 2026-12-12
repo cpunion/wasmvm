@@ -79,7 +79,7 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 		if pc%256 == 0 {
 			starts[pc] = true
 		}
-		if !plainOpcode(in.Op) && pc+1 < len(starts) {
+		if !e.inlineRegisterOpcode(in) && pc+1 < len(starts) {
 			starts[pc+1] = true
 		}
 	}
@@ -96,11 +96,11 @@ func (e *functionEmitter) prepareLinearScan(regions map[int]memoryRegion, maxCel
 		}
 	}
 	frequencies := e.instructionFrequencies()
-	flow := buildValueFlow(e.f, blocks, regions, frequencies, maxCells)
+	flow := buildValueFlowScratch(e.f, blocks, regions, frequencies, maxCells, e.scratch)
 	if flow == nil {
 		return
 	}
-	intervals := flow.intervals()
+	intervals := flow.intervalsScratch(e.scratch)
 	// Ordinary cold mappings stay stable around cycles. The private emitter
 	// may split the raw value ranges with explicit backedge transfers; arbitrary
 	// checked continuations keep the existing stable SCC contract.

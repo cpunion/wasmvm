@@ -31,7 +31,10 @@ func (d *decoder) expr() module.Expr {
 	// 4 marks an if before else; 5 marks an if after else.
 	var stackBuf [32]byte
 	stack := stackBuf[:1]
-	hint := min(d.r.Remaining()/4+4, 64)
+	hint := 4
+	if d.inCode {
+		hint = min(d.r.Remaining()/2+4, 8192)
+	}
 	code := make(module.Expr, 0, hint)
 	for {
 		d.charge(1)

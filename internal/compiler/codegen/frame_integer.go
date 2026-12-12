@@ -135,7 +135,7 @@ func (e *functionEmitter) frameInteger(op uint32, dst, left, right slots.Slot) b
 
 func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot, wide bool) bool {
 	left, right = e.frameRead(left), e.frameRead(right)
-	l, lok := e.registers[left]
+	l, lok := e.readIntegerHome(left)
 	if !lok {
 		loadWide := wide
 		if op == 0xa7 {
@@ -148,7 +148,7 @@ func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot
 	unary := op == 0x45 || op == 0x50 || armIntegerUnary(op)
 	if !unary {
 		var rok bool
-		r, rok = e.registers[right]
+		r, rok = e.readIntegerHome(right)
 		if !rok {
 			e.slotLoad(right, 1, false, wide)
 			r = 10
@@ -156,8 +156,20 @@ func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot
 	}
 	d, dok := e.registers[dst]
 	out := d
+	skipStore := dok
 	if !dok {
-		out = 9
+		if !e.skipCompareResult {
+			if reg, ok := e.tryAllocDeadTemp(e.currentPC, dst); ok {
+				out = reg
+				skipStore = true
+			} else {
+				e.killDeadTempSlot(dst)
+				out = 9
+			}
+		} else {
+			e.killDeadTempSlot(dst)
+			out = 9
+		}
 	}
 	if op >= 0x45 && op <= 0x5a {
 		e.registerCompare(out, l, r, op)
@@ -166,7 +178,7 @@ func (e *functionEmitter) armFrameInteger(op uint32, dst, left, right slots.Slot
 	} else {
 		e.armEmitBinary(op, out, l, r, wide)
 	}
-	if !dok && dst != slots.NoSlot && !e.skipCompareResult {
+	if !skipStore && dst != slots.NoSlot && !e.skipCompareResult {
 		e.frameRegister(dst, 9, false, true)
 	}
 	e.mixedIntegers++
@@ -203,26 +215,42 @@ func (e *functionEmitter) frameImmediate(op uint32, dst, left slots.Slot, value 
 	}
 	left = e.frameRead(left)
 	compare := op >= 0x46 && op <= 0x5a && op != 0x50
-	l, lok := e.registers[left]
+	divRem := !compare && canRegisterDivRemImmediate("arm64", op, value)
+	if divRem {
+		e.flushDeadTempReg(11)
+	}
+	l, lok := e.readIntegerHome(left)
 	if !lok {
 		e.slotLoad(left, 0, false, integerWide(op))
 		l = 9
 	}
 	d, dok := e.registers[dst]
 	out := d
+	skipStore := dok
 	if !dok {
-		out = 9
+		if !e.skipCompareResult && !divRem {
+			if reg, ok := e.tryAllocDeadTemp(e.currentPC, dst); ok {
+				out = reg
+				skipStore = true
+			} else {
+				e.killDeadTempSlot(dst)
+				out = 9
+			}
+		} else {
+			e.killDeadTempSlot(dst)
+			out = 9
+		}
 	}
 	if compare {
 		e.registerCompareImmediateFlags(l, op, value)
 		e.emitCompareResult(out, op)
-	} else if canRegisterDivRemImmediate("arm64", op, value) {
+	} else if divRem {
 		e.emitRegisterDivRemImmediate(op, out, l, value)
 	} else {
 		word, _ := armRegisterImmediate(op, out, l, value)
 		e.a.word(word)
 	}
-	if !dok && !e.skipCompareResult {
+	if !skipStore && !e.skipCompareResult {
 		e.frameRegister(dst, 9, false, true)
 	}
 	e.mixedIntegers++

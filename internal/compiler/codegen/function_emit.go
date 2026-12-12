@@ -118,6 +118,11 @@ type functionEmitter struct {
 	skipCompareSlot                                              slots.Slot
 	skippedCompare                                               pollCompare
 	pollCache                                                    []int8
+	deadTemps                                                    [2]deadTempEntry
+	deadTempCount                                                int
+	currentPC                                                    int
+	inColdEntry                                                  bool
+	branchTargets                                                []bool
 }
 
 type pollCompare struct {
@@ -308,6 +313,10 @@ func (e *functionEmitter) slotLoad(slot slots.Slot, reg byte, high, wide bool) {
 			e.registerMove(e.operandRegister(reg), r, wide)
 			return
 		}
+		if r, ok := e.readDeadTempReg(slot); ok {
+			e.registerMove(e.operandRegister(reg), r, wide)
+			return
+		}
 	}
 	offset := uint32(slot) * 16
 	if high {
@@ -335,6 +344,9 @@ func (e *functionEmitter) slotLoad(slot slots.Slot, reg byte, high, wide bool) {
 func (e *functionEmitter) slotStore(slot slots.Slot, reg byte, high bool) {
 	if slot == slots.NoSlot {
 		return
+	}
+	if !high && e.hasDeadTemps() {
+		e.killDeadTempSlot(slot)
 	}
 	if e.unmetered && e.f.Slots[slot] != wasm.V128 {
 		if high {
@@ -408,7 +420,7 @@ func (e *functionEmitter) move(dst, src slots.Slot) {
 			}
 		}
 		if d, ok := e.registers[dst]; ok {
-			if s, ok := e.registers[src]; ok {
+			if s, ok := e.readIntegerHome(src); ok {
 				e.registerMove(d, s, true)
 				return
 			}
@@ -417,9 +429,20 @@ func (e *functionEmitter) move(dst, src slots.Slot) {
 				return
 			}
 		}
-		if s, ok := e.registers[src]; ok {
+		if s, ok := e.readIntegerHome(src); ok {
 			if _, ok := e.floatRegisters[dst]; !ok {
+				if d, ok := e.tryAllocDeadTemp(e.currentPC, dst); ok {
+					e.registerMove(d, s, true)
+					return
+				}
+				e.killDeadTempSlot(dst)
 				e.frameRegister(dst, s, false, true)
+				return
+			}
+		}
+		if _, ok := e.floatRegisters[src]; !ok {
+			if d, ok := e.tryAllocDeadTemp(e.currentPC, dst); ok {
+				e.frameRegister(src, d, false, false)
 				return
 			}
 		}
@@ -681,6 +704,22 @@ func (e *functionEmitter) intraBucketReaches(target, goal int, bucket uint32) bo
 // branches poll on every cyclic back-edge, non-fallthrough 256-PC bucket crossing, or
 // large copy edge. Acyclic intra-bucket branches and traps cannot form
 // cycles or skip a 256-PC boundary, keeping polling latency strictly bounded.
+func (e *functionEmitter) ensurePollCache() []int8 {
+	if e.pollCache != nil || len(e.f.Code) == 0 {
+		return e.pollCache
+	}
+	if e.scratch != nil && cap(e.scratch.pollCache) >= len(e.f.Code) {
+		e.pollCache = e.scratch.pollCache[:len(e.f.Code)]
+		clear(e.pollCache)
+	} else {
+		e.pollCache = make([]int8, len(e.f.Code))
+		if e.scratch != nil {
+			e.scratch.pollCache = e.pollCache
+		}
+	}
+	return e.pollCache
+}
+
 func (e *functionEmitter) needsControlPoll(pc int) bool {
 	if e.pollCache != nil && pc < len(e.pollCache) {
 		if v := e.pollCache[pc]; v != 0 {
@@ -718,14 +757,12 @@ func (e *functionEmitter) needsControlPoll(pc int) bool {
 			break
 		}
 	}
-	if e.pollCache == nil && len(e.f.Code) != 0 {
-		e.pollCache = make([]int8, len(e.f.Code))
-	}
-	if e.pollCache != nil && pc < len(e.pollCache) {
+	cache := e.ensurePollCache()
+	if cache != nil && pc < len(cache) {
 		if needed {
-			e.pollCache[pc] = 2
+			cache[pc] = 2
 		} else {
-			e.pollCache[pc] = 1
+			cache[pc] = 1
 		}
 	}
 	return needed
@@ -816,6 +853,8 @@ func (e *functionEmitter) literal(in slots.Instruction) {
 		if r, ok := e.constantRegisters[lo]; ok {
 			if dst, ok := e.registers[in.Dst]; ok {
 				e.registerMove(dst, r, true)
+			} else if dst, ok := e.tryAllocDeadTemp(e.currentPC, in.Dst); ok {
+				e.registerMove(dst, r, true)
 			} else {
 				e.registerMove(e.operandRegister(0), r, true)
 				e.slotStore(in.Dst, 0, false)
@@ -828,6 +867,13 @@ func (e *functionEmitter) literal(in slots.Instruction) {
 			e.a.aconst(uint32(r), lo, lo > math.MaxUint32)
 		} else {
 			e.a.xconst(r, lo)
+		}
+	} else if (op == 0x41 || op == 0x42) && e.a.arch == "arm64" {
+		if r, ok := e.tryAllocDeadTemp(e.currentPC, in.Dst); ok {
+			e.a.aconst(uint32(r), lo, lo > math.MaxUint32)
+		} else {
+			e.constant(0, lo)
+			e.slotStore(in.Dst, 0, false)
 		}
 	} else {
 		e.constant(0, lo)

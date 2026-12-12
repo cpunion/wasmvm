@@ -228,6 +228,7 @@ func (e *functionEmitter) selectRegisters(config Config, regions map[int]memoryR
 	e.prepareAllocationBatch(frequencies)
 	weights := slotPriorities(e.f, regions, frequencies)
 	e.immediateRegisterCosts(weights, frequencies, regions)
+	e.tempRegisterCosts(weights, frequencies, regions)
 	e.registerPriorities = weights
 	var candidates []registerCandidate
 	for s, w := range weights {
