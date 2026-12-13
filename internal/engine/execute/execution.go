@@ -38,17 +38,40 @@ type Config struct {
 	Fuel    uint64
 	Backend Backend
 }
+
+const (
+	frameCodeCanonical uint8 = iota
+	frameCodeOpt
+	frameCodeInline
+)
+
 type frame struct {
 	function  *state.Function
 	pc        uint32
 	callPC    uint32
 	suspended bool
+	codeKind  uint8
 	base      int
 	dest      []slots.Slot
 	// Optional backend state belongs to this execution, never to a captured
 	// Wasm continuation. A stale token always selects the ordinary entry path.
 	nativeResume uint64
 }
+
+func (f *frame) activeCode() *slots.Function {
+	switch f.codeKind {
+	case frameCodeOpt:
+		if f.function.OptCode != nil {
+			return f.function.OptCode
+		}
+	case frameCodeInline:
+		if f.function.InlineCode != nil {
+			return f.function.InlineCode
+		}
+	}
+	return f.function.Code
+}
+
 type HostCall struct {
 	Function *state.Function
 	Caller   *state.Instance
@@ -137,6 +160,25 @@ func (e *Execution) startResolved(fn *state.Function, args []value.Value) error 
 	copy(e.values, args)
 	return nil
 }
+func (e *Execution) selectFrameCode(fn *state.Function, depth, base int) (*slots.Function, uint8) {
+	if e.config.Backend == nil || e.config.Metered {
+		return fn.Code, frameCodeCanonical
+	}
+	if fn.InlineCode != nil {
+		maxFrames := uint64(e.config.Limits.MaxFrames)
+		maxSlots := uint64(e.config.Limits.MaxSlots)
+		reqSlots := max(uint64(len(fn.InlineCode.Slots)), uint64(fn.RequiredSlots))
+		if uint64(depth) <= maxFrames && uint64(fn.InlineFrames) <= maxFrames-uint64(depth) &&
+			reqSlots <= maxSlots && uint64(base) <= maxSlots-reqSlots {
+			return fn.InlineCode, frameCodeInline
+		}
+	}
+	if fn.OptCode != nil {
+		return fn.OptCode, frameCodeOpt
+	}
+	return fn.Code, frameCodeCanonical
+}
+
 func (e *Execution) push(fn *state.Function, dest []slots.Slot) error {
 	return e.pushWithParams(fn, dest, 0)
 }
@@ -144,8 +186,9 @@ func (e *Execution) pushWithParams(fn *state.Function, dest []slots.Slot, paramC
 	if uint64(len(e.frames)) >= uint64(e.config.Limits.MaxFrames) {
 		return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest call stack exhausted"}
 	}
-	n := len(fn.Code.Slots)
 	base := len(e.values)
+	code, kind := e.selectFrameCode(fn, len(e.frames)+1, base)
+	n := len(code.Slots)
 	if uint64(n) > uint64(e.config.Limits.MaxSlots)-uint64(base) {
 		return &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest frame slots"}
 	}
@@ -183,7 +226,7 @@ func (e *Execution) pushWithParams(fn *state.Function, dest []slots.Slot, paramC
 	} else {
 		e.frames = e.frames[:i+1]
 	}
-	e.frames[i] = frame{function: fn, base: base, dest: dest}
+	e.frames[i] = frame{function: fn, codeKind: kind, base: base, dest: dest}
 	return nil
 }
 
@@ -293,7 +336,7 @@ func (e *Execution) Run() Status {
 			}
 			continue
 		}
-		pc, err := e.runBackend(backend, f.function, f.base, f.pc)
+		pc, err := e.runBackend(backend, f.function, f.activeCode(), f.base, f.pc)
 		if err != nil {
 			return e.fail(err)
 		}
@@ -309,7 +352,7 @@ func (e *Execution) Run() Status {
 		}
 		// Select shared leaves here so a common dispatcher does not save
 		// and restore another frame before each native runtime effect.
-		op := f.function.Code.Code[pc].Op
+		op := f.activeCode().Code[pc].Op
 		var status Status
 		switch {
 		case op>>16 == 0xfb:
@@ -351,7 +394,7 @@ func (e *Execution) runSlotsLoop(steps uint64) (Status, uint64) {
 		f := &e.frames[fi]
 		f.suspended = false
 		fn := f.function
-		code := fn.Code
+		code := f.activeCode()
 		instructions := code.Code
 		base := f.base
 		instance := fn.Instance
@@ -895,7 +938,7 @@ func (e *Execution) RetainedValues(visit func(wasm.ValueType, value.Value)) {
 		visit(wasm.ExnRef.NonNull(), value.Value{Lo: ex.Ref})
 	}
 	for _, f := range e.frames {
-		for i, t := range f.function.Code.Slots {
+		for i, t := range f.activeCode().Slots {
 			if t.IsReference() {
 				visit(t, e.values[f.base+i])
 			}

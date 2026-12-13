@@ -74,9 +74,21 @@ type Function struct {
 	ValueSlots []Slot
 	BlockPC    []uint32
 }
+
+// InlineFunction pairs an SSA-inlined unmetered variant with its worst-case
+// logical frame and slot headroom requirements for exact quota enforcement.
+type InlineFunction struct {
+	Code          *Function
+	InlineFrames  uint32
+	InlineSlots   uint32
+	RequiredSlots uint32
+}
+
 type Module struct {
-	IR        *lower.Module
-	Functions []*Function
+	IR              *lower.Module
+	Functions       []*Function
+	OptFunctions    []*Function
+	InlineFunctions []*InlineFunction
 }
 type Limits struct {
 	MaxSlots                uint32
@@ -138,6 +150,7 @@ func Compile(m *lower.Module, limits Limits) (result *Module, err error) {
 // StreamCompiler lowers freshly verified IR functions one at a time while
 // enforcing module-wide slot and node budgets without retaining the full IR.
 type StreamCompiler struct {
+	limits   Limits
 	budget   budget
 	compiler slotCompiler
 	result   *Module
@@ -148,6 +161,7 @@ func NewStreamCompiler(functionCount int, limits Limits) (*StreamCompiler, error
 		return nil, wasm.ErrInvalid
 	}
 	sc := &StreamCompiler{
+		limits: limits,
 		budget: budget{limits.MaxNodes, limits.MaxSlots},
 	}
 	if uint64(functionCount) > sc.budget.nodes {
@@ -177,6 +191,48 @@ func (s *StreamCompiler) CompileVerified(index int, f *ir.Function) (fn *Functio
 	return fn, nil
 }
 
+// CompileExtra lowers an auxiliary optimized or SSA-inlined verified IR
+// function with an independent per-function budget so canonical quotas stay exact.
+func (s *StreamCompiler) CompileExtra(f *ir.Function) (fn *Function, err error) {
+	if f == nil {
+		return nil, wasm.ErrInvalid
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*wasm.Error); ok {
+				fn, err = nil, e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	b := budget{s.limits.MaxNodes, s.limits.MaxSlots}
+	fn = s.compiler.compileFunction(f, &b)
+	return fn, nil
+}
+
+// SetOpt attaches an intra-procedural optimized variant for function index.
+func (s *StreamCompiler) SetOpt(index int, fn *Function) {
+	if index < 0 || index >= len(s.result.Functions) || fn == nil {
+		return
+	}
+	if s.result.OptFunctions == nil {
+		s.result.OptFunctions = make([]*Function, len(s.result.Functions))
+	}
+	s.result.OptFunctions[index] = fn
+}
+
+// SetInline attaches an SSA-inlined variant for function index.
+func (s *StreamCompiler) SetInline(index int, inl *InlineFunction) {
+	if index < 0 || index >= len(s.result.Functions) || inl == nil || inl.Code == nil {
+		return
+	}
+	if s.result.InlineFunctions == nil {
+		s.result.InlineFunctions = make([]*InlineFunction, len(s.result.Functions))
+	}
+	s.result.InlineFunctions[index] = inl
+}
+
 func (s *StreamCompiler) Finish(irMod *lower.Module) *Module {
 	s.result.IR = irMod
 	return s.result
@@ -188,6 +244,7 @@ type slotCompiler struct {
 	uses       []uint32
 	lastUse    []uint32
 	coalesced  []bool
+	written    []bool
 	writeBlock []uint32
 	nextWrite  []uint32
 	returns    []bool
@@ -317,7 +374,7 @@ func (c *slotCompiler) compileFunction(f *ir.Function, budget *budget) *Function
 	}
 	coalesced := c.coalesceLocals(f, out, pinned, lastUse, budget)
 	for v, t := range f.Values {
-		if pinned[v] {
+		if pinned[v] && !coalesced[v] {
 			out.ValueSlots[v] = budget.addSlot(out, t)
 		}
 	}

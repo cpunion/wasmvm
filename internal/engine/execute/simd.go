@@ -10,7 +10,7 @@ import (
 func (e *Execution) runSIMD() Status {
 	f := &e.frames[len(e.frames)-1]
 	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	base := f.base
@@ -44,7 +44,7 @@ func (e *Execution) runSIMD() Status {
 		result = simd.Eval(im, a, b, c)
 	}
 	if trap != wasm.NoTrap {
-		return e.failTrap(fn, in.Source, trap)
+		return e.failTrap(fn, code, in.Source, trap)
 	}
 	if in.Dst != slots.NoSlot {
 		values[int(in.Dst)] = result

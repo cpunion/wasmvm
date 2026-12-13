@@ -41,7 +41,7 @@ func (c *continuationBody) Visit(visit func(wasm.ValueType, value.Value), mark f
 	}
 	for _, f := range c.frames {
 		mark(f.function.Instance)
-		for i, typ := range f.function.Code.Slots {
+		for i, typ := range f.activeCode().Slots {
 			if typ.IsReference() {
 				visit(typ, c.values[f.base+i])
 			}
@@ -197,7 +197,7 @@ func (e *Execution) stackInstruction(in slots.Instruction, im *module.Instr) err
 	}
 	fi := len(e.frames) - 1
 	f := &e.frames[fi]
-	owner, code, pc, base := f.function.Instance, f.function.Code, f.pc, f.base
+	owner, code, pc, base := f.function.Instance, f.activeCode(), f.pc, f.base
 	outputs := code.SourceOutputs(in.Source)
 	tuple := code.Args[in.Extra : in.Extra+in.Count+uint32(outputs)]
 	args := make([]value.Value, in.Count)
@@ -318,9 +318,10 @@ func (e *Execution) stackInstruction(in slots.Instruction, im *module.Instr) err
 		p := e.prompts[pi]
 		e.detach(pi, true)
 		caller := &e.frames[p.owner]
-		resume := caller.function.Code.Code[caller.callPC]
-		resumeOutputs := caller.function.Code.SourceOutputs(resume.Source)
-		resumeDest := caller.function.Code.Args[resume.Extra+resume.Count : resume.Extra+resume.Count+uint32(resumeOutputs)]
+		callerCode := caller.activeCode()
+		resume := callerCode.Code[caller.callPC]
+		resumeOutputs := callerCode.SourceOutputs(resume.Source)
+		resumeDest := callerCode.Args[resume.Extra+resume.Count : resume.Extra+resume.Count+uint32(resumeOutputs)]
 		args[len(args)-1] = value.Value{Lo: ref}
 		return e.restore(c, args, resumeDest, nil)
 	}

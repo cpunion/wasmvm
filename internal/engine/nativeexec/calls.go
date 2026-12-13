@@ -4,6 +4,7 @@ import (
 	"unsafe"
 
 	"github.com/cpunion/wasmvm/internal/compiler/nativeabi"
+	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/internal/engine/state"
 	"github.com/cpunion/wasmvm/internal/platform/native"
 	"github.com/cpunion/wasmvm/pkg/wasm"
@@ -27,7 +28,7 @@ func (e *Execution) resumeCalls(in *state.NativeFrames) bool {
 		return false
 	}
 	top := e.callFrames[len(e.callFrames)-1]
-	return in.Function == top.Function && in.Base == top.Base && in.PC == top.PC+1
+	return in.Function == top.Function && frameCode(in.Function, in.Code) == frameCode(top.Function, top.Code) && in.Base == top.Base && in.PC == top.PC+1
 }
 
 func (e *Execution) prepareCalls(maxSlots, maxFrames uint64) (uint64, error) {
@@ -100,6 +101,20 @@ func linkedFunction(in *state.Instance, index uint64) (*state.Function, bool) {
 	return fn, ok && fn.Code != nil && fn.Instance == in
 }
 
+func (e *Execution) linkedFrameCode(module *Lease, fn *state.Function) (*slots.Function, bool) {
+	if module == nil {
+		return fn.Code, fn != nil && fn.Code != nil
+	}
+	entries, ok := module.function(fn)
+	if !ok {
+		return nil, false
+	}
+	if e.metered {
+		return entries.function, true
+	}
+	return entries.linkedCode, true
+}
+
 func (e *Execution) publishCallFrames(out *state.NativeFrames) error {
 	top := e.callWords[0]
 	changed := e.callWords[nativeabi.CallChangedOffset/8]
@@ -113,18 +128,24 @@ func (e *Execution) publishCallFrames(out *state.NativeFrames) error {
 	if changed == top && len(e.callFrames) != 0 && changed == uint64(out.Parents) && top == uint64(len(e.callFrames)-1) {
 		topFrame := &e.callFrames[top]
 		if e.entryState.Function == uint64(topFrame.Function.Index) && e.entryState.Used == uint64(topFrame.Base)*16 {
-			end := uint64(topFrame.Base) + uint64(len(topFrame.Function.Code.Slots))
+			topCode := frameCode(topFrame.Function, topFrame.Code)
+			end := uint64(topFrame.Base) + uint64(len(topCode.Slots))
 			if end > uint64(len(e.values)) || end > uint64(out.MaxSlots) {
 				return wasm.ErrInvalid
 			}
 			topFrame.PC = out.PC
 			out.Frames, out.Values = e.callFrames[top:], e.values[:int(end)]
 			out.Parents = 0
-			out.Function, out.Base = topFrame.Function, topFrame.Base
+			out.Function, out.Code, out.Base = topFrame.Function, topCode, topFrame.Base
 			out.Depth += int(changed)
 			return nil
 		}
 	}
+	var module *Lease
+	if out.Function != nil && out.Function.Instance != nil {
+		module = e.modules[out.Function.Instance.Compiled]
+	}
+	rootCode := frameCode(out.Function, out.Code)
 	count := int(top) + 1
 	if cap(e.callFrames) < count {
 		frames := make([]state.NativeFrame, count)
@@ -140,26 +161,47 @@ func (e *Execution) publishCallFrames(out *state.NativeFrames) error {
 		word := (nativeabi.CallHeaderBytes + i*nativeabi.CallFrameBytes) / 8
 		site := e.callWords[word+nativeabi.CallFunctionOffset/8]
 		fn, ok := linkedFunction(out.Function.Instance, uint64(uint32(site)))
-		tail := site>>63 != 0
-		used, pc := e.callWords[word+nativeabi.CallUsedOffset/8], (site>>32)&0x7fffffff
-		if !ok || used%16 != 0 || used/16 > uint64(len(e.values)) || pc >= uint64(len(fn.Code.Code)) {
+		if !ok {
 			return wasm.ErrInvalid
 		}
-		e.callFrames[i] = state.NativeFrame{Function: fn, Base: int(used / 16), PC: uint32(pc + 1), CallPC: uint32(pc), TailChild: tail}
+		var code *slots.Function
+		if i == 0 {
+			code = rootCode
+		} else {
+			code, ok = e.linkedFrameCode(module, fn)
+			if !ok {
+				return wasm.ErrInvalid
+			}
+		}
+		tail := site>>63 != 0
+		used, pc := e.callWords[word+nativeabi.CallUsedOffset/8], (site>>32)&0x7fffffff
+		if used%16 != 0 || used/16 > uint64(len(e.values)) || pc >= uint64(len(code.Code)) {
+			return wasm.ErrInvalid
+		}
+		e.callFrames[i] = state.NativeFrame{Function: fn, Code: code, Base: int(used / 16), PC: uint32(pc + 1), CallPC: uint32(pc), TailChild: tail}
 	}
 	fn, ok := linkedFunction(out.Function.Instance, e.entryState.Function)
 	used := e.entryState.Used
 	if !ok || used%16 != 0 {
 		return wasm.ErrInvalid
 	}
-	end := used/16 + uint64(len(fn.Code.Slots))
+	var topCode *slots.Function
+	if top == 0 {
+		topCode = rootCode
+	} else {
+		topCode, ok = e.linkedFrameCode(module, fn)
+		if !ok {
+			return wasm.ErrInvalid
+		}
+	}
+	end := used/16 + uint64(len(topCode.Slots))
 	if end > uint64(len(e.values)) || end > uint64(out.MaxSlots) {
 		return wasm.ErrInvalid
 	}
-	e.callFrames[top] = state.NativeFrame{Function: fn, Base: int(used / 16), PC: out.PC}
+	e.callFrames[top] = state.NativeFrame{Function: fn, Code: topCode, Base: int(used / 16), PC: out.PC}
 	out.Frames, out.Values = e.callFrames[changed:], e.values[:int(end)]
 	out.Parents -= uint32(changed)
-	out.Function, out.Base = out.Frames[0].Function, out.Frames[0].Base
+	out.Function, out.Code, out.Base = out.Frames[0].Function, out.Frames[0].Code, out.Frames[0].Base
 	out.Depth += int(changed)
 	return nil
 }

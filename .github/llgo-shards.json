@@ -21,7 +21,7 @@
   },
   {
     "name": "threads",
-    "packages": "./pkg/wasi/threads ./internal/compat ./internal/core/decode ./internal/core/validate ./internal/compiler/lower ./internal/compiler/slots",
+    "packages": "./pkg/wasi/threads ./internal/compat ./internal/core/decode ./internal/core/validate ./internal/compiler/lower ./internal/compiler/opt ./internal/compiler/slots",
     "inputs": "core2 core3 core_extensions wasi_threads"
   },
   {

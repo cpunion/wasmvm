@@ -81,7 +81,7 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 		t.Fatal("indirect metadata is not linear", c.linked, size)
 	}
 	limits.MaxCodeBytes--
-	if c, err := compileModule(context.Background(), m, limits, true); !errors.Is(err, wasm.ErrLimit) {
+	if c, err := compileModule(context.Background(), m, limits, true, false); !errors.Is(err, wasm.ErrLimit) {
 		if c != nil {
 			c.Close()
 		}

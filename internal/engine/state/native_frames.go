@@ -1,13 +1,19 @@
 package state
 
-import "github.com/cpunion/wasmvm/internal/engine/value"
+import (
+	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/engine/value"
+)
 
 // NativeFrame describes an ordinary guest frame at a native-to-runtime exit.
 // Parents publish both the call PC and its continuation; the final frame's PC
 // identifies the already charged instruction whose runtime effect is pending.
+// Code, when non-nil, identifies which immutable variant (Code, OptCode, or
+// InlineCode) of Function owns PC and slot offsets; nil defaults to Function.Code.
 // These are host-side descriptions, never records passed through the C ABI.
 type NativeFrame struct {
 	Function  *Function
+	Code      *slots.Function
 	Base      int
 	PC        uint32
 	CallPC    uint32
@@ -29,6 +35,7 @@ type NativeFrame struct {
 // A backend must not retain this packet or its invocation after returning.
 type NativeFrames struct {
 	Function            *Function
+	Code                *slots.Function
 	Base, Depth         int
 	PC                  uint32
 	Fuel                uint64

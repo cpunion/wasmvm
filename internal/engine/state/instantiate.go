@@ -117,12 +117,25 @@ func (s *Store) AllocateContext(ctx context.Context, compiled *slots.Module, res
 		index := uint32(len(instance.Functions))
 		instance.Functions = append(instance.Functions, id)
 		sig := s.registry.Types[instance.Types[f.Type]].Function
+		var optCode, inlineCode *slots.Function
+		var inlineFrames, reqSlots uint32
+		if i < len(compiled.OptFunctions) {
+			optCode = compiled.OptFunctions[i]
+		}
+		if i < len(compiled.InlineFunctions) && compiled.InlineFunctions[i] != nil {
+			inl := compiled.InlineFunctions[i]
+			inlineCode, inlineFrames, reqSlots = inl.Code, inl.InlineFrames, inl.RequiredSlots
+		}
 		s.functions = append(s.functions, &Function{
 			Owner:         s,
 			Signature:     sig,
 			TypeID:        instance.Types[f.Type],
 			Instance:      instance,
 			Code:          compiled.Functions[i],
+			OptCode:       optCode,
+			InlineCode:    inlineCode,
+			InlineFrames:  inlineFrames,
+			RequiredSlots: reqSlots,
 			Index:         index,
 			HasRefParams:  typesHaveReference(sig.Params),
 			HasRefResults: typesHaveReference(sig.Results),

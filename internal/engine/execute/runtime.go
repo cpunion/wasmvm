@@ -11,8 +11,8 @@ import (
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
-func (e *Execution) failTrap(fn *state.Function, source uint32, trap wasm.TrapCode) Status {
-	return e.fail(&wasm.Trap{Code: trap, Function: fn.Index, Offset: fn.Code.SourceOffset(source)})
+func (e *Execution) failTrap(fn *state.Function, code *slots.Function, source uint32, trap wasm.TrapCode) Status {
+	return e.fail(&wasm.Trap{Code: trap, Function: fn.Index, Offset: code.SourceOffset(source)})
 }
 
 // runRuntime services one already-charged boundary. It publishes the complete
@@ -21,7 +21,7 @@ func (e *Execution) failTrap(fn *state.Function, source uint32, trap wasm.TrapCo
 func (e *Execution) runRuntime() Status {
 	f := &e.frames[len(e.frames)-1]
 	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	instance := fn.Instance
@@ -149,7 +149,7 @@ func (e *Execution) runRuntime() Status {
 		}
 	}
 	if trap != wasm.NoTrap {
-		return e.failTrap(fn, in.Source, trap)
+		return e.failTrap(fn, code, in.Source, trap)
 	}
 	if in.Dst != slots.NoSlot {
 		values[int(in.Dst)] = result

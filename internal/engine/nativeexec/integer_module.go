@@ -82,6 +82,22 @@ func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked
 		if err != nil {
 			return false, nil, err
 		}
+		if ok && i < len(m.OptFunctions) && m.OptFunctions[i] != nil {
+			ok2, ind2, err := integerFunction(ctx, m.OptFunctions[i])
+			if err != nil {
+				return false, nil, err
+			}
+			ok = ok && ok2
+			ind = ind || ind2
+		}
+		if ok && i < len(m.InlineFunctions) && m.InlineFunctions[i] != nil && m.InlineFunctions[i].Code != nil {
+			ok3, ind3, err := integerFunction(ctx, m.InlineFunctions[i].Code)
+			if err != nil {
+				return false, nil, err
+			}
+			ok = ok && ok3
+			ind = ind || ind3
+		}
 		perFunc[i] = ok
 		hasIndirect[i] = ind
 		if !ok {
@@ -91,9 +107,24 @@ func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked
 	if allInt || !linked {
 		return allInt, perFunc, ctx.Err()
 	}
-	// Build reverse direct-call edges and propagate non-integer taint backward.
+	// Build reverse direct-call edges across canonical, opt, and SSA-inlined
+	// variants and propagate non-integer taint backward.
 	rev := make([][]int, n)
 	var queue []int
+	scanDirectCalls := func(caller int, fn *slots.Function) {
+		if fn == nil {
+			return
+		}
+		for _, in := range fn.Code {
+			if in.Op == 0x10 || in.Op == 0x12 {
+				target, _ := fn.SourceIndices(in.Source)
+				if target >= first && int(target-first) < n {
+					tIdx := int(target - first)
+					rev[tIdx] = append(rev[tIdx], caller)
+				}
+			}
+		}
+	}
 	for i, f := range m.Functions {
 		if hasIndirect[i] {
 			perFunc[i] = false
@@ -102,14 +133,12 @@ func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked
 			queue = append(queue, i)
 			continue
 		}
-		for _, in := range f.Code {
-			if in.Op == 0x10 || in.Op == 0x12 {
-				target := f.Sources[in.Source].Wasm.A
-				if target >= first && int(target-first) < n {
-					tIdx := int(target - first)
-					rev[tIdx] = append(rev[tIdx], i)
-				}
-			}
+		scanDirectCalls(i, f)
+		if i < len(m.OptFunctions) {
+			scanDirectCalls(i, m.OptFunctions[i])
+		}
+		if i < len(m.InlineFunctions) && m.InlineFunctions[i] != nil {
+			scanDirectCalls(i, m.InlineFunctions[i].Code)
 		}
 	}
 	for len(queue) != 0 {

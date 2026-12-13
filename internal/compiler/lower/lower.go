@@ -61,44 +61,11 @@ func CompileStream(m *validate.Module, limits Limits, consume func(index int, f 
 	}
 	result.foldConstants(&b)
 
-	var tags []module.FuncType
-	for _, im := range definition.Imports {
-		if im.Kind == 4 {
-			b.charge(1)
-			tags = append(tags, definition.Types[im.Type])
-		}
-	}
-	for _, t := range definition.Tags {
-		b.charge(1)
-		tags = append(tags, definition.Types[t])
-	}
+	tags := collectTagTypes(definition, &b)
 	l := lowerer{budget: &b, definition: definition, tags: tags}
-	visit := l.visit
 	for index := range definition.Functions {
-		f := &definition.Functions[index]
-		sig := definition.Types[f.Type]
-		b.charge(uint64(len(f.Body)) + uint64(len(sig.Params)) + uint64(f.LocalCount))
-		locals := make([]wasm.ValueType, len(sig.Params), len(sig.Params)+int(f.LocalCount))
-		copy(locals, sig.Params)
-		for _, group := range f.Locals {
-			for n := uint32(0); n < group.Count; n++ {
-				locals = append(locals, group.Type)
-			}
-		}
-		out := &ir.Function{Signature: sig, Locals: locals, Sources: make([]ir.Source, len(f.Body)), TypeLabels: m.TypeLabels(), TypeHierarchy: m.TypeHierarchy()}
-		for pc, in := range f.Body {
-			out.Sources[pc] = ir.Source{Wasm: in, Effects: ir.EffectsOf(in.Op)}
-		}
-		l.reset(out, len(f.Body))
-		l.newBlock(nil)
-		exit := l.newBlock(sig.Results)
-		l.frames = append(l.frames, control{end: exit, label: exit})
-		if err = m.WalkFunction(uint32(index), visit); err != nil {
-			return nil, err
-		}
-		l.prune()
-		scheduleHighLatency(out)
-		if err = verify.Verify(out); err != nil {
+		out, err := lowerOneFunction(m, &l, &verify, uint32(index))
+		if err != nil {
 			return nil, err
 		}
 		if consume != nil {
@@ -110,6 +77,98 @@ func CompileStream(m *validate.Module, limits Limits, consume func(index int, f 
 		}
 	}
 	return result, nil
+}
+
+func collectTagTypes(definition *module.Module, b *budget) []module.FuncType {
+	var tags []module.FuncType
+	for _, im := range definition.Imports {
+		if im.Kind == 4 {
+			if b != nil {
+				b.charge(1)
+			}
+			tags = append(tags, definition.Types[im.Type])
+		}
+	}
+	for _, t := range definition.Tags {
+		if b != nil {
+			b.charge(1)
+		}
+		tags = append(tags, definition.Types[t])
+	}
+	return tags
+}
+
+func lowerOneFunction(m *validate.Module, l *lowerer, verify *ir.VerifyBudget, index uint32) (*ir.Function, error) {
+	definition := m.Definition()
+	f := &definition.Functions[index]
+	sig := definition.Types[f.Type]
+	l.budget.charge(uint64(len(f.Body)) + uint64(len(sig.Params)) + uint64(f.LocalCount))
+	locals := make([]wasm.ValueType, len(sig.Params), len(sig.Params)+int(f.LocalCount))
+	copy(locals, sig.Params)
+	for _, group := range f.Locals {
+		for n := uint32(0); n < group.Count; n++ {
+			locals = append(locals, group.Type)
+		}
+	}
+	out := &ir.Function{Signature: sig, Locals: locals, Sources: make([]ir.Source, len(f.Body)), TypeLabels: m.TypeLabels(), TypeHierarchy: m.TypeHierarchy()}
+	for pc, in := range f.Body {
+		out.Sources[pc] = ir.Source{Wasm: in, Effects: ir.EffectsOf(in.Op)}
+	}
+	l.reset(out, len(f.Body))
+	l.newBlock(nil)
+	exit := l.newBlock(sig.Results)
+	l.frames = append(l.frames, control{end: exit, label: exit})
+	if err := m.WalkFunction(index, l.visit); err != nil {
+		return nil, err
+	}
+	l.prune()
+	ScheduleHighLatency(out)
+	if err := verify.Verify(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FunctionLowerer lowers individual validated functions on demand (for example,
+// forward callees during streaming inlining) without retaining a full module IR.
+type FunctionLowerer struct {
+	validated *validate.Module
+	limits    Limits
+	lowerer   lowerer
+	verify    ir.VerifyBudget
+}
+
+func NewFunctionLowerer(m *validate.Module, limits Limits) *FunctionLowerer {
+	if m == nil {
+		return nil
+	}
+	definition := m.Definition()
+	tags := collectTagTypes(definition, nil)
+	return &FunctionLowerer{
+		validated: m,
+		limits:    limits,
+		lowerer:   lowerer{definition: definition, tags: tags},
+		verify:    ir.VerifyBudget{Remaining: limits.MaxVerifyWork},
+	}
+}
+
+func (fl *FunctionLowerer) LowerFunction(index uint32) (out *ir.Function, err error) {
+	if fl == nil || fl.validated == nil || int(index) >= len(fl.validated.Definition().Functions) {
+		return nil, wasm.ErrInvalid
+	}
+	defer func() {
+		if failure := recover(); failure != nil {
+			if e, ok := failure.(*wasm.Error); ok {
+				out, err = nil, e
+			} else {
+				panic(failure)
+			}
+		}
+	}()
+	b := budget{fl.limits.MaxNodes}
+	fl.lowerer.budget = &b
+	fl.verify.Remaining = fl.limits.MaxVerifyWork
+	return lowerOneFunction(fl.validated, &fl.lowerer, &fl.verify, index)
 }
 
 type control struct {
