@@ -15,7 +15,7 @@ class ShardsTest(unittest.TestCase):
         self.shards = json.loads((ROOT / '.github/llgo-shards.json').read_text())
 
     def test_complete_repository_plan(self):
-        self.assertEqual(validate(self.shards), 32)
+        self.assertEqual(validate(self.shards), 33)
 
     def test_rebalanced_codegen_keeps_its_core_corpus(self):
         shards = copy.deepcopy(self.shards)

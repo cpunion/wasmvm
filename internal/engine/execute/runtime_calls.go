@@ -12,7 +12,7 @@ func (e *Execution) runCall() Status {
 	fi := len(e.frames) - 1
 	f := &e.frames[fi]
 	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	base := f.base
@@ -30,18 +30,18 @@ func (e *Execution) runCall() Status {
 		count--
 		target = values[int(inputs[count])].Lo
 		if target == 0 {
-			return e.failTrap(fn, in.Source, wasm.TrapNullReference)
+			return e.failTrap(fn, code, in.Source, wasm.TrapNullReference)
 		}
 	} else {
 		count--
 		table := instance.Tables[indexB]
 		index := table.Type.Limits.Address(values[int(inputs[count])].Lo)
 		if index >= uint64(len(table.Values)) {
-			return e.failTrap(fn, in.Source, wasm.TrapTableBounds)
+			return e.failTrap(fn, code, in.Source, wasm.TrapTableBounds)
 		}
 		target = table.Values[index]
 		if target == 0 {
-			return e.failTrap(fn, in.Source, wasm.TrapUninitializedElement)
+			return e.failTrap(fn, code, in.Source, wasm.TrapUninitializedElement)
 		}
 	}
 	callee, ok := e.store.Function(target)
@@ -49,7 +49,7 @@ func (e *Execution) runCall() Status {
 		return e.fail(state.ErrReference)
 	}
 	if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15) && !e.store.FunctionSubtype(callee.TypeID, instance.Types[indexA]) {
-		return e.failTrap(fn, in.Source, wasm.TrapIndirectCallType)
+		return e.failTrap(fn, code, in.Source, wasm.TrapIndirectCallType)
 	}
 	var dest []slots.Slot
 	if tail {
@@ -64,8 +64,11 @@ func (e *Execution) runCall() Status {
 		// Preserve the tuple before retiring/reusing the current frame.
 		// This supports overlapping/permuted arguments and a different
 		// callee signature without charging an additional guest frame.
-		if callee.Code != nil && uint64(base)+uint64(len(callee.Code.Slots)) > uint64(e.config.Limits.MaxSlots) {
-			return e.fail(&wasm.Error{Kind: wasm.ErrLimit, Detail: "guest frame slots"})
+		if callee.Code != nil {
+			calleeCode, _ := e.selectFrameCode(callee, len(e.frames), base)
+			if uint64(base)+uint64(len(calleeCode.Slots)) > uint64(e.config.Limits.MaxSlots) {
+				return e.fail(&wasm.Error{Kind: wasm.ErrLimit, Detail: "guest frame slots"})
+			}
 		}
 		if int(count) > cap(e.tailArgs) {
 			e.tailArgs = make([]value.Value, count)
@@ -148,7 +151,7 @@ func (e *Execution) runCall() Status {
 func (e *Execution) runThrow() Status {
 	f := &e.frames[len(e.frames)-1]
 	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	base := f.base
@@ -177,7 +180,7 @@ func (e *Execution) runThrow() Status {
 	} else {
 		ref := values[int(code.Args[in.Extra])].Lo
 		if ref == 0 {
-			return e.failTrap(fn, in.Source, wasm.TrapNullReference)
+			return e.failTrap(fn, code, in.Source, wasm.TrapNullReference)
 		}
 		ex = &state.Exception{Owner: e.store, Ref: ref}
 	}
@@ -190,8 +193,7 @@ func (e *Execution) runThrow() Status {
 func (e *Execution) returnFrame() Status {
 	fi := len(e.frames) - 1
 	f := &e.frames[fi]
-	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	base := f.base

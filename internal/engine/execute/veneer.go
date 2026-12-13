@@ -11,7 +11,7 @@ import (
 // a host call is parked. No scalar instruction interpreter runs in this path.
 func (e *Execution) runVeneer(backend Backend) (Status, bool) {
 	f := &e.frames[len(e.frames)-1]
-	plan := f.function.Code.Veneer
+	plan := f.activeCode().Veneer
 	if plan == nil || len(e.frames) < 2 || f.function.Instance == e.frames[len(e.frames)-2].function.Instance ||
 		f.pc != 0 && f.pc != plan.ReturnPC {
 		return Running, false

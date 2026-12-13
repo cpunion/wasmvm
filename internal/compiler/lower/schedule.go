@@ -13,11 +13,11 @@ func isHighLatencyPureOp(op uint32) bool {
 	}
 }
 
-// scheduleHighLatency hoists short, pure high-latency FP/SIMD producer chains
+// ScheduleHighLatency hoists short, pure high-latency FP/SIMD producer chains
 // (sqrt) earlier inside a contiguous pure/local-only window of a basic block so
 // out-of-order hardware can overlap their latency with independent earlier work.
 // It never crosses traps, memory, global, table, call, or clobbering local writes.
-func scheduleHighLatency(f *ir.Function) {
+func ScheduleHighLatency(f *ir.Function) {
 	var defIdx []int
 	var inSet []bool
 	var scratch []ir.Operation

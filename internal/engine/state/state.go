@@ -127,6 +127,10 @@ type Function struct {
 	TypeID        uint32
 	Instance      *Instance
 	Code          *slots.Function
+	OptCode       *slots.Function
+	InlineCode    *slots.Function
+	InlineFrames  uint32
+	RequiredSlots uint32
 	Index         uint32
 	Host          any
 	HasRefParams  bool

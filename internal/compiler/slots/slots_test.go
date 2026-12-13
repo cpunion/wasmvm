@@ -104,6 +104,14 @@ func checkSymbolic(t *testing.T, name string, f *ir.Function, out *Function) {
 		for i := range state {
 			state[i] = -1
 		}
+		writtenLocal := make([]bool, len(f.Locals))
+		for _, other := range f.Blocks {
+			for _, op := range other.Ops {
+				if src := f.Sources[op.Source].Wasm; src.Op == 0x21 || src.Op == 0x22 {
+					writtenLocal[src.A] = true
+				}
+			}
+		}
 		// Definitions from other blocks and current block parameters are live-in.
 		for bj, other := range f.Blocks {
 			for _, v := range other.Params {
@@ -111,8 +119,13 @@ func checkSymbolic(t *testing.T, name string, f *ir.Function, out *Function) {
 			}
 			if bj != bi {
 				for _, op := range other.Ops {
+					src := f.Sources[op.Source].Wasm
 					for _, v := range op.Results {
-						state[out.ValueSlots[v]] = int(v)
+						if src.Op == 0x20 && !writtenLocal[src.A] && out.ValueSlots[v] == Slot(src.A) {
+							symbols[v] = -2 - int(src.A)
+						} else {
+							state[out.ValueSlots[v]] = int(v)
+						}
 					}
 				}
 			}

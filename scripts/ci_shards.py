@@ -9,7 +9,10 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = {'core2', 'core3', 'core_extensions', 'preview1', 'wasi_threads', 'component'}
 MODULES = {'benchmarks/p3io'}
-PACKAGE_INPUTS = {'./internal/compiler/codegen': {'core2'}}
+PACKAGE_INPUTS = {
+    './internal/compiler/codegen': {'core2'},
+    './internal/compiler/opt': {'core2'},
+}
 
 
 def validate(shards, root=ROOT):

@@ -12,7 +12,7 @@ import (
 func (e *Execution) runGC() Status {
 	f := &e.frames[len(e.frames)-1]
 	fn := f.function
-	code := fn.Code
+	code := f.activeCode()
 	pc := f.pc
 	in := &code.Code[pc]
 	base := f.base

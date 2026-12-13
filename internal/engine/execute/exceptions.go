@@ -19,7 +19,7 @@ func (e *Execution) raise(ex *state.Exception) bool {
 	}
 	for fi := len(e.frames) - 1; fi >= 0; fi-- {
 		f := &e.frames[fi]
-		code := f.function.Code
+		code := f.activeCode()
 		pc := f.pc
 		if f.suspended {
 			pc = f.callPC

@@ -37,15 +37,35 @@ type Lease struct {
 
 type functionEntries struct {
 	function                    *slots.Function
+	ordinaryCode                *slots.Function
+	inlineCode                  *slots.Function
+	linkedCode                  *slots.Function
 	ordinary, metered, expanded uint32
 	inlineSlots, inlineFrames   uint32
+	requiredSlots               uint32
 	hasExpansion                bool
 	directRuntimeData           bool
+	meteredRuntimeData          bool
 	usesRuntimeData             bool
 	globals                     []uint32
+	meteredGlobals              []uint32
+	inlineGlobals               []uint32
 	allocationBatch             uint32
 	nativeMemory                bool
 	integerOnly                 bool
+}
+
+// InlinePublished reports whether function index published an SSA-inlined Tier 2
+// variant together with its combined logical frame and slot headroom requirements.
+func (m *Module) InlinePublished(index int) (inlineFrames, requiredSlots uint32, ok bool) {
+	if m == nil || index < 0 || index >= len(m.entries) {
+		return 0, 0, false
+	}
+	e := &m.entries[index]
+	if e.inlineCode == nil || !e.hasExpansion {
+		return 0, 0, false
+	}
+	return e.inlineFrames, e.requiredSlots, true
 }
 
 // Compile prepares both policy tiers within one aggregate code-byte budget.
@@ -54,16 +74,28 @@ func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Modu
 	if !native.Available {
 		return nil, wasm.ErrUnsupported
 	}
-	compiled, err := compileModule(ctx, m, limits, true)
+	hasSSAInline := false
+	for _, inl := range m.InlineFunctions {
+		if inl != nil && inl.Code != nil {
+			hasSSAInline = true
+			break
+		}
+	}
+	compiled, err := compileModule(ctx, m, limits, true, hasSSAInline)
+	if errors.Is(err, wasm.ErrLimit) && hasSSAInline {
+		// SSA inlining is an optimization. Retry linked compilation without
+		// SSA-inlined bodies before falling back to unlinked compilation.
+		compiled, err = compileModule(ctx, m, limits, true, false)
+	}
 	if errors.Is(err, wasm.ErrLimit) {
 		// Linking is an optimization. A module that fits the complete ordinary
 		// tiers must still compile when its linked metadata exceeds the budget.
-		return compileModule(ctx, m, limits, false)
+		return compileModule(ctx, m, limits, false, false)
 	}
 	return compiled, err
 }
 
-func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink bool) (*Module, error) {
+func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink, allowSSAInline bool) (*Module, error) {
 	out := &Module{}
 	var totalInstrs uint64
 	for _, f := range m.Functions {
@@ -134,6 +166,30 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	guardedMemory0 := native.GuardPagesSupported() && memories == 1 && !shared[0] && pageSizes[0] == 65536 && !memory0Index64
 	out.first = importedFunctions
 	out.entries = make([]functionEntries, len(m.Functions))
+	ordinaryFuncs := make([]*slots.Function, len(m.Functions))
+	var ssaInlineInfo []*slots.InlineFunction
+	hasSSAInline := false
+	for i, f := range m.Functions {
+		ordinaryFuncs[i] = f
+		if i < len(m.OptFunctions) && m.OptFunctions[i] != nil {
+			ordinaryFuncs[i] = m.OptFunctions[i]
+		}
+		if allowSSAInline && i < len(m.InlineFunctions) && m.InlineFunctions[i] != nil && m.InlineFunctions[i].Code != nil {
+			if ssaInlineInfo == nil {
+				ssaInlineInfo = make([]*slots.InlineFunction, len(m.Functions))
+			}
+			ssaInlineInfo[i] = m.InlineFunctions[i]
+			hasSSAInline = true
+		}
+	}
+	tier2Funcs := make([]*slots.Function, len(m.Functions))
+	for i := range m.Functions {
+		if ssaInlineInfo != nil && ssaInlineInfo[i] != nil {
+			tier2Funcs[i] = ssaInlineInfo[i].Code
+		} else {
+			tier2Funcs[i] = ordinaryFuncs[i]
+		}
+	}
 	hasCalls := false
 	for _, f := range m.Functions {
 		for _, in := range f.Code {
@@ -147,19 +203,20 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		}
 	}
 	var callees map[uint32]*slots.Function
-	var linkedCallees map[uint32]*slots.Function
+	var linkedCallees0, linkedCallees1 map[uint32]*slots.Function
 	var linkedGlobals []uint32
 	if hasCalls {
 		callees = make(map[uint32]*slots.Function, len(m.Functions))
-		for i, f := range m.Functions {
+		for i, f := range ordinaryFuncs {
 			callees[importedFunctions+uint32(i)] = f
 		}
 		if allowLink {
 			var seen map[uint32]bool
+			hasLinked := false
 			for _, f := range m.Functions {
 				for _, in := range f.Code {
 					if in.Op == 0x11 || in.Op == 0x14 || (in.Op == 0x10 || in.Op == 0x12) && callees[f.Sources[in.Source].Wasm.A] != nil {
-						linkedCallees = callees
+						hasLinked = true
 					}
 					if in.Op == 0x23 || in.Op == 0x24 {
 						if seen == nil {
@@ -169,13 +226,22 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 					}
 				}
 			}
+			if hasLinked {
+				linkedCallees0 = make(map[uint32]*slots.Function, len(m.Functions))
+				linkedCallees1 = make(map[uint32]*slots.Function, len(m.Functions))
+				for i := range m.Functions {
+					fnIdx := importedFunctions + uint32(i)
+					linkedCallees0[fnIdx] = tier2Funcs[i]
+					linkedCallees1[fnIdx] = m.Functions[i]
+				}
+			}
 			for index := range seen {
 				linkedGlobals = append(linkedGlobals, index)
 			}
 			slices.Sort(linkedGlobals)
 		}
 	}
-	out.linked = linkedCallees != nil
+	out.linked = linkedCallees0 != nil
 	relocations := [2][]codegen.CallRelocation{}
 	dispatchSites := [2][]uint32{}
 	var trapSites []native.TrapSite
@@ -224,7 +290,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		leafCandidates = map[uint32]bool{}
 		refTotal := map[uint32]int{}
 		var fallbackBySig map[uint32][]uint32
-		for i, f := range m.Functions {
+		for i, f := range ordinaryFuncs {
 			fnIdx := importedFunctions + uint32(i)
 			key := keys[definition.Functions[i].Type]
 			if referenced[fnIdx] {
@@ -285,7 +351,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	// Publish all required ordinary tiers before spending spare code budget
 	// on optional expansion, including when later functions are large.
 	tiers := 2
-	if hasCalls {
+	if hasCalls || hasSSAInline {
 		tiers = 3
 	}
 	workerCount := min(4, runtime.GOMAXPROCS(0), len(m.Functions))
@@ -299,21 +365,42 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				c.ResetValueFlow()
 			}
 		}
-		if tier == 2 && len(wantExpansion) == 0 {
-			continue
+		var tierFuncs []*slots.Function
+		var tierWanted map[*slots.Function]bool
+		switch tier {
+		case 0:
+			tierFuncs = ordinaryFuncs
+		case 1:
+			tierFuncs = m.Functions
+		case 2:
+			tierFuncs = tier2Funcs
+			tierWanted = make(map[*slots.Function]bool, len(wantExpansion))
+			for i, f := range tier2Funcs {
+				if (ssaInlineInfo != nil && ssaInlineInfo[i] != nil) || wantExpansion[ordinaryFuncs[i]] {
+					tierWanted[f] = true
+				}
+			}
+			if len(tierWanted) == 0 {
+				continue
+			}
 		}
 		bounded := limits
 		bounded.MaxCodeBytes = min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
 		config := codegen.Config{Unmetered: tier != 1, NativeAllocations: tier != 1, NativeThreads: true, MemoryMinimumPages: minimum, MemoryHasMax: hasMax, MemoryMaximumPages: maximum, X86Features: features, ARM64Features: armFeatures,
 			MemoryPageSizes: pageSizes, HeapTypes: definition.TypeDefs,
 			FunctionCount: importedFunctions + uint32(len(m.Functions)), ScalarImports: importedFunctions, TableCount: tables, MemoryCount: memories, SharedMemories: shared, Globals: globals}
-		config.LinkedCallees, config.LinkedGlobals = linkedCallees, linkedGlobals
-		config.NativeFrameRegisters = tier != 1 && linkedCallees != nil
+		if tier == 1 {
+			config.LinkedCallees = linkedCallees1
+		} else {
+			config.LinkedCallees = linkedCallees0
+		}
+		config.LinkedGlobals = linkedGlobals
+		config.NativeFrameRegisters = tier != 1 && config.LinkedCallees != nil
 		config.NativeCallLimits = config.NativeFrameRegisters
 		config.GuardedMemory = tier != 1 && guardedMemory0
 		config.SharedDispatch = true
 		config.OmitOffsets = true
-		if linkedCallees != nil {
+		if config.LinkedCallees != nil {
 			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
 		}
 		if tier == 2 {
@@ -321,13 +408,17 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			config.IndirectCallees = indirect
 		}
 		if err := func() error {
-			compiler := newFunctionCompiler(ctx, m.Functions, bounded, config, tier == 2, wantExpansion, compilers...)
+			compiler := newFunctionCompiler(ctx, tierFuncs, bounded, config, tier == 2, tierWanted, compilers...)
 			defer compiler.close()
-			for functionIndex, f := range m.Functions {
+			for functionIndex, f := range tierFuncs {
 				row := functionIndex
 				indexes := out.entries[row]
-				indexes.function = f
-				if tier == 2 && !wantExpansion[f] {
+				indexes.function = m.Functions[row]
+				indexes.ordinaryCode = ordinaryFuncs[row]
+				if indexes.linkedCode == nil {
+					indexes.linkedCode = ordinaryFuncs[row]
+				}
+				if tier == 2 && !tierWanted[f] {
 					continue
 				}
 				if err := ctx.Err(); err != nil {
@@ -352,7 +443,13 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 						err = wasm.ErrLimit
 					}
 				}
+				hasSSA := ssaInlineInfo != nil && ssaInlineInfo[row] != nil
 				if tier == 2 && errors.Is(err, wasm.ErrLimit) {
+					if hasSSA && out.linked {
+						// linkedCallees0 promised this SSA-inlined body's slot layout to callers;
+						// signal ErrLimit so Compile retries linked compilation without SSA inlining.
+						return wasm.ErrLimit
+					}
 					// The optional expansion cannot consume the ordinary tiers'
 					// code budget or make an otherwise valid module unavailable.
 					continue
@@ -360,7 +457,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				if err != nil {
 					return fmt.Errorf("native function %d tier %d (%d instructions, %d slots, %d/%d code bytes): %w", importedFunctions+uint32(functionIndex), tier, len(f.Code), len(f.Slots), len(code), limits.MaxCodeBytes, err)
 				}
-				if tier == 2 && body.InlinedCalls == 0 {
+				if tier == 2 && !hasSSA && body.InlinedCalls == 0 {
 					continue
 				}
 				index := uint32(len(entries))
@@ -381,12 +478,36 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 					}
 				case 1:
 					indexes.metered = index
+					indexes.meteredRuntimeData = body.UsesRuntimeData
+					indexes.meteredGlobals = body.GlobalIndices
 				case 2:
-					indexes.expanded, indexes.inlineSlots, indexes.hasExpansion = index, body.InlineSlots, true
-					indexes.inlineFrames = body.InlineFrames
+					indexes.expanded, indexes.hasExpansion = index, true
 					indexes.usesRuntimeData = body.UsesRuntimeData
-					out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
-					out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
+					if hasSSA {
+						inl := ssaInlineInfo[row]
+						indexes.inlineCode = f
+						indexes.linkedCode = f
+						indexes.inlineGlobals = body.GlobalIndices
+						indexes.allocationBatch = max(indexes.allocationBatch, body.NativeAllocationBatch)
+						totalFrames := inl.InlineFrames + body.InlineFrames
+						canonNeed := uint32(len(m.Functions[row].Slots)) + inl.InlineSlots + body.InlineSlots
+						actualNeed := uint32(len(f.Slots)) + body.InlineSlots
+						reqSlots := max(canonNeed, actualNeed)
+						extraSlots := body.InlineSlots
+						if reqSlots > uint32(len(f.Slots)) {
+							extraSlots = max(extraSlots, reqSlots-uint32(len(f.Slots)))
+						}
+						indexes.inlineFrames = totalFrames
+						indexes.inlineSlots = extraSlots
+						indexes.requiredSlots = reqSlots
+						out.maxInlineSlots = max(out.maxInlineSlots, extraSlots)
+						out.maxInlineFrames = max(out.maxInlineFrames, totalFrames)
+					} else {
+						indexes.inlineSlots = body.InlineSlots
+						indexes.inlineFrames = body.InlineFrames
+						out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
+						out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
+					}
 				}
 				indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
 				usesMemory = usesMemory || body.UsesMemory
@@ -426,8 +547,12 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		policyCallees := linkedCallees0
+		if policy == 1 {
+			policyCallees = linkedCallees1
+		}
 		table, calls, err := codegen.LinkedDispatchTable(runtime.GOARCH, codegen.Config{
-			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedCallees: linkedCallees, LinkedSignatures: linkedSignatures,
+			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedCallees: policyCallees, LinkedSignatures: linkedSignatures,
 		})
 		if err != nil {
 			return nil, err
@@ -453,19 +578,30 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			out.entries[f] = entry
 		}
 	}
-	if out.linked && out.maxInlineFrames != 0 {
+	if out.linked {
 		anyRuntimeData := false
+		anyMeteredRuntimeData := false
 		for _, entry := range out.entries {
 			if entry.hasExpansion && entry.usesRuntimeData {
 				anyRuntimeData = true
-				break
+			}
+			if entry.meteredRuntimeData {
+				anyMeteredRuntimeData = true
 			}
 		}
-		if anyRuntimeData {
+		if anyRuntimeData || anyMeteredRuntimeData {
 			for f, entry := range out.entries {
-				entry.directRuntimeData = true
-				if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
-					entry.globals = linkedGlobals
+				if anyRuntimeData {
+					entry.directRuntimeData = true
+					if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
+						entry.globals = linkedGlobals
+					}
+				}
+				if anyMeteredRuntimeData {
+					entry.meteredRuntimeData = true
+					if len(entry.meteredGlobals) == 0 && len(linkedGlobals) != 0 {
+						entry.meteredGlobals = linkedGlobals
+					}
 				}
 				out.entries[f] = entry
 			}

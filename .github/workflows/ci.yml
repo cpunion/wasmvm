@@ -103,6 +103,7 @@ jobs:
             --require github.com/cpunion/wasmvm/internal/core/validate \
             --require github.com/cpunion/wasmvm/internal/compiler/ir \
             --require github.com/cpunion/wasmvm/internal/compiler/lower \
+            --require github.com/cpunion/wasmvm/internal/compiler/opt \
             --require github.com/cpunion/wasmvm/internal/compiler/slots \
             --require github.com/cpunion/wasmvm/internal/compiler/nativeabi \
             --require github.com/cpunion/wasmvm/internal/compiler/codegen \

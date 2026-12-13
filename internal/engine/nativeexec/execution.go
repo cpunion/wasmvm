@@ -219,9 +219,20 @@ func (e *Execution) Close() {
 	e.scalarWords = nil
 }
 
+func frameCode(fn *state.Function, code *slots.Function) *slots.Function {
+	if code != nil {
+		return code
+	}
+	if fn != nil {
+		return fn.Code
+	}
+	return nil
+}
+
 func (e *Execution) Run(fn *state.Function, base, depth int, pc uint32, fuel uint64) (uint32, uint64, error) {
 	e.resetCalls()
-	return e.runFrames(fn, base, depth, pc, fuel, e.maximum/16, e.maxFrames)
+	code := frameCode(fn, nil)
+	return e.runFrames(fn, code, code, base, depth, pc, fuel, e.maximum/16, e.maxFrames)
 }
 
 // RunFrames uses the invocation's current budgets, which may be smaller than
@@ -235,13 +246,18 @@ func (e *Execution) RunFrames(frames *state.NativeFrames) error {
 	e.resumeToken = 0
 	frames.Resume, frames.Parents = 0, 0
 	e.callEnabled = true
-	fn, base, depth := frames.Function, frames.Base, frames.Depth
+	fn, activeCode, base, depth := frames.Function, frameCode(frames.Function, frames.Code), frames.Base, frames.Depth
+	rootCode := activeCode
 	if resume {
 		frames.Parents = uint32(len(e.callFrames) - 1)
-		frames.Function, frames.Base, frames.Depth = e.callFrames[0].Function, e.callFrames[0].Base, depth-int(frames.Parents)
+		root := e.callFrames[0]
+		rootCode = frameCode(root.Function, root.Code)
+		frames.Function, frames.Code, frames.Base, frames.Depth = root.Function, rootCode, root.Base, depth-int(frames.Parents)
+	} else {
+		frames.Code = rootCode
 	}
 	var err error
-	frames.PC, frames.Fuel, err = e.runFrames(fn, base, depth, frames.PC, frames.Fuel,
+	frames.PC, frames.Fuel, err = e.runFrames(fn, activeCode, rootCode, base, depth, frames.PC, frames.Fuel,
 		min(e.maximum/16, uint64(frames.MaxSlots)), min(e.maxFrames, uint64(frames.MaxFrames)))
 	if err == nil && len(e.callWords) != 0 && (e.callWords[0] != 0 || resume) {
 		err = e.publishCallFrames(frames)
@@ -261,17 +277,17 @@ func (e *Execution) RunFrames(frames *state.NativeFrames) error {
 	return err
 }
 
-func (e *Execution) runFrames(fn *state.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
+func (e *Execution) runFrames(fn *state.Function, activeCode, rootCode *slots.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
 	if e.native == nil {
 		return 0, fuel, native.ErrClosed
 	}
 	if e.ctx == nil {
 		return 0, fuel, wasm.ErrInvalid
 	}
-	if fn == nil || fn.Code == nil || fn.Instance == nil || base < 0 || depth < 1 {
+	if fn == nil || fn.Code == nil || activeCode == nil || fn.Instance == nil || base < 0 || depth < 1 {
 		return 0, fuel, wasm.ErrInvalid
 	}
-	if uint64(depth) > maxFrames || uint64(base)+uint64(len(fn.Code.Slots)) > maxSlots {
+	if uint64(depth) > maxFrames || uint64(base)+uint64(len(activeCode.Slots)) > maxSlots {
 		return 0, fuel, wasm.ErrLimit
 	}
 	var module *Lease
@@ -324,46 +340,73 @@ func (e *Execution) runFrames(fn *state.Function, base, depth int, pc uint32, fu
 	}
 	e.allocationView = 0
 	if !e.metered && entries.allocationBatch != 0 {
-		return e.runAllocations(module, entries, fn, base, depth, pc, fuel, maxSlots, maxFrames)
+		return e.runAllocations(module, entries, fn, activeCode, rootCode, base, depth, pc, fuel, maxSlots, maxFrames)
 	}
-	return e.run(module, entries, fn, base, depth, pc, fuel, maxSlots, maxFrames)
+	return e.run(module, entries, fn, activeCode, rootCode, base, depth, pc, fuel, maxSlots, maxFrames)
 }
 
 // Only allocating entries need an unwind frame. It still covers every error
 // and panic after reservation, including binding and pre-entry cancellation.
-func (e *Execution) runAllocations(module *Lease, entries *functionEntries, fn *state.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
+func (e *Execution) runAllocations(module *Lease, entries *functionEntries, fn *state.Function, activeCode, rootCode *slots.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
 	var err error
 	e.allocationView, err = fn.Instance.Owner.PrepareNativeAllocations(entries.allocationBatch)
 	if err != nil {
 		return 0, fuel, err
 	}
 	defer fn.Instance.Owner.FinishNativeAllocations(fn.Instance.Types)
-	return e.run(module, entries, fn, base, depth, pc, fuel, maxSlots, maxFrames)
+	return e.run(module, entries, fn, activeCode, rootCode, base, depth, pc, fuel, maxSlots, maxFrames)
 }
 
-func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
-	entry := entries.ordinary
-	needsData := entries.directRuntimeData
+func selectNativeEntry(entries *functionEntries, activeCode *slots.Function, metered bool, base int, depth, maxSlots, maxFrames uint64) (entry uint32, needsData bool, globals []uint32, ok bool) {
+	if metered {
+		if activeCode != entries.function {
+			return 0, false, nil, false
+		}
+		return entries.metered, entries.meteredRuntimeData, entries.meteredGlobals, true
+	}
+	if entries.inlineCode != nil && activeCode == entries.inlineCode {
+		g := entries.globals
+		if len(entries.inlineGlobals) != 0 {
+			g = entries.inlineGlobals
+		}
+		return entries.expanded, entries.directRuntimeData || entries.usesRuntimeData, g, true
+	}
+	if activeCode == entries.ordinaryCode {
+		if entries.hasExpansion && entries.inlineCode == nil && depth <= maxFrames &&
+			uint64(entries.inlineFrames) <= maxFrames-depth &&
+			uint64(base)+uint64(len(activeCode.Slots))+uint64(entries.inlineSlots) <= maxSlots {
+			return entries.expanded, entries.directRuntimeData || entries.usesRuntimeData, entries.globals, true
+		}
+		return entries.ordinary, entries.directRuntimeData, entries.globals, true
+	}
+	return 0, false, nil, false
+}
+
+func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Function, activeCode, rootCode *slots.Function, base, depth int, pc uint32, fuel, maxSlots, maxFrames uint64) (uint32, uint64, error) {
+	entry, needsData, activeGlobals, ok := selectNativeEntry(entries, activeCode, e.metered, base, uint64(depth), maxSlots, maxFrames)
+	if !ok {
+		return 0, fuel, wasm.ErrInvalid
+	}
 	s := &e.entryState
 	s.Used, s.Depth, s.Function, s.Continuation = uint64(base)*16, uint64(depth), uint64(fn.Index), uint64(pc)
 	s.Fuel, s.Budget = fuel, 64
 	s.Payload[1], s.Payload[2], s.Payload[3] = 0, 0, 0
 	if e.metered {
-		entry = entries.metered
 		s.Payload[3] = 1
-	} else if entries.hasExpansion && uint64(depth) <= maxFrames &&
-		uint64(entries.inlineFrames) <= maxFrames-uint64(depth) &&
-		uint64(base)+uint64(len(fn.Code.Slots))+uint64(entries.inlineSlots) <= maxSlots {
-		entry = entries.expanded
-		needsData = needsData || entries.usesRuntimeData
 	}
 	if needsData {
 		var err error
-		binding := fn.Code
+		binding := activeCode
+		bindGlobals := activeGlobals
 		if module.linked {
 			binding = nil
+			if e.metered {
+				bindGlobals = entries.meteredGlobals
+			} else {
+				bindGlobals = entries.globals
+			}
 		}
-		s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, binding, entries.globals)
+		s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, binding, bindGlobals)
 		if err != nil {
 			return 0, fuel, err
 		}
@@ -410,7 +453,7 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 				return 0, s.Fuel, finishErr
 			}
 		}
-		if len(entries.globals) != 0 || len(e.scalarBindings) != 0 {
+		if len(activeGlobals) != 0 || len(entries.globals) != 0 || len(e.scalarBindings) != 0 {
 			e.flushRuntimeGlobals()
 		}
 		if err != nil {
@@ -427,28 +470,41 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			}
 		}
 		if module.linked && e.callEnabled {
-			if s.Used%16 != 0 || s.Used/16+uint64(len(fn.Code.Slots)) > uint64(len(e.values)) {
-				return 0, s.Fuel, wasm.ErrInvalid
-			}
-			base = int(s.Used / 16)
 			active, exists := module.function(fn)
 			if !exists {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
-			entry = active.ordinary
+			top := uint64(0)
+			if len(e.callWords) != 0 {
+				top = e.callWords[0]
+			}
 			if e.metered {
-				entry = active.metered
-			} else if active.hasExpansion && s.Depth <= maxFrames &&
-				uint64(active.inlineFrames) <= maxFrames-s.Depth &&
-				uint64(base)+uint64(len(fn.Code.Slots))+uint64(active.inlineSlots) <= maxSlots {
-				if active.usesRuntimeData && s.Payload[2] == 0 {
-					var err error
-					s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, nil, active.globals)
-					if err != nil {
-						return 0, s.Fuel, err
-					}
+				activeCode = active.function
+			} else if top > 0 {
+				activeCode = active.linkedCode
+			} else {
+				activeCode = rootCode
+			}
+			if s.Used%16 != 0 || s.Used/16+uint64(len(activeCode.Slots)) > uint64(len(e.values)) {
+				return 0, s.Fuel, wasm.ErrInvalid
+			}
+			base = int(s.Used / 16)
+			var activeNeedsData bool
+			var entryOK bool
+			entry, activeNeedsData, activeGlobals, entryOK = selectNativeEntry(active, activeCode, e.metered, base, s.Depth, maxSlots, maxFrames)
+			if !entryOK {
+				return 0, s.Fuel, wasm.ErrInvalid
+			}
+			if activeNeedsData && s.Payload[2] == 0 {
+				var err error
+				bindGlobals := active.globals
+				if e.metered {
+					bindGlobals = active.meteredGlobals
 				}
-				entry = active.expanded
+				s.Payload[2], err = e.bindRuntimeGlobals(fn.Instance, nil, bindGlobals)
+				if err != nil {
+					return 0, s.Fuel, err
+				}
 			}
 		}
 		switch exit {
@@ -456,11 +512,11 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			s.Budget = 64
 			continue
 		case native.Move:
-			if s.Payload[0] >= uint64(len(fn.Code.Edges)) {
+			if s.Payload[0] >= uint64(len(activeCode.Edges)) {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
-			edge := fn.Code.Edges[s.Payload[0]]
-			for i, move := range fn.Code.Moves[edge.Start : edge.Start+edge.Count] {
+			edge := activeCode.Edges[s.Payload[0]]
+			for i, move := range activeCode.Moves[edge.Start : edge.Start+edge.Count] {
 				if i%256 == 0 {
 					if err := e.ctx.Err(); err != nil {
 						return 0, s.Fuel, err
@@ -475,14 +531,14 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			return 0, s.Fuel, &wasm.Error{Kind: wasm.ErrLimit, Offset: s.Source, Detail: "execution fuel"}
 		case native.Return, native.Call, native.GrowMemory, native.RuntimeHelper:
 			pc := s.Payload[0]
-			if pc >= uint64(len(fn.Code.Code)) {
+			if pc >= uint64(len(activeCode.Code)) {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
-			op := fn.Code.Code[pc].Op
+			op := activeCode.Code[pc].Op
 			// Reject mismatched exits instead of interpreting arbitrary code.
 			valid := exit == native.Return && op == slots.ControlBase+uint32(ir.Return) ||
 				exit == native.Call && (op >= 0x10 && op <= 0x15) || exit == native.GrowMemory && op == 0x40 ||
-				exit == native.RuntimeHelper && (op >= 0xe0 && op <= 0xe6 || op>>16 == 0xfe || sharedMemoryBoundary(fn, fn.Code.Code[pc]) || op == 8 || op == 10 || op >= 0x23 && op <= 0x26 || op == 0xd2 || op == 0xd3 || op>>16 == 0xfb || op == slots.ControlBase+uint32(ir.IfCast) || op >= 0xfc0008 && op <= 0xfc0011 || op>>16 == 0xfd)
+				exit == native.RuntimeHelper && (op >= 0xe0 && op <= 0xe6 || op>>16 == 0xfe || sharedMemoryBoundary(fn, activeCode, activeCode.Code[pc]) || op == 8 || op == 10 || op >= 0x23 && op <= 0x26 || op == 0xd2 || op == 0xd3 || op>>16 == 0xfb || op == slots.ControlBase+uint32(ir.IfCast) || op >= 0xfc0008 && op <= 0xfc0011 || op>>16 == 0xfd)
 			if !valid {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
@@ -503,7 +559,7 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 				}
 			}
 			if exit == native.GrowMemory && op == 0x40 && !e.metered && e.allocationView == 0 && instance.Owner != nil {
-				code := fn.Code
+				code := activeCode
 				site := &code.Code[pc]
 				if uint64(site.Extra) < uint64(len(instance.Memories)) {
 					mem := instance.Memories[site.Extra]
@@ -518,16 +574,20 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 						values[site.Dst] = value.Value{Lo: result}
 					}
 					if ok && delta != 0 && s.Payload[2] != 0 {
-						binding := fn.Code
-						activeGlobals := entries.globals
+						binding := activeCode
+						bindGlobals := activeGlobals
 						if module.linked {
 							binding = nil
 							if active, exists := module.function(fn); exists {
-								activeGlobals = active.globals
+								if e.metered {
+									bindGlobals = active.meteredGlobals
+								} else {
+									bindGlobals = active.globals
+								}
 							}
 						}
 						var bindErr error
-						s.Payload[2], bindErr = e.bindRuntimeGlobals(instance, binding, activeGlobals)
+						s.Payload[2], bindErr = e.bindRuntimeGlobals(instance, binding, bindGlobals)
 						if bindErr != nil {
 							return 0, s.Fuel, bindErr
 						}
@@ -540,7 +600,7 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			// in the current native frame without a public Caller or a frame
 			// transfer to execute. The next entry still tests cancellation.
 			if exit == native.Call && op == 0x10 && module.linked && e.callEnabled && !e.metered && e.allocationView == 0 {
-				code := fn.Code
+				code := activeCode
 				site := &code.Code[pc]
 				index, _ := code.SourceIndices(site.Source)
 				if callee, ok := instance.Owner.Function(instance.Functions[index]); ok {
@@ -562,14 +622,14 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 	}
 }
 
-func sharedMemoryBoundary(fn *state.Function, in slots.Instruction) bool {
+func sharedMemoryBoundary(fn *state.Function, code *slots.Function, in slots.Instruction) bool {
 	op := in.Op
 	memoryAccess := op >= 0x28 && op <= 0x40 || op>>16 == 0xfd && (op&0xffff <= 11 || op&0xffff >= 84 && op&0xffff <= 93)
 	if !memoryAccess {
 		return false
 	}
 	var scratch ir.Source
-	source := fn.Code.ReadSource(in.Source, &scratch).Wasm
+	source := code.ReadSource(in.Source, &scratch).Wasm
 	index := source.Memory
 	if op == 0x3f || op == 0x40 {
 		index = source.A
