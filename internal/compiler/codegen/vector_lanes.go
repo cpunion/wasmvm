@@ -124,7 +124,7 @@ func (e *functionEmitter) vectorSplatBits(d byte, size uint32) {
 
 func (e *functionEmitter) vectorLaneInstruction(in slots.Instruction) {
 	size, replace, signed := vectorLane(in.Op & 0xffff)
-	lane := uint32(e.f.Sources[in.Source].Wasm.Lane)
+	lane := uint32(e.f.SourceLane(in.Source))
 	l := e.vectorOperand(in.A, 0)
 	if !replace {
 		if e.a.arch == "arm64" && e.unmetered {

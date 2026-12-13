@@ -11,8 +11,9 @@ import (
 // all other targets, nulls and bounds failures use the ordinary checked call.
 func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bool) {
 	in := e.f.Code[pc]
-	source := e.f.Sources[in.Source]
-	offset, valid := nativeabi.TablePairOffset(config.FunctionCount, source.Wasm.B)
+	sigIdx, tableIdx := e.f.SourceIndices(in.Source)
+	outputs := e.f.SourceOutputTypes(in.Source)
+	offset, valid := nativeabi.TablePairOffset(config.FunctionCount, tableIdx)
 	if !e.unmetered || in.Count == 0 || config.FunctionCount == 0 || !valid {
 		return pc, 0, false
 	}
@@ -25,16 +26,16 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 	}
 	var candidates []candidate
 	end, needed, frames := pc, uint32(0), uint32(0)
-	for _, index := range config.IndirectCallees[source.Wasm.A] {
+	for _, index := range config.IndirectCallees[sigIdx] {
 		if len(candidates) == 4 {
 			break
 		}
 		callee := config.DirectCallees[index]
-		if index >= config.FunctionCount || callee == nil || len(callee.Signature.Results) != len(source.Outputs) {
+		if index >= config.FunctionCount || callee == nil || len(callee.Signature.Results) != len(outputs) {
 			continue
 		}
 		matching := true
-		for i, typ := range source.Outputs {
+		for i, typ := range outputs {
 			matching = matching && callee.Signature.Results[i] == typ
 		}
 		if !matching {
@@ -108,11 +109,11 @@ func (e *functionEmitter) inlineIndirect(pc int, config Config) (int, uint32, bo
 	if linkedFallback {
 		e.a.mark(fallback)
 		if !e.linkedIndirect(pc, config) {
-			e.contextConst(nativeabi.SourceOffset, uint64(source.Wasm.Offset))
+			e.contextConst(nativeabi.SourceOffset, e.f.SourceOffset(in.Source))
 			e.leave(nativeabi.Call, uint64(pc), uint64(pc+1))
 		}
 	} else {
-		e.callExits = append(e.callExits, nativeCallExit{fallback, pc, uint64(source.Wasm.Offset), e.currentRegisterPlan()})
+		e.callExits = append(e.callExits, nativeCallExit{fallback, pc, e.f.SourceOffset(in.Source), e.currentRegisterPlan()})
 	}
 	e.a.mark(done)
 	return end, needed, true

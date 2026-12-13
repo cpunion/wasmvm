@@ -55,7 +55,7 @@ func (e *functionEmitter) planLoopFrameCopies(v *loopValues, r memoryRegion, wor
 		valid := true
 		for _, index := range versions[1:] {
 			in := e.f.Code[v.versions[index].first/2]
-			local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(in.Source))
 			valid = valid && (in.Op == 0x20 && in.Dst == s || (in.Op == 0x21 || in.Op == 0x22) && (local == s || in.Dst == s))
 		}
 		if valid {

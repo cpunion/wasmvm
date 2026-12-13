@@ -10,7 +10,7 @@ func (e *functionEmitter) forwardHeapStoreLoad(start int) (int, bool) {
 		return 0, false
 	}
 	store := e.f.Code[start]
-	if store.Op>>16 != 0xfb || store.Op != e.f.Sources[store.Source].Wasm.Op {
+	if store.Op>>16 != 0xfb || store.Op != e.f.SourceOp(store.Source) {
 		return 0, false
 	}
 	a, ok := e.heapAccesses[store.Source]
@@ -20,11 +20,11 @@ func (e *functionEmitter) forwardHeapStoreLoad(start int) (int, bool) {
 	end := start + 1
 	for ; end < e.codeLimit() && end-start <= 4 && end/256 == start/256; end++ {
 		in := e.f.Code[end]
-		if in.Op == 1 || in.Op == 0x1a || in.Op == 0x20 && in.Dst == slots.Slot(e.f.Sources[in.Source].Wasm.A) {
+		if in.Op == 1 || in.Op == 0x1a || in.Op == 0x20 && in.Dst == slots.Slot(e.f.SourceA(in.Source)) {
 			continue
 		}
 		b, ok := e.heapAccesses[in.Source]
-		if !ok || b.store || b.length || in.Op>>16 != 0xfb || in.Op != e.f.Sources[in.Source].Wasm.Op || b.cacheClass != a.cacheClass || b.array != a.array || b.offset != a.offset || b.width != a.width || in.A != store.A || a.array && in.B != store.B {
+		if !ok || b.store || b.length || in.Op>>16 != 0xfb || in.Op != e.f.SourceOp(in.Source) || b.cacheClass != a.cacheClass || b.array != a.array || b.offset != a.offset || b.width != a.width || in.A != store.A || a.array && in.B != store.B {
 			return 0, false
 		}
 		value := store.B

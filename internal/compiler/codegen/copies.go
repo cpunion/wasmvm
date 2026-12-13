@@ -15,7 +15,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	for ; pc < e.codeLimit() && pc-start <= 8 && pc/256 == start/256; pc++ {
 		in := e.f.Code[pc]
 		if in.Op == 0x20 {
-			local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(in.Source))
 			for dst, source := range aliases {
 				if source == in.Dst {
 					delete(aliases, dst)
@@ -61,7 +61,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 		next := e.f.Code[pc+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original.Dst && !(in.Op >= 0xfd0054 && in.Op <= 0xfd0057) {
 			candidate := in
-			candidate.Dst = slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			candidate.Dst = slots.Slot(e.f.SourceA(next.Source))
 			if e.canRegisterScalar(candidate, pc) {
 				in, end = candidate, pc+1
 			}
@@ -92,7 +92,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 				(copy.Dst == in.Dst || copy.Dst == original.Dst || e.isDeadTemp(start+offset, copy.Dst, reads) || e.overwrittenBeforeExit(end+1, copy.Dst)) {
 				continue
 			}
-			e.move(copy.Dst, slots.Slot(e.f.Sources[copy.Source].Wasm.A))
+			e.move(copy.Dst, slots.Slot(e.f.SourceA(copy.Source)))
 		} else {
 			e.literal(copy)
 		}
@@ -104,7 +104,7 @@ func (e *functionEmitter) combineScalarCopies(start int) (int, bool) {
 	}
 	skip := end == pc && e.canSkipCompareResult(pc, in.Dst)
 	e.skipCompareResult, e.skipCompareSlot = skip, in.Dst
-	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.frameImmediate(in.Op, in.Dst, in.A, e.f.Sources[previous.Source].Wasm.Bits) || e.pooledVector(in, previous)) {
+	if deferConstant && (e.registerImmediate(in.Op, in.Dst, in.A, e.f.SourceBits(previous.Source)) || e.frameImmediate(in.Op, in.Dst, in.A, e.f.SourceBits(previous.Source)) || e.pooledVector(in, previous)) {
 		e.skipCompareResult = false
 		if previous.Dst != in.Dst && previous.Dst != original.Dst && (end == pc || e.f.Code[end].Dst != previous.Dst) && !e.isDeadTemp(pc-1, previous.Dst, 1) && !e.overwrittenBeforeExit(end+1, previous.Dst) {
 			e.literal(previous)
@@ -159,7 +159,7 @@ func (e *functionEmitter) registerScalar(in slots.Instruction, pc int) {
 	if nativeVectorOpcode(in.Op) {
 		e.vectorInstruction(in)
 	} else if isMemoryAccess(in.Op) {
-		e.memoryAt(in, e.provenPCs[pc], e.f.Sources[in.Source].Wasm.MemoryOffset(), e.memoryOperands[pc])
+		e.memoryAt(in, e.provenPCs[pc], e.f.SourceMemoryOffset(in.Source), e.memoryOperands[pc])
 	} else if isInteger(in.Op) {
 		e.integer(in)
 	} else if isFloat(in.Op) {
@@ -179,7 +179,7 @@ func (e *functionEmitter) forwardScalarResult(pc int) bool {
 	if (next.Op != 0x21 && next.Op != 0x22) || next.A != in.Dst {
 		return false
 	}
-	dst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+	dst := slots.Slot(e.f.SourceA(next.Source))
 	if dst == in.Dst {
 		return false
 	}

@@ -26,7 +26,7 @@ func (e *functionEmitter) vectorLegalizationConstants(in slots.Instruction) [][2
 	switch in.Op {
 	case 0xfd000d:
 		var values [][2]uint64
-		lanes := e.f.Sources[in.Source].Wasm.Vector
+		lanes := e.f.SourceVector(in.Source)
 		for source := byte(0); source < 2; source++ {
 			var mask [16]byte
 			used := false

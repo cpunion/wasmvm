@@ -34,11 +34,11 @@ func (e *functionEmitter) linkedIndirect(pc int, config Config) bool {
 		return false
 	}
 	in := e.f.Code[pc]
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if uint64(source.A) >= uint64(len(config.LinkedTypeLabels)) || in.Count == 0 {
 		return false
 	}
-	resultsCount := len(e.f.Sources[in.Source].Outputs)
+	resultsCount := e.f.SourceOutputs(in.Source)
 	if uint64(in.Extra)+uint64(in.Count)+uint64(resultsCount) > uint64(len(e.f.Args)) {
 		return false
 	}
@@ -231,6 +231,48 @@ func LinkedDispatchTable(arch string, config Config) ([]byte, []CallRelocation, 
 		relocations = append(relocations, CallRelocation{uint32(position), call.target})
 	}
 	return code, relocations, nil
+}
+
+// LinkDispatchChunks resolves compiler-owned forward table addresses across
+// fixed-size code chunks (each full chunk of size 1<<chunkShift).
+func LinkDispatchChunks(arch string, chunks [][]byte, chunkShift uint, totalLen uint64, sites []uint32, target uint32) error {
+	for _, site := range sites {
+		pos := uint64(site)
+		if target <= site || uint64(target) >= totalLen {
+			return wasm.ErrInvalid
+		}
+		switch arch {
+		case "amd64":
+			if pos+7 > totalLen || chunkByte(chunks, chunkShift, pos) != 0x48 || chunkByte(chunks, chunkShift, pos+1) != 0x8d || chunkByte(chunks, chunkShift, pos+2) != 0x0d {
+				return wasm.ErrInvalid
+			}
+			if int64(target)-int64(site)-7 > math.MaxInt32 {
+				return wasm.ErrLimit
+			}
+		case "arm64":
+			if site%4 != 0 || target%4 != 0 || pos+16 > totalLen {
+				return wasm.ErrInvalid
+			}
+			for i, word := range []uint32{0x1000000a, 0x5280000e, 0x72a0000e, 0x8b0e014a} {
+				if chunkUint32(chunks, chunkShift, pos+uint64(i*4)) != word {
+					return wasm.ErrInvalid
+				}
+			}
+		default:
+			return wasm.ErrUnsupported
+		}
+	}
+	for _, site := range sites {
+		pos := uint64(site)
+		delta := target - site
+		if arch == "amd64" {
+			chunkPutUint32(chunks, chunkShift, pos+3, delta-7)
+		} else {
+			chunkPutUint32(chunks, chunkShift, pos+4, 0x5280000e|(delta&0xffff)<<5)
+			chunkPutUint32(chunks, chunkShift, pos+8, 0x72a0000e|(delta>>16)<<5)
+		}
+	}
+	return nil
 }
 
 // LinkDispatch resolves only compiler-owned forward table addresses. Validate

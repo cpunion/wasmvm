@@ -37,6 +37,20 @@ func CPUFeatures() uint32 { return x86CPUFeatures() }
 func publish(code []byte) unsafe.Pointer {
 	return C.wasmvm_publish(unsafe.Pointer(&code[0]), C.size_t(len(code)))
 }
+func publishBegin(total uint64) unsafe.Pointer {
+	return C.wasmvm_publish_begin(C.size_t(total))
+}
+func publishWrite(p unsafe.Pointer, offset uint64, chunk []byte) {
+	if len(chunk) != 0 {
+		C.wasmvm_publish_write(p, C.size_t(offset), unsafe.Pointer(&chunk[0]), C.size_t(len(chunk)))
+	}
+}
+func publishFinish(p unsafe.Pointer, total uint64) bool {
+	return C.wasmvm_publish_finish(p, C.size_t(total)) != 0
+}
+func publishAbort(p unsafe.Pointer, total uint64) {
+	C.wasmvm_publish_abort(p, C.size_t(total))
+}
 func unpublish(p unsafe.Pointer, n uint64) { C.wasmvm_unpublish(p, C.size_t(n)) }
 func guardPagesSupported() bool            { return C.wasmvm_guard_pages_supported() != 0 }
 func trapTableCreate(base unsafe.Pointer, size uint64, sites []TrapSite) unsafe.Pointer {

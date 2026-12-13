@@ -78,7 +78,7 @@ func (e *functionEmitter) conversion(in slots.Instruction) {
 	if e.a.arch != "arm64" || !cached {
 		target, cached = e.operandRegister(0), false
 	}
-	e.truncateFloat(floatWide, integerWide, unsigned, saturating, e.f.Sources[in.Source].Wasm.Offset, target, sourceRegister)
+	e.truncateFloat(floatWide, integerWide, unsigned, saturating, e.f.SourceOffset(in.Source), target, sourceRegister)
 	if !cached {
 		e.slotStore(in.Dst, 0, false)
 	}

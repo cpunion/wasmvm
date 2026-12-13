@@ -211,7 +211,7 @@ func (e *functionEmitter) integer(in slots.Instruction) {
 		return
 	}
 	if op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82 {
-		e.contextConst(nativeabi.SourceOffset, uint64(e.f.Sources[in.Source].Wasm.Offset))
+		e.contextConst(nativeabi.SourceOffset, uint64(e.f.SourceOffset(in.Source)))
 	}
 	e.slotLoad(in.A, 0, false, wide)
 	if in.B != slots.NoSlot {
@@ -219,7 +219,7 @@ func (e *functionEmitter) integer(in slots.Instruction) {
 	}
 	zero, overflow := e.zero, e.overflow
 	if e.allocationPlans != nil && (op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82) {
-		source := uint64(e.f.Sources[in.Source].Wasm.Offset)
+		source := uint64(e.f.SourceOffset(in.Source))
 		zero = e.trapExit(wasm.TrapIntegerDivideByZero, source)
 		overflow = e.trapExit(wasm.TrapIntegerOverflow, source)
 	}
@@ -619,7 +619,7 @@ func (e *functionEmitter) header(bytes uint64, instructions int) {
 	e.branch(e.bad, "hs")
 }
 
-func (e *functionEmitter) boundary(pc uint32, src ir.Source, control bool) {
+func (e *functionEmitter) boundary(pc uint32, source uint32, control bool) {
 	a := e.a
 	ready := a.label()
 	e.contextLoad(0, nativeabi.BudgetOffset)
@@ -632,14 +632,14 @@ func (e *functionEmitter) boundary(pc uint32, src ir.Source, control bool) {
 	if control {
 		e.interrupt(pc)
 	}
-	if src.Fuel() == 0 {
+	if e.f.SourceFuel(source) == 0 {
 		return
 	}
 	done, charged := a.label(), a.label()
 	e.contextLoad(0, nativeabi.PayloadOffset+24)
 	e.test(true)
 	e.branch(done, "eq")
-	e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+	e.contextConst(nativeabi.SourceOffset, e.f.SourceOffset(source))
 	e.contextLoad(0, nativeabi.FuelOffset)
 	e.test(true)
 	e.branch(charged, "ne")
@@ -892,15 +892,15 @@ func (e *functionEmitter) emitPollExits() {
 }
 
 func (e *functionEmitter) literal(in slots.Instruction) {
-	src := e.f.Sources[in.Source]
 	op := in.Op
-	lo, hi := src.Wasm.Bits, uint64(0)
-	if op == 0xd0 {
-		lo = 0
+	lo, hi := uint64(0), uint64(0)
+	if op != 0xd0 && op != 0xfd000c {
+		lo = e.f.SourceBits(in.Source)
 	}
 	if op == 0xfd000c {
-		lo = binary.LittleEndian.Uint64(src.Wasm.Vector[:8])
-		hi = binary.LittleEndian.Uint64(src.Wasm.Vector[8:])
+		vec := e.f.SourceVector(in.Source)
+		lo = binary.LittleEndian.Uint64(vec[:8])
+		hi = binary.LittleEndian.Uint64(vec[8:])
 		if r, ok := e.vectorConstants[[2]uint64{lo, hi}]; ok {
 			e.vectorStore(in.Dst, r)
 		} else {
@@ -976,7 +976,7 @@ type nativeTrapExit struct {
 
 func (e *functionEmitter) isGuardedMemoryAccess(in slots.Instruction) bool {
 	return e.guardedMemory && isMemoryAccess(in.Op) && e.f.Slots[in.A] != wasm.I64 &&
-		e.f.Sources[in.Source].Wasm.MemoryOffset() <= nativeabi.GuardedMemoryMaxOffset
+		e.f.SourceMemoryOffset(in.Source) <= nativeabi.GuardedMemoryMaxOffset
 }
 
 // computeResumablePCs marks every PC that can legally be entered via branches,
@@ -1091,7 +1091,7 @@ func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 				activeRegs = e.registers
 			}
 		}
-		if in.Op == 0x20 && in.Dst == slots.Slot(e.f.Sources[in.Source].Wasm.A) {
+		if in.Op == 0x20 && in.Dst == slots.Slot(e.f.SourceA(in.Source)) {
 			continue
 		}
 		if isMemoryAccess(in.Op) && in.A != slots.NoSlot {
@@ -1127,7 +1127,7 @@ func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 		checkRead(in.B)
 		checkRead(in.C)
 		if in.Op == 0x20 {
-			checkRead(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+			checkRead(slots.Slot(e.f.SourceA(in.Source)))
 		}
 		markWrite := func(s slots.Slot) {
 			if s != slots.NoSlot {
@@ -1141,7 +1141,7 @@ func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 		}
 		markWrite(in.Dst)
 		if in.Op == 0x21 || in.Op == 0x22 {
-			markWrite(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+			markWrite(slots.Slot(e.f.SourceA(in.Source)))
 		}
 	}
 	return omit

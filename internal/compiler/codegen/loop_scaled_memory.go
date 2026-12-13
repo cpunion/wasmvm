@@ -21,7 +21,7 @@ func (e *functionEmitter) planLoopScaledMemory(start int, r memoryRegion) *loopS
 	}
 	get, literal, mask := e.f.Code[start], e.f.Code[start+1], e.f.Code[start+2]
 	factor, product, load := e.f.Code[start+3], e.f.Code[start+4], e.f.Code[start+5]
-	input := slots.Slot(e.f.Sources[get.Source].Wasm.A)
+	input := slots.Slot(e.f.SourceA(get.Source))
 	if get.Op != 0x20 || get.Dst != input || input >= slots.Slot(e.f.LocalCount) || e.f.Slots[input] != wasm.I32 ||
 		literal.Op != 0x41 || mask.Op != 0x71 || mask.A != input || mask.B != literal.Dst || mask.Dst != literal.Dst ||
 		factor.Op != 0x41 || product.A != mask.Dst || product.B != factor.Dst || product.Dst != mask.Dst ||
@@ -29,13 +29,13 @@ func (e *functionEmitter) planLoopScaledMemory(start int, r memoryRegion) *loopS
 		load.Op < 0x28 || load.Op > 0x35 || load.A != product.Dst || load.Dst != factor.Dst || !r.proven[start+5] {
 		return nil
 	}
-	n := uint32(e.f.Sources[literal.Source].Wasm.Bits)
+	n := uint32(e.f.SourceBits(literal.Source))
 	scale := r.scales[start+4]
 	maxOffset := uint64(0x7fffffff)
 	if e.a.arch == "arm64" {
 		maxOffset = 4095
 	}
-	if n == 0 || n == 0xffffffff || n&(n+1) != 0 || scale == 0 || e.f.Sources[load.Source].Wasm.MemoryOffset() > maxOffset {
+	if n == 0 || n == 0xffffffff || n&(n+1) != 0 || scale == 0 || e.f.SourceMemoryOffset(load.Source) > maxOffset {
 		return nil
 	}
 	maxReg := byte(16)

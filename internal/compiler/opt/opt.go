@@ -4,10 +4,15 @@
 package opt
 
 import (
+	"errors"
+
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
+
+var errFoundStackSwitching = errors.New("found stack switching")
 
 // Limits bounds optimizer work, inlining growth, and cross-block hoisting.
 type Limits struct {
@@ -77,14 +82,33 @@ func HasStackSwitching(f *ir.Function) bool {
 // ModuleHasStackSwitching reports whether any function body in def uses
 // stack-switching opcodes (0xe0..0xe6).
 func ModuleHasStackSwitching(def *module.Module) bool {
-	if def == nil {
+	return ModuleHasStackSwitchingWithFeatures(def, wasm.StackSwitching)
+}
+
+// ModuleHasStackSwitchingWithFeatures skips scanning when StackSwitching is
+// disabled and streams RawBody functions with zero []module.Instr allocation.
+func ModuleHasStackSwitchingWithFeatures(def *module.Module, features wasm.Features) bool {
+	if def == nil || features&wasm.StackSwitching == 0 {
 		return false
 	}
 	for i := range def.Functions {
-		for _, in := range def.Functions[i].Body {
-			if in.Op >= 0xe0 && in.Op <= 0xe6 {
-				return true
+		f := &def.Functions[i]
+		if len(f.Body) != 0 || len(f.RawBody) == 0 {
+			for _, in := range f.Body {
+				if in.Op >= 0xe0 && in.Op <= 0xe6 {
+					return true
+				}
 			}
+			continue
+		}
+		err := decode.DecodeBodyStream(def, f, features, func(_ int, in module.Instr) error {
+			if in.Op >= 0xe0 && in.Op <= 0xe6 {
+				return errFoundStackSwitching
+			}
+			return nil
+		})
+		if err != nil {
+			return true
 		}
 	}
 	return false

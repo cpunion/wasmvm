@@ -105,7 +105,7 @@ func (e *Execution) linkedFrameCode(module *Lease, fn *state.Function) (*slots.F
 	if module == nil {
 		return fn.Code, fn != nil && fn.Code != nil
 	}
-	entries, ok := module.function(fn)
+	entries, _, ok := module.function(fn)
 	if !ok {
 		return nil, false
 	}

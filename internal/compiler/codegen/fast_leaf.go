@@ -90,10 +90,10 @@ func CanFastLeaf(arch string, f *slots.Function, config Config) bool {
 		if !plainOpcode(op) {
 			return false
 		}
-		if isMemoryAccess(op) && f.Sources[in.Source].Wasm.Memory != 0 {
+		if isMemoryAccess(op) && f.SourceMemory(in.Source) != 0 {
 			return false
 		}
-		if op == 0x3f && f.Sources[in.Source].Wasm.A != 0 {
+		if op == 0x3f && f.SourceA(in.Source) != 0 {
 			return false
 		}
 	}
@@ -561,7 +561,7 @@ func (e *functionEmitter) linkedFastLeafCall(pc int, callee *slots.Function) boo
 	callerPlan := e.currentRegisterPlan()
 	e.spillCallerSavedBeforeFastLeaf(pc, dests)
 	e.emitFastLeafArgs(args)
-	target := e.f.Sources[in.Source].Wasm.A
+	target := e.f.SourceA(in.Source)
 	jump := e.a.label()
 	e.a.mark(jump)
 	e.a.fixups = append(e.a.fixups, relocation{position: len(e.a.code), label: e.start})
@@ -584,14 +584,14 @@ func (e *functionEmitter) linkedFastLeafIndirect(pc int, config Config) bool {
 		return false
 	}
 	in := e.f.Code[pc]
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if uint64(source.A) >= uint64(len(config.FastLeafIndirectSigs)) || !config.FastLeafIndirectSigs[source.A] {
 		return false
 	}
 	if in.Count == 0 || in.Count-1 > 8 {
 		return false
 	}
-	resultsCount := len(e.f.Sources[in.Source].Outputs)
+	resultsCount := e.f.SourceOutputs(in.Source)
 	if resultsCount > 1 || uint64(in.Extra)+uint64(in.Count)+uint64(resultsCount) > uint64(len(e.f.Args)) {
 		return false
 	}

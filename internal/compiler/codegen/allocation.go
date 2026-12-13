@@ -149,7 +149,7 @@ func collectSlotPriorities(f *slots.Function, regions map[int]memoryRegion, freq
 			in.A = address.local
 		}
 		if in.Op >= 0x20 && in.Op <= 0x22 {
-			local := slots.Slot(f.Sources[in.Source].Wasm.A)
+			local := slots.Slot(f.SourceA(in.Source))
 			if in.Op == 0x20 {
 				move(in.Dst, local, w)
 			} else {
@@ -170,7 +170,7 @@ func collectSlotPriorities(f *slots.Function, regions map[int]memoryRegion, freq
 		if in.Op >= 0x10 && in.Op <= 0x15 || in.Op == slots.ControlBase+uint32(ir.Return) || module.IsWideArithmetic(in.Op) {
 			count := uint64(in.Count)
 			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || module.IsWideArithmetic(in.Op) {
-				count += uint64(len(f.Sources[in.Source].Outputs))
+				count += uint64(f.SourceOutputs(in.Source))
 			}
 			if count <= work {
 				work -= count
@@ -229,7 +229,7 @@ func (e *functionEmitter) nonInlinedCallPCs() []int {
 			continue
 		}
 		if in.Op == 0x10 && e.config.DirectCallees != nil {
-			if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
+			if callee := e.config.DirectCallees[e.f.SourceA(in.Source)]; callee != nil &&
 				(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
 				continue
 			}
@@ -276,12 +276,12 @@ func (e *functionEmitter) slotsCrossingCalls() []bool {
 		touch(in.C, pc)
 		touch(in.Dst, pc)
 		if in.Op >= 0x20 && in.Op <= 0x22 {
-			touch(slots.Slot(e.f.Sources[in.Source].Wasm.A), pc)
+			touch(slots.Slot(e.f.SourceA(in.Source)), pc)
 		}
 		if in.Op == 8 || in.Op == 10 || in.Op >= 0x10 && in.Op <= 0x15 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || in.Op == slots.ControlBase+uint32(ir.Return) || module.IsWideArithmetic(in.Op) {
 			count := uint64(in.Count)
 			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || module.IsWideArithmetic(in.Op) {
-				count += uint64(len(e.f.Sources[in.Source].Outputs))
+				count += uint64(e.f.SourceOutputs(in.Source))
 			}
 			if uint64(in.Extra)+count <= uint64(len(e.f.Args)) {
 				for _, s := range e.f.Args[in.Extra : in.Extra+uint32(count)] {

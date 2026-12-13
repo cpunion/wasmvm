@@ -27,7 +27,7 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 	if pc+3 < e.codeLimit() && pc/256 == (pc+3)/256 {
 		next := e.f.Code[pc+3]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == shift.Dst {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.registers[local]; ok {
 				dstSlot, end = local, pc+3
 			}
@@ -46,7 +46,7 @@ func (e *functionEmitter) logicalShift(pc int, in slots.Instruction) (int, bool)
 	if wide {
 		width = 64
 	}
-	count := uint32(e.f.Sources[constant.Source].Wasm.Bits) & (width - 1)
+	count := uint32(e.f.SourceBits(constant.Source)) & (width - 1)
 	deadConst := constant.Dst == dstSlot || constant.Dst == shift.Dst || (end == pc+3 && constant.Dst == e.f.Code[end].Dst) || e.isDeadTemp(pc+1, constant.Dst, 1) || e.overwrittenBeforeExit(end+1, constant.Dst)
 	if e.a.arch == "amd64" {
 		e.registerInteger(in.Op, dstSlot, in.A, in.B)

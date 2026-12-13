@@ -24,6 +24,28 @@ type FunctionInfo struct{ MaxStack, MaxControl uint32 }
 func (m *Module) ConstantStack() uint32              { return m.types.constantStack }
 func (m *Module) TypeLabels() []uint32               { return m.types.typeLabels }
 func (m *Module) TypeHierarchy() *wasm.TypeHierarchy { return &m.types.registry.Hierarchy }
+func (m *Module) Features() wasm.Features            { return m.types.features }
+
+// TrimAfterLowering drops validation tables only needed during function
+// validation and IR lowering, keeping Definition, ConstantStack, TypeLabels,
+// and TypeHierarchy intact for native compilation and instantiation.
+func (m *Module) TrimAfterLowering() {
+	if m == nil {
+		return
+	}
+	m.functions = nil
+	m.types.tags = nil
+	m.types.funcs = nil
+	m.types.funcTypeIndices = nil
+	m.types.funcExact = nil
+	m.types.tables = nil
+	m.types.memories = nil
+	m.types.globals = nil
+	m.types.refs = nil
+	if m.definition != nil {
+		m.definition.Custom = nil
+	}
+}
 
 func (m *Module) Definition() *module.Module { return m.definition }
 func (m *Module) FunctionInfo(index uint32) (FunctionInfo, bool) {

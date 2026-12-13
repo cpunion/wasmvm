@@ -31,7 +31,7 @@ func (e *functionEmitter) immediateRegisterCosts(weights, frequencies []uint64, 
 		if in.B != literal.Dst || in.A == literal.Dst {
 			continue
 		}
-		bits := e.f.Sources[literal.Source].Wasm.Bits
+		bits := e.f.SourceBits(literal.Source)
 		if e.a.arch == "arm64" {
 			var encodable bool
 			if in.Op >= 0x46 && in.Op <= 0x5a && in.Op != 0x50 {

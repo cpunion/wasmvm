@@ -9,7 +9,7 @@ import (
 )
 
 func referenceCell(f *slots.Function, in slots.Instruction, config Config) (uint32, bool) {
-	index := f.Sources[in.Source].Wasm.A
+	index := f.SourceA(in.Source)
 	if in.Op == 0xd2 {
 		offset := uint64(index) * 8
 		return uint32(offset), index < config.FunctionCount && offset <= math.MaxInt32 && in.Dst != slots.NoSlot && f.Slots[in.Dst] == wasm.FuncRef
@@ -53,7 +53,7 @@ func (e *functionEmitter) referenceInstruction(in slots.Instruction, config Conf
 		}
 		e.slotLoad(in.A, 0, false, e.f.Slots[in.A] == wasm.I64)
 		e.runtimeCompare(offset)
-		e.branch(e.trapExit(wasm.TrapTableBounds, e.f.Sources[in.Source].Wasm.Offset), "hs")
+		e.branch(e.trapExit(wasm.TrapTableBounds, e.f.SourceOffset(in.Source)), "hs")
 		base := e.runtimeBase(offset + 8)
 		if in.Op == 0x26 {
 			e.slotLoad(in.B, 1, false, true)
@@ -86,7 +86,7 @@ func (e *functionEmitter) registerTable(in slots.Instruction, offset uint32) {
 	if _, cached := e.runtimeRegisters[offset]; !cached {
 		e.contextLoad(2, nativeabi.RuntimeDataOffset)
 	}
-	trap := e.trapExit(wasm.TrapTableBounds, e.f.Sources[in.Source].Wasm.Offset)
+	trap := e.trapExit(wasm.TrapTableBounds, e.f.SourceOffset(in.Source))
 	if e.a.arch == "arm64" {
 		length, cached := e.runtimeRegisters[offset]
 		if !cached {

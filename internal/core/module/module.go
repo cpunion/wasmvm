@@ -111,7 +111,20 @@ type Function struct {
 	Locals     []Local
 	LocalCount uint32
 	Body       Expr
+	RawBody    []byte // encoded instruction bytes (after locals) in indexed decode mode
+	RawOffset  uint64 // original byte offset of RawBody[0]
+	BodyCount  uint32 // decoded instruction count when Body is deferred in RawBody
 }
+
+func (f *Function) HasBody() bool { return len(f.Body) != 0 || len(f.RawBody) != 0 }
+
+func (f *Function) InstrCount() int {
+	if len(f.Body) != 0 {
+		return len(f.Body)
+	}
+	return int(f.BodyCount)
+}
+
 type Global struct {
 	Type GlobalType
 	Init Expr

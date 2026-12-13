@@ -115,7 +115,7 @@ func (e *functionEmitter) prepareHeapAccesses(config Config) {
 		a := heapAccess{array: op >= 0xfb000b, length: op == 0xfb000f, store: op == 0xfb0005 || op == 0xfb000e, signed: op == 0xfb0003 || op == 0xfb000c}
 		a.cacheClass = math.MaxUint64 // array.len has no concrete type immediate.
 		if !a.length {
-			src := e.f.Sources[in.Source].Wasm
+			src := e.f.SourceWasm(in.Source)
 			a.cacheClass = uint64(src.A)
 			if uint64(src.A) >= uint64(len(config.HeapTypes)) {
 				continue
@@ -156,7 +156,7 @@ func (e *functionEmitter) prepareHeapAccesses(config Config) {
 }
 
 func (e *functionEmitter) heapInstruction(in slots.Instruction) bool {
-	if in.Op>>16 != 0xfb || in.Op != e.f.Sources[in.Source].Wasm.Op {
+	if in.Op>>16 != 0xfb || in.Op != e.f.SourceOp(in.Source) {
 		return false
 	}
 	a, ok := e.heapAccesses[in.Source]
@@ -203,7 +203,7 @@ func (e *functionEmitter) heapInstruction(in slots.Instruction) bool {
 		// compares the complete reference directly in its allocated home.
 		e.slotLoad(in.A, 0, false, true)
 	}
-	e.resolveHeapHandle(a.array, e.trapExit(wasm.TrapNullReference, e.f.Sources[in.Source].Wasm.Offset), e.badExit())
+	e.resolveHeapHandle(a.array, e.trapExit(wasm.TrapNullReference, e.f.SourceOffset(in.Source)), e.badExit())
 	if cached && !bounded {
 		e.registerMove(cache.address, e.operandRegister(2), true)
 		e.registerMove(cache.key, e.operandRegister(0), true)
@@ -226,7 +226,7 @@ func (e *functionEmitter) heapInstruction(in slots.Instruction) bool {
 		e.slotLoad(in.B, 0, false, false)
 		e.heapLengthLoad(1)
 		e.compare(true)
-		e.branch(e.trapExit(wasm.TrapArrayBounds, e.f.Sources[in.Source].Wasm.Offset), "hs")
+		e.branch(e.trapExit(wasm.TrapArrayBounds, e.f.SourceOffset(in.Source)), "hs")
 		e.pointerLoad(2, 2, 8)
 		if bounded {
 			// Only an actual successful access can promote a payload. Length

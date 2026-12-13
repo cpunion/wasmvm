@@ -42,14 +42,14 @@ func (e *functionEmitter) prepareMemory() {
 }
 
 func (e *functionEmitter) memoryInstruction(in slots.Instruction, proven bool) {
-	e.memoryAt(in, proven, e.f.Sources[in.Source].Wasm.MemoryOffset(), memoryOperand{})
+	e.memoryAt(in, proven, e.f.SourceMemoryOffset(in.Source), memoryOperand{})
 }
 
 func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uint64, operand memoryOperand) {
 	if e.memoryViews && (!e.sharedDefaultMemory || in.Op == 0x3f) {
-		index := e.f.Sources[in.Source].Wasm.Memory
+		index := e.f.SourceMemory(in.Source)
 		if in.Op == 0x3f {
-			index = e.f.Sources[in.Source].Wasm.A
+			index = e.f.SourceA(in.Source)
 		}
 		e.selectMemory(index)
 	}
@@ -57,7 +57,7 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 		e.boundsElided++
 	}
 	if in.Op == 0x3f {
-		index := e.f.Sources[in.Source].Wasm.A
+		index := e.f.SourceA(in.Source)
 		oneByte := len(e.memoryPageSizes) != 0 && e.memoryPageSizes[index] == 1
 		if oneByte && e.a.arch == "arm64" {
 			e.registerMove(9, 17, true)
@@ -78,7 +78,7 @@ func (e *functionEmitter) memoryAt(in slots.Instruction, proven bool, offset uin
 	}
 	load, size := memoryAccess(in.Op)
 	wide := e.f.Slots[in.A] == wasm.I64
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	guarded := e.guardedMemory && !proven && !wide && offset <= nativeabi.GuardedMemoryMaxOffset
 	trap := 0
 	if !proven && !guarded {
@@ -647,7 +647,7 @@ func (e *functionEmitter) hasSiblingMemoryBase(baseSlot slots.Slot) bool {
 			return false
 		}
 		_, sz := memoryAccess(other.Op)
-		off := e.f.Sources[other.Source].Wasm.MemoryOffset()
+		off := e.f.SourceMemoryOffset(other.Source)
 		return off != 0 && off%uint64(sz) == 0 && off/uint64(sz) < 4096
 	}
 	clobbersX9OrBase := func(k int) bool {
@@ -658,7 +658,7 @@ func (e *functionEmitter) hasSiblingMemoryBase(baseSlot slots.Slot) bool {
 		if in.Op >= slots.ControlBase || in.Op >= 0x10 && in.Op <= 0x15 {
 			return true
 		}
-		if in.Dst == baseSlot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == baseSlot {
+		if in.Dst == baseSlot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.SourceA(in.Source)) == baseSlot {
 			return true
 		}
 		// Another memory access with a different base or offset >= 4096 clobbers x9.
@@ -709,7 +709,7 @@ func (e *functionEmitter) combineGuardedConstantMemory(pc int) (int, bool) {
 	if vector && !vectorDirectMemory(mem.Op) {
 		return 0, false
 	}
-	total := uint64(uint32(e.f.Sources[constant.Source].Wasm.Bits)) + e.f.Sources[mem.Source].Wasm.MemoryOffset()
+	total := uint64(uint32(e.f.SourceBits(constant.Source))) + e.f.SourceMemoryOffset(mem.Source)
 	if e.a.arch == "arm64" {
 		if total > nativeabi.GuardedMemoryMaxOffset || total%uint64(size) != 0 || total/uint64(size) >= 4096 {
 			return 0, false
@@ -726,7 +726,7 @@ func (e *functionEmitter) combineGuardedConstantMemory(pc int) (int, bool) {
 	savedPC := e.currentPC
 	e.currentPC = pc + 1
 	e.flushDeadTempsAfter(pc + 1)
-	e.beginGuardTrap(e.f.Sources[mem.Source].Wasm.Offset)
+	e.beginGuardTrap(e.f.SourceOffset(mem.Source))
 	if e.a.arch == "arm64" {
 		if vector {
 			e.vectorMemoryARM64(mem, load, size, 16, 31, uint32(total)/size)

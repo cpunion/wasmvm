@@ -160,7 +160,7 @@ func (e *functionEmitter) combineARM64CompareBranch(pc int, pcs []int) (int, boo
 		} else {
 			return 0, false
 		}
-		maskBits := e.f.Sources[in.Source].Wasm.Bits
+		maskBits := e.f.SourceBits(in.Source)
 		imm, valid := armLogicalImmediate(maskBits, wide)
 		if !valid {
 			return 0, false

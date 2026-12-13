@@ -21,7 +21,7 @@ func (e *functionEmitter) vectorMemoryARM64(in slots.Instruction, load bool, siz
 }
 
 func (e *functionEmitter) vectorMemoryARM64Scaled(in slots.Instruction, load bool, size uint32, base, index byte, scaledOffset uint32, scaled bool) {
-	op, lane := in.Op&0xffff, uint32(e.f.Sources[in.Source].Wasm.Lane)
+	op, lane := in.Op&0xffff, uint32(e.f.SourceLane(in.Source))
 	d := e.vectorDestination(in.Dst)
 	if !load {
 		d = e.vectorOperand(in.B, 0)
@@ -75,7 +75,7 @@ func (e *functionEmitter) vectorMemoryAMD64(in slots.Instruction, load bool, siz
 }
 
 func (e *functionEmitter) vectorMemoryAMD64Indexed(in slots.Instruction, load bool, size uint32, index byte, offset uint32, scale byte) {
-	op, lane := in.Op&0xffff, uint32(e.f.Sources[in.Source].Wasm.Lane)
+	op, lane := in.Op&0xffff, uint32(e.f.SourceLane(in.Source))
 	if op >= 84 && op <= 91 && (load && size == 2 || e.x86Features&(X86SSE41|X86AVX2) != 0) {
 		e.vectorLaneMemoryAMD64(in, load, size, lane, index, offset, scale)
 		return

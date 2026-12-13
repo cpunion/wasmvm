@@ -22,7 +22,7 @@ func (e *functionEmitter) forwardMemoryStoreLoad(start int, store slots.Instruct
 		return 0, false
 	}
 	_, width := memoryAccess(store.Op)
-	offset := e.f.Sources[store.Source].Wasm.MemoryOffset()
+	offset := e.f.SourceMemoryOffset(store.Source)
 	origins := map[slots.Slot]slots.Slot{}
 	origin := func(s slots.Slot) slots.Slot {
 		if v, ok := origins[s]; ok {
@@ -36,7 +36,7 @@ func (e *functionEmitter) forwardMemoryStoreLoad(start int, store slots.Instruct
 			continue
 		}
 		if load.Op == 0x20 {
-			local := slots.Slot(e.f.Sources[load.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(load.Source))
 			if load.Dst != local && (load.Dst == store.A || load.Dst == store.B ||
 				load.Dst == e.frameRead(store.A) || load.Dst == e.frameRead(store.B)) {
 				return 0, false
@@ -48,7 +48,7 @@ func (e *functionEmitter) forwardMemoryStoreLoad(start int, store slots.Instruct
 			return 0, false
 		}
 		_, size := memoryAccess(load.Op)
-		at := e.f.Sources[load.Source].Wasm.MemoryOffset()
+		at := e.f.SourceMemoryOffset(load.Source)
 		if at < offset || at-offset > uint64(width) || uint64(size) > uint64(width)-(at-offset) {
 			return 0, false
 		}

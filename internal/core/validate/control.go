@@ -3,6 +3,7 @@ package validate
 import (
 	"math"
 
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
@@ -58,7 +59,7 @@ func (c *context) body(f *module.Function) FunctionInfo {
 		}
 	}
 	v.enter(0, nil, sig.Results)
-	for pc, in := range f.Body {
+	step := func(pc int, in module.Instr) error {
 		c.at = in.Offset
 		if len(v.control) == 0 {
 			c.fail("instruction after function end")
@@ -74,6 +75,14 @@ func (c *context) body(f *module.Function) FunctionInfo {
 				panic(visitorFailure{err})
 			}
 		}
+		return nil
+	}
+	if len(f.Body) != 0 || len(f.RawBody) == 0 {
+		for pc, in := range f.Body {
+			_ = step(pc, in)
+		}
+	} else if err := decode.DecodeBodyStream(c.m, f, c.features, step); err != nil {
+		panic(err)
 	}
 	if len(v.control) != 0 {
 		c.fail("missing function end")

@@ -32,7 +32,7 @@ func (e *functionEmitter) combineMaskShift(pc int) (int, bool) {
 		and.B != mask.Dst || and.A == mask.Dst || shift.A != and.Dst || shift.B != amount.Dst || amount.Dst == and.Dst {
 		return 0, false
 	}
-	v, n := e.f.Sources[mask.Source].Wasm.Bits, e.f.Sources[amount.Source].Wasm.Bits
+	v, n := e.f.SourceBits(mask.Source), e.f.SourceBits(amount.Source)
 	if !wide {
 		v, n = uint64(uint32(v)), uint64(uint32(n))
 	}
@@ -50,7 +50,7 @@ func (e *functionEmitter) combineMaskShift(pc int) (int, bool) {
 	if end+1 < e.codeLimit() && (end+1)/256 == pc/256 {
 		next := e.f.Code[end+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == shift.Dst {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.registers[local]; ok {
 				end++
 				dst = local
@@ -66,7 +66,7 @@ func (e *functionEmitter) combineMaskShift(pc int) (int, bool) {
 	// instruction. Do not materialize any value superseded within the group.
 	overwrites := func(start int, slot slots.Slot) bool {
 		for _, in := range e.f.Code[start : end+1] {
-			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == slot {
+			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.SourceA(in.Source)) == slot {
 				return true
 			}
 		}
@@ -114,7 +114,7 @@ func (e *functionEmitter) combineShiftMask(pc int) (int, bool) {
 		and.A != shift.Dst || and.B != mask.Dst || mask.Dst == shift.Dst {
 		return 0, false
 	}
-	n, v := e.f.Sources[amount.Source].Wasm.Bits, e.f.Sources[mask.Source].Wasm.Bits
+	n, v := e.f.SourceBits(amount.Source), e.f.SourceBits(mask.Source)
 	if !wide {
 		n, v = uint64(uint32(n)), uint64(uint32(v))
 	}
@@ -134,7 +134,7 @@ func (e *functionEmitter) combineShiftMask(pc int) (int, bool) {
 	if end+1 < e.codeLimit() && (end+1)/256 == pc/256 {
 		next := e.f.Code[end+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == and.Dst {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.registers[local]; ok {
 				end++
 				dst = local
@@ -148,7 +148,7 @@ func (e *functionEmitter) combineShiftMask(pc int) (int, bool) {
 	}
 	overwrites := func(start int, slot slots.Slot) bool {
 		for _, in := range e.f.Code[start : end+1] {
-			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == slot {
+			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.SourceA(in.Source)) == slot {
 				return true
 			}
 		}
@@ -196,8 +196,8 @@ func (e *functionEmitter) combineSignedBitfield(pc int) (int, bool) {
 		shr.A != shl.Dst || shr.B != c2.Dst || c2.Dst == shl.Dst {
 		return 0, false
 	}
-	leftShift := uint32(e.f.Sources[c1.Source].Wasm.Bits) & (width - 1)
-	rightShift := uint32(e.f.Sources[c2.Source].Wasm.Bits) & (width - 1)
+	leftShift := uint32(e.f.SourceBits(c1.Source)) & (width - 1)
+	rightShift := uint32(e.f.SourceBits(c2.Source)) & (width - 1)
 	if leftShift == 0 || leftShift > rightShift || rightShift >= width {
 		return 0, false
 	}
@@ -205,7 +205,7 @@ func (e *functionEmitter) combineSignedBitfield(pc int) (int, bool) {
 	if end+1 < e.codeLimit() && (end+1)/256 == pc/256 {
 		next := e.f.Code[end+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == shr.Dst {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.registers[local]; ok {
 				end++
 				dst = local
@@ -219,7 +219,7 @@ func (e *functionEmitter) combineSignedBitfield(pc int) (int, bool) {
 	}
 	overwrites := func(start int, slot slots.Slot) bool {
 		for _, in := range e.f.Code[start : end+1] {
-			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.Sources[in.Source].Wasm.A) == slot {
+			if in.Dst == slot || (in.Op == 0x21 || in.Op == 0x22) && slots.Slot(e.f.SourceA(in.Source)) == slot {
 				return true
 			}
 		}

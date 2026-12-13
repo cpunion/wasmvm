@@ -294,6 +294,9 @@ func buildValueFlowScratch(f *slots.Function, starts []int, regions map[int]memo
 	g.charge(len(starts) + len(f.Code))
 	if scratch != nil {
 		g.nodes = scratch.vfNodes[:0]
+		if need := min(len(f.Code), 65536); cap(g.nodes) < need {
+			g.nodes = make([]valueFlowNode, 0, need)
+		}
 		g.inputs = scratch.vfInputs[:0]
 		g.accesses = scratch.vfAccesses[:0]
 		g.edges = scratch.vfEdges[:0]
@@ -422,11 +425,11 @@ func buildValueFlowScratch(f *slots.Function, starts []int, regions map[int]memo
 				g.read(block, in.C, pc, weight)
 			}
 			if in.Op == 0x20 {
-				g.read(block, slots.Slot(f.Sources[in.Source].Wasm.A), pc, weight)
+				g.read(block, slots.Slot(f.SourceA(in.Source)), pc, weight)
 			}
 			count := len(g.inputs) - input
 			if outputs {
-				n := uint32(len(f.Sources[in.Source].Outputs))
+				n := uint32(f.SourceOutputs(in.Source))
 				g.tuple(uint64(n))
 				g.charge(int(n))
 				for _, s := range f.Args[in.Extra+in.Count : in.Extra+in.Count+n] {
@@ -439,7 +442,7 @@ func buildValueFlowScratch(f *slots.Function, starts []int, regions map[int]memo
 				}
 			}
 			if in.Op == 0x21 || in.Op == 0x22 {
-				g.write(block, slots.Slot(f.Sources[in.Source].Wasm.A), pc, input, count, weight)
+				g.write(block, slots.Slot(f.SourceA(in.Source)), pc, input, count, weight)
 			}
 			if registerBranch(in.Op) {
 				g.tuple(uint64(in.Count))

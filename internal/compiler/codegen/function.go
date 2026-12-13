@@ -442,14 +442,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				hasIndirectCalls = true
 			}
 			if in.Op == 0x11 {
-				maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.B)+1)
+				maxTables = max(maxTables, uint64(f.SourceB(in.Source))+1)
 			}
 		}
 		if in.Op == 0x25 || in.Op == 0x26 {
-			maxTables = max(maxTables, uint64(f.Sources[in.Source].Wasm.A)+1)
+			maxTables = max(maxTables, uint64(f.SourceA(in.Source))+1)
 		}
 		if in.Op == 0xd2 {
-			maxFuncs = max(maxFuncs, uint64(f.Sources[in.Source].Wasm.A)+1)
+			maxFuncs = max(maxFuncs, uint64(f.SourceA(in.Source))+1)
 		}
 		if e.bulkMemoryOpcode(in) {
 			e.usesMemory = true
@@ -461,14 +461,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if in.Op == 0x3f || in.Op == 0x40 {
 			hasMemSizeOrGrow = true
 		}
-		if isMemoryAccess(in.Op) && (f.Slots[in.A] == wasm.I64 || f.Sources[in.Source].Wasm.MemoryOffset() > nativeabi.GuardedMemoryMaxOffset) {
+		if isMemoryAccess(in.Op) && (f.Slots[in.A] == wasm.I64 || f.SourceMemoryOffset(in.Source) > nativeabi.GuardedMemoryMaxOffset) {
 			hasSoftwareMem = true
 		}
 		if isMemoryAccess(in.Op) || in.Op == 0x3f || in.Op == 0x40 || config.NativeThreads && in.Op>>16 == 0xfe && (in.Op&0xffff <= 2 || in.Op&0xffff >= 0x10) {
 			e.usesMemory = true
-			index := f.Sources[in.Source].Wasm.Memory
+			index := f.SourceMemory(in.Source)
 			if in.Op == 0x3f || in.Op == 0x40 {
-				index = f.Sources[in.Source].Wasm.A
+				index = f.SourceA(in.Source)
 			}
 			if index != 0 && index >= config.MemoryCount {
 				return nil, wasm.ErrInvalid
@@ -485,7 +485,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	if config.GuardedMemory && unmetered && !e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536 && len(config.DirectCallees) != 0 {
 		for _, in := range f.Code {
 			if in.Op == 0x10 || in.Op == 0x12 {
-				callee := config.DirectCallees[f.Sources[in.Source].Wasm.A]
+				callee := config.DirectCallees[f.SourceA(in.Source)]
 				if callee != nil && !CanExpandLeaf(callee, config.DirectCallees) && CanExpandGuardedLeaf(callee, config.DirectCallees) {
 					e.usesMemory = true
 					break
@@ -702,7 +702,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			e.useRegisterPlan(initialPlan)
 		}
 	} else {
-		a.dispatch(entryPCs)
+		e.emitContinuationDispatch(entryPCs, resumable)
 		linkedEntry = e.emitCallStart(pcs, initialPlan)
 	}
 	var offsets []uint32
@@ -726,9 +726,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			out.NativeVectors++
 		}
 	}
-	for i, t := range f.Slots {
-		if t.IsReference() {
-			out.ReferenceSlots = append(out.ReferenceSlots, uint32(i))
+	if !config.OmitOffsets {
+		for i, t := range f.Slots {
+			if t.IsReference() {
+				out.ReferenceSlots = append(out.ReferenceSlots, uint32(i))
+			}
 		}
 	}
 	var independentEntries []int
@@ -850,13 +852,13 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if regions[pc].heap == nil && unmetered && pc > 0 && pc%256 != 0 {
 			previous := f.Code[pc-1]
 			if (previous.Op == 0x41 || previous.Op == 0x42) && previous.Dst == in.B && in.B != slots.NoSlot {
-				if e.hasDeadTemps() && canRegisterDivRemImmediate(arch, in.Op, f.Sources[previous.Source].Wasm.Bits) {
+				if e.hasDeadTemps() && canRegisterDivRemImmediate(arch, in.Op, f.SourceBits(previous.Source)) {
 					e.flushDeadTempReg(11)
 				}
 				e.skippedCompare = pollCompare{}
 				e.skipCompareResult, e.skipCompareSlot = e.canSkipCompareResult(pc, in.Dst), in.Dst
-				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits) ||
-					e.frameImmediate(in.Op, in.Dst, in.A, f.Sources[previous.Source].Wasm.Bits)
+				ok := e.registerImmediate(in.Op, in.Dst, in.A, f.SourceBits(previous.Source)) ||
+					e.frameImmediate(in.Op, in.Dst, in.A, f.SourceBits(previous.Source))
 				e.skipCompareResult = false
 				if ok {
 					e.retireDeadTemps(pc)
@@ -884,7 +886,6 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		} else {
 			a.mark(pcs[pc])
 		}
-		src := f.Sources[in.Source]
 		isControl := in.Op >= slots.ControlBase
 		if unmetered {
 			if pc%256 == 0 || in.Op >= 0x10 && in.Op <= 0x15 || isControl && e.needsControlPoll(pc) {
@@ -892,7 +893,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				e.interrupt(uint32(pc))
 			}
 		} else {
-			e.boundary(uint32(pc), src, in.Op >= 0x10 && in.Op <= 0x15 || isControl)
+			e.boundary(uint32(pc), in.Source, in.Op >= 0x10 && in.Op <= 0x15 || isControl)
 		}
 		if region, ok := regions[pc]; ok {
 			e.flushDeadTemps()
@@ -954,12 +955,12 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				}
 				e.leave(nativeabi.Return, uint64(pc), uint64(pc))
 			case ir.Trap:
-				e.trap(wasm.TrapUnreachable, uint64(src.Wasm.Offset))
+				e.trap(wasm.TrapUnreachable, f.SourceOffset(in.Source))
 			case ir.Jump:
 				e.edge(in.Extra, pcs, pc+1)
 			case ir.IfCast:
 				out.Helpers++
-				e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+				e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 				e.leave(nativeabi.RuntimeHelper, uint64(pc), uint64(pc))
 			case ir.IfNull:
 				e.nullConditionalEdges(in, pcs, pc+1)
@@ -1027,7 +1028,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			out.NativeBulk++
 		case op == 0x40:
 			out.MemoryGrows++
-			if unmetered && config.MemoryHasMax && config.MemoryMaximumPages <= 65536 && !e.memoryViews && !e.sharedDefaultMemory && src.Wasm.A == 0 && pageSize == 65536 && int(in.A) < len(f.Slots) && f.Slots[in.A] == wasm.I32 {
+			if unmetered && config.MemoryHasMax && config.MemoryMaximumPages <= 65536 && !e.memoryViews && !e.sharedDefaultMemory && f.SourceA(in.Source) == 0 && pageSize == 65536 && int(in.A) < len(f.Slots) && f.Slots[in.A] == wasm.I32 {
 				// Any growth exceeding the module's declared maximum is guaranteed
 				// by the Wasm specification to fail and return -1 with no effect.
 				slow, done := a.label(), a.label()
@@ -1052,26 +1053,27 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				}
 				a.branch(done, false, 0)
 				a.mark(slow)
-				e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+				e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 				e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 				a.mark(done)
 				continue
 			}
-			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+			e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 			e.leave(nativeabi.GrowMemory, uint64(pc), uint64(pc+1))
 		case op == 0x12 || op == 0x13 || op == 0x15:
 			out.Calls++
 			if op == 0x12 {
-				if callee := config.DirectCallees[src.Wasm.A]; e.inlineTailLeaf(pc, callee, config.DirectCallees) {
+				calleeIdx := f.SourceA(in.Source)
+				if callee := config.DirectCallees[calleeIdx]; e.inlineTailLeaf(pc, callee, config.DirectCallees) {
 					out.InlinedCalls++
 					out.InlineSlots = max(out.InlineSlots, uint32(len(callee.Slots)))
 					continue
 				}
-				if e.linkedTailCall(pc, config.LinkedCallees[src.Wasm.A]) {
+				if e.linkedTailCall(pc, config.LinkedCallees[calleeIdx]) {
 					continue
 				}
 			}
-			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+			e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 			// Tail calls discard this continuation in the common frame driver.
 			e.leave(nativeabi.Call, uint64(pc), uint64(pc))
 		case op == 0x10 || op == 0x11 || op == 0x14:
@@ -1081,10 +1083,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			}
 			var end int
 			var expanded bool
+			calleeIdx := f.SourceA(in.Source)
 			if op == 0x10 {
-				end, expanded = e.inlineLeaf(pc, config.DirectCallees[src.Wasm.A], config.DirectCallees)
+				end, expanded = e.inlineLeaf(pc, config.DirectCallees[calleeIdx], config.DirectCallees)
 				if expanded {
-					out.InlineSlots = max(out.InlineSlots, uint32(len(config.DirectCallees[src.Wasm.A].Slots)))
+					out.InlineSlots = max(out.InlineSlots, uint32(len(config.DirectCallees[calleeIdx].Slots)))
 				}
 			} else if op == 0x11 {
 				var needed uint32
@@ -1109,18 +1112,18 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			if (op == 0x11 || op == 0x14) && e.linkedIndirect(pc, config) {
 				continue
 			}
-			if op == 0x10 && e.linkedFastLeafCall(pc, config.FastLeafCallees[src.Wasm.A]) {
+			if op == 0x10 && e.linkedFastLeafCall(pc, config.FastLeafCallees[calleeIdx]) {
 				out.InlinedCalls++
 				continue
 			}
-			if op == 0x10 && e.linkedCall(pc, config.LinkedCallees[src.Wasm.A]) {
+			if op == 0x10 && e.linkedCall(pc, config.LinkedCallees[calleeIdx]) {
 				continue
 			}
-			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+			e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 			e.leave(nativeabi.Call, uint64(pc), uint64(pc+1))
 		case helperOpcode(op):
 			out.Helpers++
-			e.contextConst(nativeabi.SourceOffset, uint64(src.Wasm.Offset))
+			e.contextConst(nativeabi.SourceOffset, f.SourceOffset(in.Source))
 			e.leave(nativeabi.RuntimeHelper, uint64(pc), uint64(pc+1))
 		default:
 			return nil, wasm.ErrUnsupported
@@ -1190,7 +1193,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	e.emitAllocationEdges()
 	if !e.fastLeaf {
-		e.emitAllocationEntries(dispatchPCs)
+		e.emitAllocationEntries(dispatchPCs, resumable)
 	}
 	e.emitPollExits()
 	e.emitCallExits(config)
@@ -1244,10 +1247,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			position, _ := a.labelAt(l)
 			out.Offsets[i] = out.Entry.BodyOffset + uint32(position)
 		}
-	}
-	for _, label := range e.privatePollLabels {
-		position, _ := a.labelAt(label)
-		out.PrivatePollOffsets = append(out.PrivatePollOffsets, out.Entry.BodyOffset+uint32(position))
+		for _, label := range e.privatePollLabels {
+			position, _ := a.labelAt(label)
+			out.PrivatePollOffsets = append(out.PrivatePollOffsets, out.Entry.BodyOffset+uint32(position))
+		}
 	}
 	for _, call := range e.linkedRelocations {
 		position, _ := a.labelAt(call.label)
@@ -1308,7 +1311,7 @@ func checkFunction(f *slots.Function) error {
 		}
 	}
 	for _, in := range f.Code {
-		if uint64(in.Source) >= uint64(len(f.Sources)) {
+		if uint64(in.Source) >= uint64(f.SourceCount()) {
 			return wasm.ErrInvalid
 		}
 		for _, s := range []slots.Slot{in.A, in.B, in.C, in.Dst} {
@@ -1316,7 +1319,7 @@ func checkFunction(f *slots.Function) error {
 				return wasm.ErrInvalid
 			}
 		}
-		if in.Op >= 0x20 && in.Op <= 0x22 && f.Sources[in.Source].Wasm.A >= f.LocalCount {
+		if in.Op >= 0x20 && in.Op <= 0x22 && f.SourceA(in.Source) >= f.LocalCount {
 			return wasm.ErrInvalid
 		}
 		if in.Op >= slots.ControlBase {
@@ -1341,7 +1344,7 @@ func checkFunction(f *slots.Function) error {
 		if in.Op == 8 || in.Op == 10 || in.Op >= 0x10 && in.Op <= 0x15 || in.Op>>16 == 0xfb || module.IsWideArithmetic(in.Op) || in.Op >= 0xe0 && in.Op <= 0xe6 {
 			outputs := 0
 			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || in.Op>>16 == 0xfb || module.IsWideArithmetic(in.Op) || in.Op >= 0xe0 && in.Op <= 0xe6 {
-				outputs = len(f.Sources[in.Source].Outputs)
+				outputs = f.SourceOutputs(in.Source)
 			}
 			if uint64(in.Extra)+uint64(in.Count)+uint64(outputs) > uint64(len(f.Args)) {
 				return wasm.ErrInvalid

@@ -72,7 +72,7 @@ func (e *functionEmitter) gcScalar(in slots.Instruction) {
 		core(0x84, true)
 	} else {
 		e.test(true)
-		e.branch(e.trapExit(wasm.TrapNullReference, e.f.Sources[in.Source].Wasm.Offset), "eq")
+		e.branch(e.trapExit(wasm.TrapNullReference, e.f.SourceOffset(in.Source)), "eq")
 		e.constant(1, 0x7fffffff)
 		core(0x83, true)
 		if in.Op == 0xfb001d {

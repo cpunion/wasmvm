@@ -193,12 +193,12 @@ func (e *functionEmitter) computeBlockLiveIn(starts []int, regions map[int]memor
 				in.Op >= 0xe0 && in.Op <= 0xe6 || in.Op == slots.ControlBase+uint32(ir.Return) || module.IsWideArithmetic(in.Op)
 			outputs := tuple && (in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || module.IsWideArithmetic(in.Op))
 			if in.Op == 0x21 || in.Op == 0x22 {
-				s := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+				s := slots.Slot(e.f.SourceA(in.Source))
 				clearBit(use, s)
 				setBit(def, s)
 			}
 			if outputs {
-				n := uint32(len(e.f.Sources[in.Source].Outputs))
+				n := uint32(e.f.SourceOutputs(in.Source))
 				for _, s := range e.f.Args[in.Extra+in.Count : in.Extra+in.Count+n] {
 					clearBit(use, s)
 					setBit(def, s)
@@ -222,7 +222,7 @@ func (e *functionEmitter) computeBlockLiveIn(starts []int, regions map[int]memor
 				setBit(use, in.C)
 			}
 			if in.Op == 0x20 {
-				setBit(use, slots.Slot(e.f.Sources[in.Source].Wasm.A))
+				setBit(use, slots.Slot(e.f.SourceA(in.Source)))
 			}
 			if guard, ok := r.guards[pc]; ok {
 				setBit(use, guard.address)

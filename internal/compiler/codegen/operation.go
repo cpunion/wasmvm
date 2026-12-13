@@ -11,16 +11,16 @@ func plainOpcode(op uint32) bool {
 }
 func (e *functionEmitter) plain(in slots.Instruction, proven bool) {
 	a := e.a
-	src := e.f.Sources[in.Source]
 	switch op := in.Op; {
 	case op == 0xd3 || op >= 0xfb001c && op <= 0xfb001e:
 		e.gcScalar(in)
 	case op == 1 || op == 0x1a:
 	case op == 0x20:
-		e.move(in.Dst, slots.Slot(src.Wasm.A))
+		e.move(in.Dst, slots.Slot(e.f.SourceA(in.Source)))
 	case op == 0x21 || op == 0x22:
-		e.move(slots.Slot(src.Wasm.A), in.A)
-		if in.Dst != slots.NoSlot && in.Dst != slots.Slot(src.Wasm.A) {
+		local := slots.Slot(e.f.SourceA(in.Source))
+		e.move(local, in.A)
+		if in.Dst != slots.NoSlot && in.Dst != local {
 			e.move(in.Dst, in.A)
 		}
 	case op == 0x1b || op == 0x1c:
@@ -46,7 +46,7 @@ func (e *functionEmitter) plain(in slots.Instruction, proven bool) {
 	case op == 0xd4:
 		e.slotLoad(in.A, 0, false, true)
 		e.test(true)
-		e.branch(e.trapExit(wasm.TrapNullReference, src.Wasm.Offset), "eq")
+		e.branch(e.trapExit(wasm.TrapNullReference, e.f.SourceOffset(in.Source)), "eq")
 		e.move(in.Dst, in.A)
 	case nativeVectorOpcode(op):
 		e.vectorInstruction(in)

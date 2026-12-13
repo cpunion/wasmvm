@@ -101,8 +101,9 @@ func collectTagTypes(definition *module.Module, b *budget) []module.FuncType {
 func lowerOneFunction(m *validate.Module, l *lowerer, verify *ir.VerifyBudget, index uint32) (*ir.Function, error) {
 	definition := m.Definition()
 	f := &definition.Functions[index]
+	bodyLen := f.InstrCount()
 	sig := definition.Types[f.Type]
-	l.budget.charge(uint64(len(f.Body)) + uint64(len(sig.Params)) + uint64(f.LocalCount))
+	l.budget.charge(uint64(bodyLen) + uint64(len(sig.Params)) + uint64(f.LocalCount))
 	locals := make([]wasm.ValueType, len(sig.Params), len(sig.Params)+int(f.LocalCount))
 	copy(locals, sig.Params)
 	for _, group := range f.Locals {
@@ -110,15 +111,24 @@ func lowerOneFunction(m *validate.Module, l *lowerer, verify *ir.VerifyBudget, i
 			locals = append(locals, group.Type)
 		}
 	}
-	out := &ir.Function{Signature: sig, Locals: locals, Sources: make([]ir.Source, len(f.Body)), TypeLabels: m.TypeLabels(), TypeHierarchy: m.TypeHierarchy()}
-	for pc, in := range f.Body {
-		out.Sources[pc] = ir.Source{Wasm: in, Effects: ir.EffectsOf(in.Op)}
-	}
-	l.reset(out, len(f.Body))
+	out := &ir.Function{Signature: sig, Locals: locals, Sources: make([]ir.Source, bodyLen), TypeLabels: m.TypeLabels(), TypeHierarchy: m.TypeHierarchy()}
+	l.reset(out, bodyLen)
 	l.newBlock(nil)
 	exit := l.newBlock(sig.Results)
 	l.frames = append(l.frames, control{end: exit, label: exit})
-	if err := m.WalkFunction(index, l.visit); err != nil {
+	var err error
+	if len(f.Body) != 0 || len(f.RawBody) == 0 {
+		for pc, in := range f.Body {
+			out.Sources[pc] = ir.Source{Wasm: in, Effects: ir.EffectsOf(in.Op)}
+		}
+		err = m.WalkFunction(index, l.visit)
+	} else {
+		err = m.WalkFunction(index, func(pc int, in module.Instr, inputs, outputs []wasm.ValueType) error {
+			out.Sources[pc] = ir.Source{Wasm: in, Effects: ir.EffectsOf(in.Op)}
+			return l.visit(pc, in, inputs, outputs)
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
 	l.prune()

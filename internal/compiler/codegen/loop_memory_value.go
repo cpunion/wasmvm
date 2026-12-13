@@ -23,7 +23,7 @@ func (e *functionEmitter) planLoopMemoryValue(start int, r memoryRegion) *loopMe
 	constants := map[slots.Slot]uint32{}
 	for pc := start; pc <= r.end; pc++ {
 		in := e.f.Code[pc]
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, aok := constants[in.A]
 		if isMemoryAccess(in.Op) {
 			if !r.proven[pc] || !aok || e.f.Slots[in.A] != wasm.I32 || src.Memory != 0 || src.MemoryOffsetHigh != 0 {
@@ -188,12 +188,12 @@ func (e *functionEmitter) loopMemoryValueHome(start int, r memoryRegion, cache *
 				}
 			}
 		}
-		read, write := scalarSlotUse(in, slots.Slot(e.f.Sources[in.Source].Wasm.A), slot)
+		read, write := scalarSlotUse(in, slots.Slot(e.f.SourceA(in.Source)), slot)
 		if pc < cache.load && (read || write) || pc > cache.store && write {
 			return 0, false
 		}
 		if pc > cache.load && pc < cache.store && write {
-			canonical = cache.width == 8 || op >= 0x45 && op <= 0x5a || op >= 0x67 && op <= 0x78 || op == 0x41 && e.f.Sources[in.Source].Wasm.Bits <= 0xffffffff
+			canonical = cache.width == 8 || op >= 0x45 && op <= 0x5a || op >= 0x67 && op <= 0x78 || op == 0x41 && e.f.SourceBits(in.Source) <= 0xffffffff
 		}
 	}
 	return reg, canonical

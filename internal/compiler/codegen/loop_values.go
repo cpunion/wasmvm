@@ -168,7 +168,7 @@ func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValu
 		if !guardedField && !e.isLoopGlobal(in) && (!plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc]) {
 			return nil
 		}
-		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(in.Source))
 		switch in.Op {
 		case 0x20:
 			value := v.read(local, pc)
@@ -186,7 +186,7 @@ func (e *functionEmitter) loopValueVersions(start int, r memoryRegion) *loopValu
 			if in.Dst == slots.NoSlot {
 				continue
 			}
-			source := e.f.Sources[in.Source].Wasm
+			source := e.f.SourceWasm(in.Source)
 			key := loopLiteral{typ: e.f.Slots[in.Dst], lo: source.Bits}
 			if in.Op == 0x41 || in.Op == 0x43 {
 				key.lo = uint64(uint32(key.lo))

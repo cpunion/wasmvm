@@ -165,6 +165,85 @@ func (e *functionEmitter) callArgumentRegister(count, index int, typ wasm.ValueT
 	return 0, false
 }
 
+func chunkByte(chunks [][]byte, shift uint, pos uint64) byte {
+	return chunks[pos>>shift][pos&((1<<shift)-1)]
+}
+
+func chunkUint32(chunks [][]byte, shift uint, pos uint64) uint32 {
+	mask := uint64(1<<shift) - 1
+	ci, co := pos>>shift, pos&mask
+	if co+4 <= uint64(len(chunks[ci])) {
+		return binary.LittleEndian.Uint32(chunks[ci][co:])
+	}
+	var b [4]byte
+	for i := uint64(0); i < 4; i++ {
+		b[i] = chunkByte(chunks, shift, pos+i)
+	}
+	return binary.LittleEndian.Uint32(b[:])
+}
+
+func chunkPutUint32(chunks [][]byte, shift uint, pos uint64, v uint32) {
+	mask := uint64(1<<shift) - 1
+	ci, co := pos>>shift, pos&mask
+	if co+4 <= uint64(len(chunks[ci])) {
+		binary.LittleEndian.PutUint32(chunks[ci][co:], v)
+		return
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	for i := uint64(0); i < 4; i++ {
+		p := pos + i
+		chunks[p>>shift][p&mask] = b[i]
+	}
+}
+
+// LinkCallsChunks resolves compiler-owned body branches across fixed-size code
+// chunks (each full chunk of size 1<<chunkShift, final chunk <= 1<<chunkShift).
+func LinkCallsChunks(arch string, chunks [][]byte, chunkShift uint, totalLen uint64, relocations []CallRelocation, targets map[uint32]uint32) error {
+	for _, r := range relocations {
+		target, ok := targets[r.Function]
+		if !ok || uint64(target) >= totalLen {
+			return wasm.ErrInvalid
+		}
+		pos := uint64(r.Offset)
+		switch arch {
+		case "amd64":
+			if pos+5 > totalLen || chunkByte(chunks, chunkShift, pos) != 0xe9 {
+				return wasm.ErrInvalid
+			}
+			delta := int64(target) - int64(pos) - 5
+			if delta < math.MinInt32 || delta > math.MaxInt32 {
+				return wasm.ErrLimit
+			}
+		case "arm64":
+			if pos%4 != 0 || target%4 != 0 || pos+4 > totalLen {
+				return wasm.ErrInvalid
+			}
+			op := chunkUint32(chunks, chunkShift, pos) >> 26
+			if op != 5 && op != 37 {
+				return wasm.ErrInvalid
+			}
+			delta := int64(target) - int64(pos)
+			if delta < -(1<<27) || delta >= 1<<27 {
+				return wasm.ErrLimit
+			}
+		default:
+			return wasm.ErrUnsupported
+		}
+	}
+	for _, r := range relocations {
+		pos := uint64(r.Offset)
+		delta := int64(targets[r.Function]) - int64(pos)
+		if arch == "amd64" {
+			chunkPutUint32(chunks, chunkShift, pos+1, uint32(delta-5))
+		} else {
+			op := chunkUint32(chunks, chunkShift, pos) & 0xfc000000
+			chunkPutUint32(chunks, chunkShift, pos, op|uint32(delta/4)&0x3ffffff)
+		}
+	}
+	return nil
+}
+
 // LinkCalls resolves compiler-owned body branches after module layout. Validate
 // every relocation before changing the unpublished code buffer.
 func LinkCalls(arch string, code []byte, relocations []CallRelocation, targets map[uint32]uint32) error {
@@ -283,7 +362,7 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 	} else if callee == nil || int(count) != len(callee.Signature.Params) || int(count) > len(callee.Slots) {
 		return false
 	}
-	resultsCount := len(e.f.Sources[in.Source].Outputs)
+	resultsCount := e.f.SourceOutputs(in.Source)
 	if callee != nil {
 		resultsCount = len(callee.Signature.Results)
 	}
@@ -644,7 +723,7 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 			e.callJump(1)
 		}
 	} else {
-		target := e.f.Sources[in.Source].Wasm.A
+		target := e.f.SourceA(in.Source)
 		if e.nativeFunction == 0 {
 			e.contextConst(nativeabi.FunctionOffset, uint64(target))
 		}
@@ -689,7 +768,7 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 			a.word(uint32(i))
 		}
 	}
-	source := e.f.Sources[in.Source].Wasm.Offset
+	source := e.f.SourceOffset(in.Source)
 	plan := callerPlan
 	if needsCancelled {
 		e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
@@ -776,7 +855,7 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 			}
 		}
 	}
-	target := e.f.Sources[in.Source].Wasm.A
+	target := e.f.SourceA(in.Source)
 	if e.nativeFunction == 0 {
 		e.contextConst(nativeabi.FunctionOffset, uint64(target))
 	}
@@ -790,7 +869,7 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	a.branch(e.start, false, 0)
 	e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, target})
 	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
-		label: fallback, pc: uint32(pc), cont: uint32(pc), source: e.f.Sources[in.Source].Wasm.Offset,
+		label: fallback, pc: uint32(pc), cont: uint32(pc), source: e.f.SourceOffset(in.Source),
 		status: nativeabi.Call, registers: e.currentRegisterPlan(),
 	})
 	return true

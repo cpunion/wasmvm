@@ -21,7 +21,7 @@ func (e *functionEmitter) memoryOperandFacts(start, end int, r memoryRegion) map
 	var operands map[int]memoryOperand
 	for pc := start; pc < end; pc++ {
 		in := e.f.Code[pc]
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, b, v := values[in.A], values[in.B], memoryOperand{}
 		if r.proven[pc] && isMemoryAccess(in.Op) {
 			address := in.A
@@ -125,7 +125,7 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 	if _, remapped := e.addresses[pc+2]; remapped {
 		return 0, false
 	}
-	offset := e.f.Sources[load.Source].Wasm.MemoryOffset()
+	offset := e.f.SourceMemoryOffset(load.Source)
 	maxOffset := uint64(0x7fffffff)
 	if e.a.arch == "arm64" {
 		maxOffset = 1<<24 - 1
@@ -147,7 +147,7 @@ func (e *functionEmitter) combineScaledMemory(pc int) (int, bool) {
 		}
 	}
 	if guarded {
-		e.beginGuardTrap(e.f.Sources[load.Source].Wasm.Offset)
+		e.beginGuardTrap(e.f.SourceOffset(load.Source))
 	}
 	if e.a.arch == "arm64" {
 		e.memoryARM64Indexed(load, true, size, index, uint32(offset), scale)

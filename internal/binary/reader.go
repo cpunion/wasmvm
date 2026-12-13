@@ -40,8 +40,16 @@ type Reader struct {
 
 func New(data []byte) Reader { return Reader{data: data} }
 
+// NewAt constructs a reader over a bounded slice whose first byte sits at base
+// in the original binary stream so reported offsets stay exact.
+func NewAt(data []byte, base uint64) Reader { return Reader{data: data, base: base} }
+
 func (r *Reader) Offset() uint64 { return r.base + uint64(r.pos) }
 func (r *Reader) Remaining() int { return len(r.data) - r.pos }
+
+// PeekRemaining returns the unread tail of this bounded reader without
+// advancing the cursor.
+func (r *Reader) PeekRemaining() []byte { return r.data[r.pos:len(r.data):len(r.data)] }
 
 // Bytes checks the length before converting it to a host index. Its result
 // aliases the input and cannot extend beyond this reader's boundary.

@@ -13,6 +13,6 @@ func (e *Execution) CanRunVeneer(fn *state.Function) bool {
 	if module == nil || module.code.IsClosed() {
 		return false
 	}
-	_, ok := module.function(fn)
+	_, _, ok := module.function(fn)
 	return ok
 }

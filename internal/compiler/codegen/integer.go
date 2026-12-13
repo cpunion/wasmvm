@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"runtime"
+	"slices"
 
 	"github.com/cpunion/wasmvm/internal/compiler/nativeabi"
 	"github.com/cpunion/wasmvm/pkg/wasm"
@@ -319,6 +320,8 @@ func (a *assembler) dispatch(labels []int) {
 		a.word(0xd61f01a0) // br    x13
 	}
 	a.mark(base)
+	a.tables = slices.Grow(a.tables, len(labels))
+	a.code = slices.Grow(a.code, len(labels)*4)
 	for _, label := range labels {
 		a.tables = append(a.tables, tableRelocation{len(a.code), label, base})
 		a.word(0)

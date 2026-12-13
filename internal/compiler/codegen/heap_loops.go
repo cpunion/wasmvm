@@ -14,7 +14,7 @@ type structLoop struct {
 
 func (e *functionEmitter) isLoopStructAccess(in slots.Instruction, loop *structLoop) bool {
 	a, ok := e.heapAccesses[in.Source]
-	return ok && in.Op == e.f.Sources[in.Source].Wasm.Op && !a.array &&
+	return ok && in.Op == e.f.SourceOp(in.Source) && !a.array &&
 		in.A == loop.reference && a.cacheClass == loop.class
 }
 
@@ -43,7 +43,7 @@ func (e *functionEmitter) addStructLoops(regions map[int]memoryRegion) map[int]m
 		end := start
 		for end < len(code) && !occupied[end] && (end == start || !entries[end] && end%256 != 0) {
 			in := code[end]
-			if a, ok := e.heapAccesses[in.Source]; ok && in.Op == e.f.Sources[in.Source].Wasm.Op && !a.array {
+			if a, ok := e.heapAccesses[in.Source]; ok && in.Op == e.f.SourceOp(in.Source) && !a.array {
 				end++
 				continue
 			}
@@ -78,7 +78,7 @@ func (e *functionEmitter) proveStructLoop(code []slots.Instruction) *structLoop 
 	var proof structLoop
 	found := false
 	for _, in := range code {
-		if a, ok := e.heapAccesses[in.Source]; ok && in.Op == e.f.Sources[in.Source].Wasm.Op {
+		if a, ok := e.heapAccesses[in.Source]; ok && in.Op == e.f.SourceOp(in.Source) {
 			cache, cached := e.heapCaches[a.cacheClass]
 			if !cached || a.array || in.A >= slots.Slot(e.f.LocalCount) {
 				return nil
@@ -96,7 +96,7 @@ func (e *functionEmitter) proveStructLoop(code []slots.Instruction) *structLoop 
 	for _, in := range code {
 		// Self local.get retains the canonical handle. Other writes to the
 		// slot would invalidate the proof even if they happen after all uses.
-		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(in.Source))
 		if in.Dst == proof.reference && !(in.Op == 0x20 && local == proof.reference) ||
 			(in.Op == 0x21 || in.Op == 0x22) && local == proof.reference {
 			return nil

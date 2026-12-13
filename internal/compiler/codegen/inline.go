@@ -188,7 +188,7 @@ func evalLeafPureOp(f *slots.Function, in slots.Instruction, values []*leafExpre
 		}
 		return values[s]
 	}
-	source := f.Sources[in.Source].Wasm
+	source := f.SourceWasm(in.Source)
 	switch op := in.Op; {
 	case op == 1 || op == 0x1a:
 		return nil, true, true
@@ -414,7 +414,7 @@ func (b *leafBuilder) build(f *slots.Function, inputs []*leafExpression, depth i
 		}
 		b.remaining--
 		in := f.Code[pc]
-		source := f.Sources[in.Source].Wasm
+		source := f.SourceWasm(in.Source)
 		var n *leafExpression
 		switch op := in.Op; {
 		case op == 0x10 || op == 0x12:
@@ -884,7 +884,7 @@ func (e *functionEmitter) inlineLeaf(pc int, callee *slots.Function, callees map
 	if len(outputs) == 1 && pc+1 < e.codeLimit() && pc/256 == (pc+1)/256 {
 		next := e.f.Code[pc+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == outputs[0] {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			original := outputs[0]
 			outputs[0], end = local, pc+1
 			for _, slot := range []slots.Slot{original, next.Dst} {
@@ -1046,7 +1046,7 @@ func (e *functionEmitter) inlineTailLeaf(pc int, callee *slots.Function, callees
 	e.a.word(0xd65f03c0) // ret
 	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
 		label: fallback, pc: uint32(pc), cont: uint32(pc),
-		source: e.f.Sources[in.Source].Wasm.Offset, status: nativeabi.Call,
+		source: e.f.SourceOffset(in.Source), status: nativeabi.Call,
 		registers: e.currentRegisterPlan(),
 	})
 	e.inlineSlots = max(e.inlineSlots, plan.slots)

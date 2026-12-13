@@ -33,7 +33,7 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 	}
 	end := pc + 1
 	constant := e.f.Code[end].Op == 0x41 || e.f.Code[end].Op == 0x42
-	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.Sources[e.f.Code[end].Source].Wasm.A)
+	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.SourceA(e.f.Code[end].Source))
 	if constant || localGet {
 		if e.f.Code[end].Dst == mul.Dst {
 			return 0, false
@@ -90,7 +90,7 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 	originalEnd := end
 	if end+1 < e.codeLimit() && (end+1)/256 == pc/256 {
 		next := e.f.Code[end+1]
-		local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(next.Source))
 		if reg, ok := e.registers[local]; ok && (next.Op == 0x21 || next.Op == 0x22) && next.A == add.Dst {
 			result, d = local, reg
 			end++
@@ -241,7 +241,7 @@ func (e *functionEmitter) overwrittenBeforeExitDepth(pc int, slot slots.Slot, de
 		if !guardedField && !guardedMem && (!plainOpcode(op) || scalarCanTrap(op) || isMemoryAccess(op) && !e.provenPCs[pc]) {
 			return false
 		}
-		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(in.Source))
 		address := in.A
 		if remap, ok := e.addresses[pc]; ok {
 			address = remap.local
@@ -337,7 +337,7 @@ func (e *functionEmitter) multiplyAddTail(pc int) (int, slots.Slot, bool, bool) 
 	}
 	end := pc + 1
 	constant := e.f.Code[end].Op == 0x41 || e.f.Code[end].Op == 0x42
-	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.Sources[e.f.Code[end].Source].Wasm.A)
+	localGet := e.f.Code[end].Op == 0x20 && e.f.Code[end].Dst == slots.Slot(e.f.SourceA(e.f.Code[end].Source))
 	if constant || localGet {
 		if e.f.Code[end].Dst == mul.Dst {
 			return 0, slots.NoSlot, false, false

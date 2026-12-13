@@ -75,7 +75,7 @@ func (e *functionEmitter) planLoopGlobals(start int, r memoryRegion) *loopGlobal
 		if e.runtimeGlobalValues[offset] {
 			continue
 		}
-		index := e.f.Sources[in.Source].Wasm.A
+		index := e.f.SourceA(in.Source)
 		if !e.config.Globals[index].Mutable {
 			continue
 		}
@@ -258,7 +258,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 							continue
 						}
 						qin := e.f.Code[q]
-						if rd, _ := loopSlotUse(qin, slots.Slot(e.f.Sources[qin.Source].Wasm.A), setSlot); rd {
+						if rd, _ := loopSlotUse(qin, slots.Slot(e.f.SourceA(qin.Source)), setSlot); rd {
 							predicateOverwrites = false
 							break
 						}
@@ -277,7 +277,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 			}
 		}
 		in := e.f.Code[pc]
-		read, write := loopSlotUse(in, slots.Slot(e.f.Sources[in.Source].Wasm.A), setSlot)
+		read, write := loopSlotUse(in, slots.Slot(e.f.SourceA(in.Source)), setSlot)
 		if pc < entry.getPC && (read || write) {
 			return 0, slots.NoSlot, slots.NoSlot, -1, false
 		}
@@ -290,7 +290,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 			}
 			if entry.typ == wasm.I32 {
 				op := in.Op
-				canonical = canonical && (op >= 0x45 && op <= 0x5a || op >= 0x67 && op <= 0x78 || op == 0x41 && e.f.Sources[in.Source].Wasm.Bits <= 0xffffffff)
+				canonical = canonical && (op >= 0x45 && op <= 0x5a || op >= 0x67 && op <= 0x78 || op == 0x41 && e.f.SourceBits(in.Source) <= 0xffffffff)
 			}
 		}
 		if pc == entry.getPC && setSlot != getSlot && (read || write) {
@@ -311,7 +311,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 				continue
 			}
 			in := e.f.Code[pc]
-			local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(in.Source))
 			if _, w := loopSlotUse(in, local, getSlot); w {
 				safe = false
 				break

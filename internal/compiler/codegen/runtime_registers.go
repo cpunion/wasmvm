@@ -13,9 +13,9 @@ func (e *functionEmitter) runtimePriorities(config Config, frequencies []uint64)
 	for pc, in := range e.f.Code {
 		w := frequency(frequencies, pc)
 		if e.memoryViews && (isMemoryAccess(in.Op) || in.Op == 0x3f || in.Op>>16 == 0xfe && (in.Op&0xffff <= 2 || in.Op&0xffff >= 0x10)) {
-			index := e.f.Sources[in.Source].Wasm.Memory
+			index := e.f.SourceMemory(in.Source)
 			if in.Op == 0x3f {
-				index = e.f.Sources[in.Source].Wasm.A
+				index = e.f.SourceA(in.Source)
 			}
 			if offset, ok := nativeabi.MemoryPairOffset(config.FunctionCount, config.TableCount, uint32(len(config.Globals)), e.memoryBindings, index); ok {
 				weights[offset] += 2 * w
@@ -38,7 +38,7 @@ func (e *functionEmitter) runtimePriorities(config Config, frequencies []uint64)
 		if in.Op != 0x11 || config.FunctionCount == 0 {
 			continue
 		}
-		source := e.f.Sources[in.Source].Wasm
+		source := e.f.SourceWasm(in.Source)
 		offset, valid := nativeabi.TablePairOffset(config.FunctionCount, source.B)
 		if !valid {
 			continue
@@ -70,7 +70,7 @@ func (e *functionEmitter) prepareRuntimeRegisters(config Config) {
 	if e.unmetered && e.a.arch == "arm64" {
 		for _, in := range e.f.Code {
 			offset, typ, ok := globalCell(e.f, in, config)
-			if !ok || in.Op != 0x23 || typ == wasm.V128 || config.Globals[e.f.Sources[in.Source].Wasm.A].Mutable {
+			if !ok || in.Op != 0x23 || typ == wasm.V128 || config.Globals[e.f.SourceA(in.Source)].Mutable {
 				continue
 			}
 			if _, cached := e.runtimeRegisters[offset]; cached {

@@ -172,7 +172,7 @@ func (e *functionEmitter) selectVectorConstants() {
 			weight = 8
 		}
 		if in.Op == 0xfd000c {
-			b := e.f.Sources[in.Source].Wasm.Vector
+			b := e.f.SourceVector(in.Source)
 			weights[[2]uint64{binary.LittleEndian.Uint64(b[:8]), binary.LittleEndian.Uint64(b[8:])}] += weight
 			if plan, ok := e.vectorAffinePlan(pc); ok {
 				weights[plan.addend] += weight
@@ -180,7 +180,7 @@ func (e *functionEmitter) selectVectorConstants() {
 		}
 		if e.a.arch == "arm64" {
 			if in.Op == 0xfd000d {
-				b := e.f.Sources[in.Source].Wasm.Vector
+				b := e.f.SourceVector(in.Source)
 				weights[[2]uint64{binary.LittleEndian.Uint64(b[:8]), binary.LittleEndian.Uint64(b[8:])}] += weight
 			} else if in.Op >= 0xfd0064 && in.Op <= 0xfd00c4 && (in.Op-0xfd0064)%32 == 0 {
 				size := (in.Op - 0xfd0064) / 32
@@ -246,7 +246,7 @@ func (e *functionEmitter) pooledVector(in, constant slots.Instruction) bool {
 	if !nativeVectorOpcode(in.Op) || constant.Op != 0xfd000c || constant.Dst != in.B || in.A == in.B || in.C == in.B || in.Dst == in.B {
 		return false
 	}
-	b := e.f.Sources[constant.Source].Wasm.Vector
+	b := e.f.SourceVector(constant.Source)
 	r, ok := e.vectorConstants[[2]uint64{binary.LittleEndian.Uint64(b[:8]), binary.LittleEndian.Uint64(b[8:])}]
 	if !ok {
 		return false
