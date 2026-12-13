@@ -22,6 +22,8 @@ func TestPrivateArgumentCarriersPreserveWordsAndParallelMoves(t *testing.T) {
 			regs := [2]byte{pool[0], pool[1]}
 			if arch == "amd64" {
 				regs = [2]byte{e.callReg(5), e.callReg(6)}
+			} else {
+				regs = [2]byte{1, 2}
 			}
 			if swap {
 				regs[0], regs[1] = regs[1], regs[0]
@@ -32,8 +34,13 @@ func TestPrivateArgumentCarriersPreserveWordsAndParallelMoves(t *testing.T) {
 			e.callConst(callUsed, 0)
 			e.callConst(callDepth, 1)
 			e.callConst(callTop, 0)
-			e.callPair(5, 1, e.callFrame(), 0, false)
-			e.callPair(6, 1, e.callFrame(), 16, false)
+			if arch == "arm64" {
+				e.callLoadPhys(1, e.callFrame(), 0)
+				e.callLoadPhys(2, e.callFrame(), 16)
+			} else {
+				e.callPair(5, 1, e.callFrame(), 0, false)
+				e.callPair(6, 1, e.callFrame(), 16, false)
+			}
 			// Isolate the private entry from its canonical-frame fallback. Real
 			// callers retain both words; here only the stale low words are poisoned
 			// after capturing them, so a hidden reload cannot pass this probe.

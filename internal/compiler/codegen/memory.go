@@ -725,6 +725,7 @@ func (e *functionEmitter) combineGuardedConstantMemory(pc int) (int, bool) {
 	}
 	savedPC := e.currentPC
 	e.currentPC = pc + 1
+	e.flushDeadTempsAfter(pc + 1)
 	e.beginGuardTrap(e.f.Sources[mem.Source].Wasm.Offset)
 	if e.a.arch == "arm64" {
 		if vector {

@@ -14,15 +14,29 @@ var (
 
 func (e *functionEmitter) floatRegisterPool() []byte {
 	if e.a.arch == "arm64" {
+		pool := arm64FloatRegisterPool[:]
+		if e.fastLeaf {
+			if e.fastLeafPlanned {
+				n := copy(e.floatPoolBuf[:], arm64FastLeafFloatPool[:16])
+				n += copy(e.floatPoolBuf[n:], e.fastLeafSavedFPRs)
+				pool = e.floatPoolBuf[:n:n]
+			} else {
+				pool = arm64FastLeafFloatPool[:]
+			}
+		} else if e.calleeSavedPlanned {
+			n := copy(e.floatPoolBuf[:], e.calleeSavedFPRs)
+			n += copy(e.floatPoolBuf[n:], arm64FloatRegisterPool[8:])
+			pool = e.floatPoolBuf[:n:n]
+		}
 		if len(e.vectorConstants) == 0 {
-			return arm64FloatRegisterPool[:len(arm64FloatRegisterPool):len(arm64FloatRegisterPool)]
+			return pool[:len(pool):len(pool)]
 		}
 		var used [32]bool
 		for _, r := range e.vectorConstants {
 			used[r] = true
 		}
 		n := 0
-		for _, r := range arm64FloatRegisterPool {
+		for _, r := range pool {
 			if !used[r] {
 				e.floatPoolBuf[n] = r
 				n++

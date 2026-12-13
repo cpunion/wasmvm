@@ -1017,7 +1017,7 @@ func (e *functionEmitter) inlineTailLeaf(pc int, callee *slots.Function, callees
 	if len(plan.values) == 1 {
 		writer := *e
 		writer.a = a
-		writer.registerMove(e.callReg(5), regs[plan.values[0]], true)
+		writer.registerMove(e.callReg(7), regs[plan.values[0]], true)
 	}
 	fallback := e.a.label()
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
@@ -1028,17 +1028,21 @@ func (e *functionEmitter) inlineTailLeaf(pc int, callee *slots.Function, callees
 	}
 	e.callMeta(true, false)
 	if len(plan.values) == 1 {
-		e.callMove(1, 5)
+		e.callMove(1, 7)
 	}
 	if e.nativeFunction == 0 {
 		e.callMemory(0, e.callReg(3), e.callRecordOffset(nativeabi.CallFunctionOffset), false, true)
 		e.callStore(0, e.callContext(), uint32(nativeabi.FunctionOffset))
 	}
 	e.a.word(0xa9400000 | (e.callRecordOffset(nativeabi.CallUsedOffset)/8)<<15 | 30<<10 | uint32(e.callReg(3))<<5 | uint32(e.callReg(callUsed))) // ldp x28, x30, [x14, #48]
-	e.callLoad(0, e.callContext(), uint32(nativeabi.ArenaOffset))
-	e.callAdd(4, callUsed, 0)
 	e.callAdvance(callDepth, -1)
 	e.callAdvance(callTop, -1)
+	if e.calleeSavedCalls {
+		skipPop := e.a.label()
+		e.emitBranchIfAtEntrySP(skipPop)
+		e.emitCalleeSavedEpilogue(false)
+		e.a.mark(skipPop)
+	}
 	e.a.word(0xd65f03c0) // ret
 	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
 		label: fallback, pc: uint32(pc), cont: uint32(pc),

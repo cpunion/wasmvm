@@ -29,7 +29,10 @@ func arm64ConstWords(v uint64) uint64 {
 		skip = ones
 	}
 	words := count - skip
-	if words == 0 {
+	if words <= 1 {
+		return 1
+	}
+	if _, ok := armLogicalImmediate(v, v > math.MaxUint32); ok {
 		return 1
 	}
 	return uint64(words)

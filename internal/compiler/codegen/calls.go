@@ -14,9 +14,11 @@ type CallRelocation struct{ Offset, Function uint32 }
 type nativeCallResume struct {
 	label, pc    int
 	plan         *registerPlan
+	callerPlan   *registerPlan
 	result       slots.Slot
 	storeResult  bool
 	noPrefix     bool
+	preserveCS   bool
 	destinations []slots.Slot
 }
 type linkedRelocation struct {
@@ -28,15 +30,137 @@ type linkedRelocation struct {
 // retain their low words in work registers 5/6 through metadata publication
 // (and position 2 in work register 7 on unmetered ARM64 frame-register bodies).
 // Their complete canonical frame copies remain authoritative at every exit.
+func (e *functionEmitter) fastArgRegister(count, index int, typ wasm.ValueType) (byte, bool) {
+	if !e.fastCallRecord() || count > 8 || index >= 8 || (typ != wasm.I32 && typ != wasm.I64) {
+		return 0, false
+	}
+	return byte(1 + index), true
+}
+
+// calleeZeroEnd returns the exclusive slot upper bound that must be zeroed on
+// entry to callee. Unmetered functions without handlers/prompts only need
+// declared non-param locals and reference-typed temporary slots zeroed.
+func (e *functionEmitter) calleeZeroEnd(callee *slots.Function) uint32 {
+	total := uint32(len(callee.Slots))
+	if !e.unmetered || len(callee.Handlers) != 0 || len(callee.Prompts) != 0 {
+		return total
+	}
+	end := max(callee.LocalCount, uint32(len(callee.Signature.Params)))
+	if end > total {
+		end = total
+	}
+	for i := int(end); i < len(callee.Slots); i++ {
+		if callee.Slots[i].IsReference() {
+			end = uint32(i) + 1
+		}
+	}
+	return end
+}
+
+// emitParallelMoves copies srcs[i] -> dsts[i] simultaneously using scratch as
+// cycle-breaker. All dsts must be distinct and disjoint from scratch.
+func (e *functionEmitter) emitParallelMoves(dsts, srcs []byte, scratch byte) {
+	var d [24]byte
+	var s [24]byte
+	n := 0
+	for i := range dsts {
+		if dsts[i] != srcs[i] {
+			d[n], s[n] = dsts[i], srcs[i]
+			n++
+		}
+	}
+	for n > 0 {
+		moved := false
+		for i := 0; i < n; i++ {
+			blocked := false
+			for j := 0; j < n; j++ {
+				if j != i && s[j] == d[i] {
+					blocked = true
+					break
+				}
+			}
+			if !blocked {
+				e.registerMove(d[i], s[i], true)
+				n--
+				d[i], s[i] = d[n], s[n]
+				moved = true
+				break
+			}
+		}
+		if !moved {
+			cycleReg := d[0]
+			e.registerMove(scratch, cycleReg, true)
+			for j := 0; j < n; j++ {
+				if s[j] == cycleReg {
+					s[j] = scratch
+				}
+			}
+		}
+	}
+}
+
+// emitParallelFloatMoves copies 128-bit FP/SIMD registers srcs[i] -> dsts[i]
+// simultaneously using scratch (v0/xmm0) as cycle-breaker.
+func (e *functionEmitter) emitParallelFloatMoves(dsts, srcs []byte, scratch byte) {
+	var d [32]byte
+	var s [32]byte
+	n := 0
+	for i := range dsts {
+		if dsts[i] != srcs[i] {
+			d[n], s[n] = dsts[i], srcs[i]
+			n++
+		}
+	}
+	for n > 0 {
+		moved := false
+		for i := 0; i < n; i++ {
+			blocked := false
+			for j := 0; j < n; j++ {
+				if j != i && s[j] == d[i] {
+					blocked = true
+					break
+				}
+			}
+			if !blocked {
+				e.vectorMove(d[i], s[i])
+				n--
+				d[i], s[i] = d[n], s[n]
+				moved = true
+				break
+			}
+		}
+		if !moved {
+			cycleReg := d[0]
+			e.vectorMove(scratch, cycleReg)
+			for j := 0; j < n; j++ {
+				if s[j] == cycleReg {
+					s[j] = scratch
+				}
+			}
+		}
+	}
+}
+
+// callLoadPhys loads a 64-bit value at [base, #offset] into physical ARM64
+// register dst without touching x16/x17.
+func (e *functionEmitter) callLoadPhys(dst, base byte, offset uint32) {
+	if offset>>3 >= 4096 {
+		e.a.aconst(uint32(e.callReg(7)), uint64(offset), true)
+		e.a.word(0x8b000000 | uint32(e.callReg(7))<<16 | uint32(base)<<5 | uint32(e.callReg(7)))
+		base, offset = e.callReg(7), 0
+	}
+	e.a.word(0xf9400000 | (offset>>3)<<10 | uint32(base)<<5 | uint32(dst))
+}
+
 func (e *functionEmitter) callArgumentRegister(count, index int, typ wasm.ValueType) (byte, bool) {
 	if !e.frameRegisters || count > 8 || typ == wasm.F32 || typ == wasm.F64 || typ == wasm.V128 {
 		return 0, false
 	}
+	if e.fastCallRecord() {
+		return 0, false
+	}
 	if index < 2 {
 		return byte(5 + index), true
-	}
-	if index == 2 && e.fastCallRecord() && (typ == wasm.I32 || typ == wasm.I64) {
-		return 7, true
 	}
 	return 0, false
 }
@@ -258,12 +382,29 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 	}
 	args := e.f.Args[in.Extra : in.Extra+count]
 	dests := e.f.Args[in.Extra+in.Count : uint32(end)]
-	needsCancelled := indirect || len(args) > 8 || !indirect && uint32(len(callee.Slots))-count >= 256
+	zeroEnd := uint32(0)
+	if !indirect {
+		zeroEnd = e.calleeZeroEnd(callee)
+	}
+	needsCancelled := indirect || len(args) > 8 || !indirect && zeroEnd-count >= 256
+	result := slots.NoSlot
+	if e.frameRegisters && resultsCount == 1 {
+		slot := e.f.Args[in.Extra+in.Count]
+		if typ := e.f.Slots[slot]; typ != wasm.F32 && typ != wasm.F64 && typ != wasm.V128 {
+			result = slot
+		}
+	}
+	fastReturn := e.fastCallRecord()
+	useRAS := fastReturn && (resultsCount == 0 || result != slots.NoSlot)
+	preserveCS := e.calleeSavedCalls && useRAS
+	callerPlan := e.currentRegisterPlan()
+	var deferredCS []slots.Slot
 	if !indirect || preserveRegs {
-		if e.unmetered && e.frameRegisters && len(e.f.Handlers) == 0 && len(e.f.Prompts) == 0 && (!needsCancelled || indirect && len(args) <= 8) && len(e.registerSlots) != 0 {
+		canElideDead := e.unmetered && e.frameRegisters && len(e.f.Handlers) == 0 && len(e.f.Prompts) == 0 && (!needsCancelled || indirect && len(args) <= 8)
+		if (canElideDead || preserveCS) && len(e.registerSlots) != 0 {
 			var live []slots.Slot
 			var scan functionEmitter
-			canScan := pc+1 < len(e.f.Code) && (pc+1)%256 != 0 && !e.regionStarts[pc+1]
+			canScan := canElideDead && pc+1 < len(e.f.Code) && (pc+1)%256 != 0 && !e.regionStarts[pc+1]
 			if canScan {
 				scan = functionEmitter{
 					a:               e.a,
@@ -279,19 +420,52 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 			if indirect {
 				indirectInput = e.f.Args[in.Extra+in.Count-1]
 			}
+			needsFrameArg := func(s slots.Slot) bool {
+				for i, a := range args {
+					if e.frameRead(a) != s && a != s {
+						continue
+					}
+					if len(args) > 8 || !fastReturn {
+						return true
+					}
+					if _, ok := e.fastArgRegister(len(args), i, e.f.Slots[a]); !ok {
+						return true
+					}
+					if reg, ok := e.registers[e.frameRead(a)]; !ok || reg == 14 || reg == 15 || reg == 16 || reg == 17 {
+						return true
+					}
+				}
+				return false
+			}
 			for _, s := range e.registerSlots {
-				dead := !e.f.Slots[s].IsReference() && (slices.Contains(dests, s) || canScan && scan.overwrittenBeforeExit(pc+1, s))
+				if preserveCS {
+					isCS := false
+					if r, ok := e.registers[s]; ok && isARM64CalleeSavedGPR(r) {
+						isCS = true
+					} else if r, ok := e.floatRegisters[s]; ok && isARM64CalleeSavedFPR(r) {
+						isCS = true
+					} else if r, ok := e.vectorRegisters[s]; ok && isARM64CalleeSavedFPR(r) {
+						isCS = true
+					}
+					if isCS {
+						if needsFrameArg(s) {
+							// Materialize into the frame for callCopy/non-carrier arg
+							// loads while still keeping the callee-saved reg live.
+							live = append(live, s)
+						} else {
+							deferredCS = append(deferredCS, s)
+						}
+						continue
+					}
+				}
+				dead := canElideDead && !e.f.Slots[s].IsReference() && (slices.Contains(dests, s) || canScan && scan.overwrittenBeforeExit(pc+1, s))
 				if dead && indirect && (s == indirectInput || slices.Contains(args, s)) {
 					// If callZeroDynamic cancels, execution resumes at pc and
 					// re-reads the indirect selector and arguments from the frame.
 					dead = false
 				}
-				if dead && slices.Contains(args, s) {
-					typ := e.f.Slots[s]
-					reg, inInt := e.registers[e.frameRead(s)]
-					if !(e.a.arch == "arm64" && inInt && reg != 14 && reg != 15 && reg != 17 && (typ == wasm.I32 || typ == wasm.I64)) {
-						dead = false
-					}
+				if dead && needsFrameArg(s) {
+					dead = false
 				}
 				if !dead {
 					live = append(live, s)
@@ -319,21 +493,16 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 		e.callLoad(4, e.callContext(), uint32(nativeabi.ArenaOffset))
 		e.callAdd(4, 4, 0)
 	}
+	clobberedX16 := indirect
 	if indirect {
 		// callReg(5) still holds callee.Slots (spillRegisters never touches callReg(5)).
 		e.callZeroDynamic(count, cancelled)
 	} else {
-		e.callZero(uint32(len(callee.Slots)), count, cancelled)
-	}
-	result := slots.NoSlot
-	if e.frameRegisters && resultsCount == 1 {
-		slot := e.f.Args[in.Extra+in.Count]
-		if typ := e.f.Slots[slot]; typ != wasm.F32 && typ != wasm.F64 && typ != wasm.V128 {
-			result = slot
+		if zeroEnd-count > 4 || (uint64(zeroEnd))*16 > 512 {
+			clobberedX16 = true
 		}
+		e.callZero(zeroEnd, count, cancelled)
 	}
-	fastReturn := e.fastCallRecord()
-	useRAS := fastReturn && (resultsCount == 0 || result != slots.NoSlot)
 	afterCall := 0
 	if useRAS {
 		afterCall = a.label()
@@ -369,65 +538,64 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 	}
 	if len(args) <= 8 {
 		if fastReturn {
-			// Publish call metadata before copying arguments so x16, x17 and x13
+			// Publish call metadata before copying arguments so x1..x8
 			// remain intact as argument carriers across the call transfer.
 			emitCallRecord(true)
-		}
-		copyArg := func(i int) {
-			slot := args[i]
-			typ := e.f.Slots[slot]
-			carrier, hasCarrier := e.callArgumentRegister(len(args), i, typ)
-			if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && (typ == wasm.I32 || typ == wasm.I64) {
-				if reg, ok := e.registers[e.frameRead(slot)]; ok && reg != 14 && reg != 15 && reg != 17 {
-					// Guest registers survive spillRegisters and callZero on ARM64;
-					// write the child slot directly without reloading from the caller frame.
-					a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(reg)) // stp xReg, xzr, [x15, #i*16]
-					if hasCarrier {
-						e.registerMove(e.callReg(carrier), reg, true)
+			var moveDsts [8]byte
+			var moveSrcs [8]byte
+			moveCount := 0
+			var spilledMask uint8
+			for i, slot := range args {
+				typ := e.f.Slots[slot]
+				if carrier, ok := e.fastArgRegister(len(args), i, typ); ok {
+					if reg, resident := e.registers[e.frameRead(slot)]; resident && reg != 14 && reg != 15 && reg != 17 && reg != 16 {
+						a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(reg)) // stp xReg, xzr, [x15, #i*16]
+						moveDsts[moveCount], moveSrcs[moveCount] = carrier, reg
+						moveCount++
+					} else {
+						spilledMask |= 1 << uint(i)
 					}
-					return
+					continue
 				}
-				low := byte(0)
-				if hasCarrier && (i != 2 || slot < 2048) {
-					low = carrier
+				e.callPair(0, 1, e.callFrame(), uint32(slot)*16, false)
+				e.callPair(0, 1, e.callReg(4), uint32(i)*16, true)
+			}
+			if moveCount != 0 {
+				e.emitParallelMoves(moveDsts[:moveCount], moveSrcs[:moveCount], 9)
+			}
+			for i, slot := range args {
+				if spilledMask&(1<<uint(i)) == 0 {
+					continue
 				}
-				e.callLoad(low, e.callFrame(), uint32(slot)*16)
-				a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(e.callReg(low))) // stp xLow, xzr, [x15, #i*16]
-				if hasCarrier && low != carrier {
-					e.registerMove(e.callReg(carrier), e.callReg(low), true)
-				}
-				return
-			}
-			low := byte(0)
-			if hasCarrier && i != 2 {
-				low = carrier
-			}
-			e.callPair(low, 1, e.callFrame(), uint32(slot)*16, false)
-			e.callPair(low, 1, e.callReg(4), uint32(i)*16, true)
-			if hasCarrier && i == 2 {
-				e.callLoad(7, e.callReg(4), uint32(i)*16)
-			}
-		}
-		if fastReturn {
-			// Copy non-carrier args first, then args 0, 1, 2 so x13 (carrier 2)
-			// is populated last and never clobbered by large-offset address loads.
-			for i := 3; i < len(args); i++ {
-				copyArg(i)
-			}
-			for i := 0; i < len(args) && i < 3; i++ {
-				copyArg(i)
+				carrier := byte(1 + i)
+				e.callLoadPhys(carrier, e.callFrame(), uint32(slot)*16)
+				a.word(0xa9007c00 | (uint32(i)*2)<<15 | uint32(e.callReg(4))<<5 | uint32(carrier)) // stp xCarrier, xzr, [x15, #i*16]
 			}
 		} else {
-			for i := range args {
-				copyArg(i)
+			for i, slot := range args {
+				typ := e.f.Slots[slot]
+				carrier, hasCarrier := e.callArgumentRegister(len(args), i, typ)
+				low := byte(0)
+				if hasCarrier && i != 2 {
+					low = carrier
+				}
+				e.callPair(low, 1, e.callFrame(), uint32(slot)*16, false)
+				e.callPair(low, 1, e.callReg(4), uint32(i)*16, true)
+				if hasCarrier && i == 2 {
+					e.callLoad(7, e.callReg(4), uint32(i)*16)
+				}
 			}
 			emitCallRecord(true)
 		}
 	} else {
+		clobberedX16 = true
 		e.callAddress(inputs, 6)
 		e.callAddress(parameters, 7)
 		e.callCopy(count, cancelled)
 		emitCallRecord(false)
+	}
+	if clobberedX16 && e.pinMemoryBase {
+		e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
 	}
 	if e.frameRegisters {
 		e.callAdvance(callTop, 1)
@@ -440,6 +608,24 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 	if !e.frameRegisters {
 		e.contextConst(nativeabi.ContinuationOffset, 0)
 	}
+	inlineResume := useRAS && e.unmetered && len(args) <= 8
+	resumePlan := callerPlan
+	if e.allocationPlans != nil {
+		resumePlan = e.allocationPlans[pc+1]
+	}
+	if e.calleeSavedCalls {
+		coldResume := 0
+		if preserveCS {
+			coldResume = a.label()
+			e.callResumes = append(e.callResumes, nativeCallResume{
+				label: coldResume, pc: pc + 1, plan: resumePlan, result: result,
+				storeResult: result != slots.NoSlot, noPrefix: true, preserveCS: false,
+				destinations: dests,
+			})
+		}
+		unwindLabel := e.registerCalleeSavedStub(callerPlan, coldResume, preserveCS)
+		e.callAddress(unwindLabel, 7) // x13 = parentUnwind
+	}
 	if indirect {
 		e.callLoad(1, e.callContext(), uint32(nativeabi.PayloadOffset))
 		if e.nativeFunction == 0 {
@@ -451,7 +637,9 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 		if useRAS {
 			a.word(0xd63f0000 | uint32(e.callReg(1))<<5) // blr x10
 			a.mark(afterCall)
-			a.branch(resume, false, 0)
+			if !inlineResume {
+				a.branch(resume, false, 0)
+			}
 		} else {
 			e.callJump(1)
 		}
@@ -468,20 +656,24 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 			a.word(0x94000000) // bl target
 			e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, target})
 			a.mark(afterCall)
-			a.branch(resume, false, 0)
+			if !inlineResume {
+				a.branch(resume, false, 0)
+			}
 		} else {
 			a.branch(e.start, false, 0)
 			e.linkedRelocations = append(e.linkedRelocations, linkedRelocation{jump, target})
 		}
 	}
-	if e.unmetered {
-		plan := e.currentRegisterPlan()
-		if e.allocationPlans != nil {
-			plan = e.allocationPlans[pc+1]
-		}
+	if inlineResume {
+		e.emitCallResumeBody(nativeCallResume{
+			label: resume, pc: pc + 1, plan: resumePlan, callerPlan: callerPlan, result: result,
+			storeResult: result != slots.NoSlot, noPrefix: true, preserveCS: preserveCS,
+			destinations: dests,
+		}, true)
+	} else if e.unmetered {
 		e.callResumes = append(e.callResumes, nativeCallResume{
-			label: resume, pc: pc + 1, plan: plan, result: result,
-			storeResult: useRAS && result != slots.NoSlot, noPrefix: useRAS,
+			label: resume, pc: pc + 1, plan: resumePlan, callerPlan: callerPlan, result: result,
+			storeResult: useRAS && result != slots.NoSlot, noPrefix: useRAS, preserveCS: preserveCS,
 			destinations: dests,
 		})
 	} else {
@@ -498,11 +690,11 @@ func (e *functionEmitter) linkedCallBody(pc int, callee *slots.Function, indirec
 		}
 	}
 	source := e.f.Sources[in.Source].Wasm.Offset
-	plan := e.currentRegisterPlan()
+	plan := callerPlan
 	if needsCancelled {
 		e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
 			label: cancelled, pc: uint32(pc), cont: uint32(pc + 1), source: source,
-			status: nativeabi.Call, raw: true, fence: true, registers: plan,
+			status: nativeabi.Call, raw: true, fence: true, registers: plan, deferred: deferredCS,
 		})
 	}
 	e.linkedCallExits = append(e.linkedCallExits, linkedCallExit{
@@ -522,9 +714,10 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	}
 	in := e.f.Code[pc]
 	count := in.Count
+	zeroEnd := e.calleeZeroEnd(callee)
 	if int(count) != len(callee.Signature.Params) || int(count) > len(callee.Slots) ||
 		count > 8 || uint64(in.Extra)+uint64(count) > uint64(len(e.f.Args)) ||
-		uint32(len(callee.Slots))-count >= 256 {
+		zeroEnd-count >= 256 {
 		return false
 	}
 	a := e.a
@@ -532,6 +725,9 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	e.callLoad(2, e.callContext(), uint32(nativeabi.CallViewOffset))
 	e.callBranchZero(2, fallback, false)
 	e.callBranchZero(callTop, fallback, false)
+	if e.calleeSavedCalls {
+		e.emitBranchIfAtEntrySP(fallback)
+	}
 	e.callStateLoad(0, nativeabi.UsedOffset)
 	e.callConst(1, uint64(len(callee.Slots))*16)
 	e.callAdd(0, 0, 1)
@@ -544,7 +740,16 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 		e.branch(fallback, "lo")
 	}
 	e.callCancelled(fallback)
-	e.spillRegisters()
+	args := e.f.Args[in.Extra : in.Extra+count]
+	if len(e.registerSlots) != 0 {
+		var argSpills []slots.Slot
+		for _, s := range e.registerSlots {
+			if slices.Contains(args, s) {
+				argSpills = append(argSpills, s)
+			}
+		}
+		e.spillRegisterSlots(argSpills)
+	}
 	e.callMeta(true, true)
 	// Mark the surviving parent record as having a tail-replaced child so frame
 	// adoption validates result compatibility rather than the original target.
@@ -552,13 +757,23 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 	e.callConst(1, 1<<31)
 	e.callOr(0, 1)
 	e.callMemory(0, e.callReg(3), e.callRecordOffset(nativeabi.CallPCOffset), true, true)
-	args := e.f.Args[in.Extra : in.Extra+count]
-	e.tailMoveArgs(args)
+	usedCycleRegs := e.tailMoveArgs(args)
 	e.registerMove(e.callReg(4), e.callFrame(), true)
-	e.callZero(uint32(len(callee.Slots)), count, fallback)
-	for i := 0; i < len(args) && i < 3; i++ {
-		if carrier, ok := e.callArgumentRegister(len(args), i, callee.Signature.Params[i]); ok {
-			e.callLoad(carrier, e.callFrame(), uint32(i)*16)
+	e.callZero(zeroEnd, count, fallback)
+	if e.fastCallRecord() {
+		for i := range args {
+			if carrier, ok := e.fastArgRegister(len(args), i, callee.Signature.Params[i]); ok {
+				e.callLoadPhys(carrier, e.callFrame(), uint32(i)*16)
+			}
+		}
+		if e.pinMemoryBase && (usedCycleRegs || zeroEnd-count > 4 || uint64(zeroEnd)*16 > 512) {
+			e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
+		}
+	} else {
+		for i := 0; i < len(args) && i < 3; i++ {
+			if carrier, ok := e.callArgumentRegister(len(args), i, callee.Signature.Params[i]); ok {
+				e.callLoad(carrier, e.callFrame(), uint32(i)*16)
+			}
 		}
 	}
 	target := e.f.Sources[in.Source].Wasm.A
@@ -566,6 +781,10 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 		e.contextConst(nativeabi.FunctionOffset, uint64(target))
 	}
 	e.callEntryFrame(0)
+	if e.calleeSavedCalls {
+		// Restore parent's x19..x25/v8..v15 and parentUnwind (x13) before tail jump.
+		e.emitCalleeSavedEpilogue(true)
+	}
 	jump := a.label()
 	a.mark(jump)
 	a.branch(e.start, false, 0)
@@ -580,8 +799,9 @@ func (e *functionEmitter) linkedTailCall(pc int, callee *slots.Function) bool {
 // Move up to 8 16-byte arguments into slots 0..len(args)-1 of the current frame
 // in place. Acyclic destinations copy first; any remaining subset is a disjoint
 // union of cycles broken with work registers 5 and 6 before callZero.
-func (e *functionEmitter) tailMoveArgs(args []slots.Slot) {
+func (e *functionEmitter) tailMoveArgs(args []slots.Slot) bool {
 	var done [8]bool
+	usedCycle := false
 	for i, src := range args {
 		if uint32(src) == uint32(i) {
 			done[i] = true
@@ -616,6 +836,7 @@ func (e *functionEmitter) tailMoveArgs(args []slots.Slot) {
 		if done[start] {
 			continue
 		}
+		usedCycle = true
 		e.callPair(5, 6, e.callFrame(), uint32(start)*16, false)
 		cur := start
 		for {
@@ -631,6 +852,7 @@ func (e *functionEmitter) tailMoveArgs(args []slots.Slot) {
 			cur = next
 		}
 	}
+	return usedCycle
 }
 
 func (e *functionEmitter) linkedReturn(pc int) {
@@ -671,9 +893,13 @@ func (e *functionEmitter) linkedReturn(pc int) {
 	clobberedCached := cached == 9 || cached == 10 || cached == 11 || cached == 14 || cached == 15 || cached == 17 ||
 		e.leafCallRegisters && (cached == 26 || cached == 27 || cached == 28)
 	if scalar && hasCached && (!fastReturn || clobberedCached) {
-		// Work word 5 survives parent-metadata preparation. Capture the
-		// already materialized low word without loading its spill again.
-		e.registerMove(e.callReg(5), cached, true)
+		// Work word 5 (or x13 on fastReturn so x16 MemoryBase stays intact)
+		// survives parent-metadata preparation.
+		saveReg := e.callReg(5)
+		if fastReturn {
+			saveReg = e.callReg(7)
+		}
+		e.registerMove(saveReg, cached, true)
 	}
 	if e.leafCallRegisters {
 		if needsCancelled {
@@ -687,7 +913,7 @@ func (e *functionEmitter) linkedReturn(pc int) {
 		if scalar {
 			if hasCached {
 				if clobberedCached {
-					e.callMove(1, 5)
+					e.callMove(1, 7)
 				} else {
 					e.registerMove(e.callReg(1), cached, true)
 				}
@@ -704,12 +930,17 @@ func (e *functionEmitter) linkedReturn(pc int) {
 			e.callStore(0, e.callContext(), uint32(nativeabi.FunctionOffset))
 		}
 		// Load both CallUsed (x28) and CallResume (x30) in one pair load, then
-		// return via ARM64 ret so callers using bl/blr get hardware RAS prediction.
+		// return via ARM64 ret. Caller restores x12 via sub x12, x12, #callerBytes
+		// without reloading ArenaOffset from memory.
 		a.word(0xa9400000 | (e.callRecordOffset(nativeabi.CallUsedOffset)/8)<<15 | 30<<10 | uint32(e.callReg(3))<<5 | uint32(e.callReg(callUsed))) // ldp x28, x30, [x14, #48]
-		e.callLoad(0, e.callContext(), uint32(nativeabi.ArenaOffset))
-		e.callAdd(4, callUsed, 0)
 		e.callAdvance(callDepth, -1)
 		e.callAdvance(callTop, -1)
+		if e.calleeSavedCalls {
+			skipPop := a.label()
+			e.emitBranchIfAtEntrySP(skipPop)
+			e.emitCalleeSavedEpilogue(false)
+			a.mark(skipPop)
+		}
 		a.word(0xd65f03c0) // ret
 	} else {
 		e.callLoad(4, e.callReg(3), e.callRecordOffset(nativeabi.CallUsedOffset))
@@ -727,11 +958,21 @@ func (e *functionEmitter) linkedReturn(pc int) {
 			e.callStore(0, e.callContext(), uint32(nativeabi.FunctionOffset))
 		}
 		if fastReturn {
+			if e.pinMemoryBase {
+				// Non-scalar copy path (callCopy/callScalarResult) may clobber x16.
+				e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
+			}
 			a.word(0xa9400000 | (e.callRecordOffset(nativeabi.CallUsedOffset)/8)<<15 | 30<<10 | uint32(e.callReg(3))<<5 | uint32(e.callReg(callUsed))) // ldp x28, x30, [x14, #48]
 			e.callAdvance(callDepth, -1)
 			e.callAdvance(callTop, -1)
 			if e.leafCallRegisters && needsCancelled {
 				e.popLoopCallRegisters()
+			}
+			if e.calleeSavedCalls {
+				skipPop := a.label()
+				e.emitBranchIfAtEntrySP(skipPop)
+				e.emitCalleeSavedEpilogue(false)
+				a.mark(skipPop)
 			}
 			a.word(0xd65f03c0) // ret
 		} else {
@@ -839,16 +1080,25 @@ func (e *functionEmitter) callDestinations(count uint32) {
 // Private returns have a compiler-known PC and a fully materialized caller
 // frame. Restore the ordinary memory/constants/register environment, then
 // branch to that exact continuation without the host-entry dispatcher.
-func (e *functionEmitter) emitCallResumes(pcs []int) {
-	previous := e.currentRegisterPlan()
-	defer e.useRegisterPlan(previous)
-	for _, resume := range e.callResumes {
-		if !resume.noPrefix {
-			e.callIndices(resume.destinations)
+func (e *functionEmitter) emitCallResumeBody(resume nativeCallResume, inline bool) {
+	if resume.noPrefix && e.fastCallRecord() {
+		// Callee skipped ArenaOffset reload; x12 is parentFrame + callerBytes.
+		callerBytes := uint64(len(e.f.Slots)) * 16
+		if callerBytes == 0 {
+			// x12 already equals parentFrame.
+		} else if callerBytes <= 4095 {
+			e.a.word(0xd1000000 | uint32(callerBytes)<<10 | uint32(e.callFrame())<<5 | uint32(e.callFrame())) // sub x12, x12, #callerBytes
+		} else {
+			e.callConst(0, callerBytes)
+			e.a.word(0xcb000000 | uint32(e.callReg(0))<<16 | uint32(e.callFrame())<<5 | uint32(e.callFrame())) // sub x12, x12, x9
 		}
-		e.a.mark(resume.label)
+	} else {
 		e.callEntryFrame(0)
-		var incoming *registerPlan
+	}
+	var incoming *registerPlan
+	if resume.preserveCS {
+		incoming = e.installCalleeSavedResult(resume.callerPlan, resume.plan, resume.result, e.callReg(1), resume.storeResult, resume.pc)
+	} else {
 		inReg := false
 		if resume.result != slots.NoSlot && resume.plan != nil {
 			if reg, ok := resume.plan.homes[resume.result]; ok && slices.Contains(e.integerRegisterPool(), reg) {
@@ -874,17 +1124,31 @@ func (e *functionEmitter) emitCallResumes(pcs []int) {
 				}
 			}
 		}
-		e.callEnvironment()
-		e.useRegisterPlan(incoming)
-		e.transitionRegistersAt(resume.plan, resume.pc)
-		e.a.branch(pcs[resume.pc], false, 0)
+	}
+	e.callEnvironment()
+	e.useRegisterPlan(incoming)
+	e.transitionRegistersAt(resume.plan, resume.pc)
+	if !inline {
+		e.a.branch(e.callResumePCs[resume.pc], false, 0)
+	}
+}
+
+func (e *functionEmitter) emitCallResumes(pcs []int) {
+	previous := e.currentRegisterPlan()
+	defer e.useRegisterPlan(previous)
+	e.callResumePCs = pcs
+	for _, resume := range e.callResumes {
+		if !resume.noPrefix {
+			e.callIndices(resume.destinations)
+		}
+		e.a.mark(resume.label)
+		e.emitCallResumeBody(resume, false)
 	}
 }
 
 // A fresh private call has a checked, initialized frame and policy established
-// by the ordinary entry. Reuse the same binding setup as private returns, then
-// enter the first original PC without a context-PC load or dispatch. Cold host
-// resumptions retain the ordinary checked entry and all original continuations.
+// by the ordinary entry. Emitted immediately before pcs[0] so calls fall
+// straight through into the function body without an unconditional branch.
 func (e *functionEmitter) emitCallStart(pcs []int, initial *registerPlan) int {
 	if !e.frameRegisters {
 		return e.linkedStart
@@ -896,6 +1160,9 @@ func (e *functionEmitter) emitCallStart(pcs []int, initial *registerPlan) int {
 	if e.leafCallRegisters {
 		e.saveLoopCallRegisters()
 	}
+	if e.calleeSavedCalls {
+		e.emitCalleeSavedPrologue()
+	}
 	e.useRegisterPlan(nil)
 	if e.allocationPlans != nil {
 		initial = e.allocationPlans[0]
@@ -905,22 +1172,23 @@ func (e *functionEmitter) emitCallStart(pcs []int, initial *registerPlan) int {
 	incoming = e.callZeroEntryRegisters(initial, incoming)
 	e.useRegisterPlan(incoming)
 	// Allocation entry stubs reload and dispatch an arbitrary context PC.
-	// Fresh calls establish only the first plan, then enter the original PC.
+	// Fresh calls establish only the first plan, then fall through to pcs[0].
 	e.transitionRegisters(initial)
-	e.a.branch(pcs[0], false, 0)
 	return entry
 }
 
-// Fresh private calls already cleared every non-parameter slot in the callee
-// frame. Materialize zero directly into non-parameter register homes instead
-// of reloading just-zeroed frame words from memory.
+// Fresh private calls already cleared declared non-parameter locals and
+// reference temps in the callee frame. Materialize zero directly into those
+// register homes instead of reloading just-zeroed frame words from memory.
 func (e *functionEmitter) callZeroEntryRegisters(initial, incoming *registerPlan) *registerPlan {
 	if initial == nil || len(e.f.Code) == 0 {
 		return incoming
 	}
 	params := slots.Slot(len(e.f.Signature.Params))
+	zeroEnd := slots.Slot(e.calleeZeroEnd(e.f))
 	for _, slot := range initial.slots {
-		if e.frameRead(slot) < params {
+		canon := e.frameRead(slot)
+		if canon < params || canon >= zeroEnd {
 			continue
 		}
 		if reg, ok := initial.homes[slot]; ok {
@@ -964,10 +1232,38 @@ func (e *functionEmitter) callArgumentPlan(initial *registerPlan) *registerPlan 
 	if initial == nil {
 		return nil
 	}
+	pool := e.integerRegisterPool()
+	if e.fastCallRecord() {
+		var dsts [8]byte
+		var srcs [8]byte
+		var movedSlots [8]slots.Slot
+		n := 0
+		for i, typ := range e.f.Signature.Params {
+			src, ok := e.fastArgRegister(len(e.f.Signature.Params), i, typ)
+			if !ok {
+				continue
+			}
+			slot := slots.Slot(i)
+			reg, ok := initial.homes[slot]
+			if ok && e.frameRead(slot) == slot && slices.Contains(pool, reg) {
+				dsts[n], srcs[n], movedSlots[n] = reg, src, slot
+				n++
+			}
+		}
+		if n == 0 {
+			return nil
+		}
+		e.emitParallelMoves(dsts[:n], srcs[:n], 9)
+		incoming := &registerPlan{homes: make(map[slots.Slot]byte, n), slots: make([]slots.Slot, 0, n)}
+		for i := 0; i < n; i++ {
+			incoming.homes[movedSlots[i]] = dsts[i]
+			incoming.slots = append(incoming.slots, movedSlots[i])
+		}
+		return incoming
+	}
 	var targets [3]byte
 	var active [3]bool
 	var sources [3]byte
-	pool := e.integerRegisterPool()
 	for i, typ := range e.f.Signature.Params {
 		carrier, ok := e.callArgumentRegister(len(e.f.Signature.Params), i, typ)
 		if !ok {
@@ -985,14 +1281,8 @@ func (e *functionEmitter) callArgumentPlan(initial *registerPlan) *registerPlan 
 			sources[1] = e.callReg(0)
 		}
 	}
-	order := [...]int{0, 1, 2}
-	if e.a.arch == "arm64" {
-		// On ARM64 only x17 (carrier 1) can appear in a leaf integer pool;
-		// emit index 1 first so x17 is freed before writing carrier 0 or 2.
-		order = [...]int{1, 0, 2}
-	}
 	var incoming *registerPlan
-	for _, i := range order {
+	for i := 0; i < 3; i++ {
 		if !active[i] {
 			continue
 		}
@@ -1009,7 +1299,11 @@ func (e *functionEmitter) callArgumentPlan(initial *registerPlan) *registerPlan 
 
 func (e *functionEmitter) callEnvironment() {
 	if e.usesMemory && (!e.memoryViews || e.sharedDefaultMemory) {
-		if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && !e.usesMemoryLength {
+		if e.pinMemoryBase {
+			if e.usesMemoryLength {
+				e.callLoad(6, e.callContext(), uint32(nativeabi.MemorySizeOffset))
+			}
+		} else if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && !e.usesMemoryLength {
 			e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
 		} else if e.frameRegisters && !e.memoryViews && !e.sharedDefaultMemory && nativeabi.MemorySizeOffset == nativeabi.MemoryBaseOffset+8 {
 			// Ordinary entry validated the stable private memory base and size

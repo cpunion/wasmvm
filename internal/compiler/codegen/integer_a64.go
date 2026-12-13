@@ -12,8 +12,8 @@ func (a *assembler) arm(wide bool, op uint32) {
 	a.word(op)
 }
 
-// aconst uses the smaller MOVZ/MOVN seed plus only necessary MOVK halves.
-// This is general immediate materialization, independent of guest workload.
+// aconst uses a single MOVZ/MOVN, a single ORR bitmask immediate, or the
+// smaller MOVZ/MOVN seed plus only necessary MOVK halves.
 func (a *assembler) aconst(reg uint32, v uint64, wide bool) {
 	count := 2
 	if wide {
@@ -27,6 +27,16 @@ func (a *assembler) aconst(reg uint32, v uint64, wide bool) {
 		}
 		if part == 0xffff {
 			ones++
+		}
+	}
+	skip := zeros
+	if ones > zeros {
+		skip = ones
+	}
+	if count-skip > 1 && reg < 31 {
+		if imm, ok := armLogicalImmediate(v, wide); ok {
+			a.arm(wide, 0x32000000|imm|31<<5|reg)
+			return
 		}
 	}
 	fill, seed := uint16(0), uint32(0x52800000)

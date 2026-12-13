@@ -408,6 +408,64 @@ func (a *assembler) peepholeARM64(blocks []branchLayoutBlock) {
 			}
 		}
 	}
+
+	// Second sweep: pair adjacent non-trapping, non-barrier 32-bit/64-bit
+	// unsigned-offset loads or stores sharing a base register into LDP/STP.
+	prevPos := -1
+	for pos := 0; pos < len(a.code); pos += 4 {
+		if blocks[pos/256].removed&(uint64(1)<<((pos/4)%64)) != 0 {
+			continue
+		}
+		if isBarrier(pos) || isTrapPos(pos) {
+			prevPos = -1
+			continue
+		}
+		w := binary.LittleEndian.Uint32(a.code[pos:])
+		kind := w & 0xffc00000
+		if kind != 0xb9000000 && kind != 0xb9400000 && kind != 0xf9000000 && kind != 0xf9400000 {
+			prevPos = -1
+			continue
+		}
+		if prevPos >= 0 {
+			w1 := binary.LittleEndian.Uint32(a.code[prevPos:])
+			if w1&0xffc00000 == kind {
+				rn1 := (w1 >> 5) & 31
+				rn2 := (w >> 5) & 31
+				if rn1 == rn2 && rn1 != 31 {
+					imm1 := (w1 >> 10) & 0xfff
+					imm2 := (w >> 10) & 0xfff
+					rt1 := w1 & 31
+					rt2 := w & 31
+					isLoad := kind == 0xb9400000 || kind == 0xf9400000
+					var minImm, out1, out2 uint32
+					adjacent := false
+					if imm2 == imm1+1 && imm1 <= 63 {
+						minImm, out1, out2, adjacent = imm1, rt1, rt2, true
+					} else if imm1 == imm2+1 && imm2 <= 63 {
+						minImm, out1, out2, adjacent = imm2, rt2, rt1, true
+					}
+					if adjacent && (!isLoad || (rt1 != rt2 && rt1 != 31 && rt2 != 31 && rt1 != rn1)) {
+						var base uint32
+						switch kind {
+						case 0xb9000000:
+							base = 0x29000000 // stp w1, w2, [xn, #imm7*4]
+						case 0xb9400000:
+							base = 0x29400000 // ldp w1, w2, [xn, #imm7*4]
+						case 0xf9000000:
+							base = 0xa9000000 // stp x1, x2, [xn, #imm7*8]
+						case 0xf9400000:
+							base = 0xa9400000 // ldp x1, x2, [xn, #imm7*8]
+						}
+						binary.LittleEndian.PutUint32(a.code[prevPos:], base|minImm<<15|out2<<10|rn1<<5|out1)
+						removeAt(pos)
+						prevPos = -1
+						continue
+					}
+				}
+			}
+		}
+		prevPos = pos
+	}
 }
 
 // decodeARM64StraightLine is a strict whitelist of non-branching ARM64

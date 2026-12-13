@@ -36,8 +36,8 @@ func TestComparisonBranchFlagsAndColdEntries(t *testing.T) {
 					}}
 				for _, arch := range []string{"arm64", "amd64"} {
 					c, err := CompileUnmeteredFunction(arch, f, DefaultLimits())
-					if err != nil || (c.ForwardedPredicates == 1) != (arch == "arm64") {
-						t.Fatal(arch, op, err)
+					if err != nil || c.ForwardedPredicates != 1 {
+						t.Fatal(arch, op, err, c.ForwardedPredicates)
 					}
 				}
 				if !native.Available {
@@ -195,8 +195,8 @@ func TestComparisonBranchAliasedInputs(t *testing.T) {
 				}}
 			for _, arch := range []string{"amd64", "arm64"} {
 				compiled, err := CompileUnmeteredFunction(arch, f, DefaultLimits())
-				if err != nil || (compiled.ForwardedPredicates == 1) != (arch == "arm64") {
-					t.Fatal(op, dst, arch, err)
+				if err != nil || compiled.ForwardedPredicates != 1 {
+					t.Fatal(op, dst, arch, err, compiled.ForwardedPredicates)
 				}
 			}
 			if !native.Available {

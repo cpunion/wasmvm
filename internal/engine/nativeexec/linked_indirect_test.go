@@ -38,6 +38,10 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 	for _, unmetered := range []bool{false, true} {
 		config.Unmetered, config.NativeAllocations, config.NativeFrameRegisters = unmetered, unmetered, unmetered
 		config.NativeCallLimits = unmetered
+		config.OmitOffsets = true
+		config.ResumablePCsOnly = unmetered
+		config.StickyCancel = unmetered
+		config.CalleeSavedCalls = unmetered && runtime.GOARCH == "arm64"
 		if unmetered {
 			config.NativeFunction = 1
 		}

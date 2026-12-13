@@ -84,6 +84,30 @@ func (e *functionEmitter) overwrittenAtTarget(targetPC int, slot slots.Slot) boo
 	return scan.overwrittenBeforeExit(targetPC, slot)
 }
 
+func (e *functionEmitter) deadAtTarget(targetPC int, slot slots.Slot) bool {
+	if targetPC < 0 || slot == slots.NoSlot {
+		return false
+	}
+	if e.overwrittenAtTarget(targetPC, slot) {
+		return true
+	}
+	if e.blockLiveIn == nil || !e.unmetered || targetPC%256 == 0 || int(slot) >= len(e.f.Slots) || e.f.Slots[slot].IsReference() {
+		return false
+	}
+	if e.valueFlow != nil && e.valueFlow.remapped[slot] {
+		return false
+	}
+	blk, found := slices.BinarySearch(e.allocationStarts, targetPC)
+	if !found || blk >= len(e.blockLiveIn) {
+		return false
+	}
+	w := int(slot) / 64
+	if w >= e.blockLiveWords {
+		return false
+	}
+	return e.blockLiveIn[blk][w]&(uint64(1)<<(uint(slot)&63)) == 0
+}
+
 func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int) {
 	previous := e.currentRegisterPlan()
 	if previous == next {
@@ -91,6 +115,11 @@ func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int
 	}
 	clear(e.vectorAliases)
 	e.registers, e.floatRegisters, e.vectorRegisters = nil, nil, nil
+	parallel := previous != nil && next != nil && !previous.shared && !next.shared
+	var intDsts, intSrcs [24]byte
+	intMoves := 0
+	var fpDsts, fpSrcs [32]byte
+	fpMoves := 0
 	if previous != nil {
 		for _, s := range previous.slots {
 			kind, r := registerLocation(previous, s)
@@ -98,8 +127,20 @@ func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int
 			if kind == nextKind && r == nextReg {
 				continue
 			}
-			if e.overwrittenAtTarget(targetPC, s) {
+			if e.deadAtTarget(targetPC, s) {
 				continue
+			}
+			if parallel && kind == nextKind && kind != 0 {
+				if kind == 1 && intMoves < len(intDsts) {
+					intDsts[intMoves], intSrcs[intMoves] = nextReg, r
+					intMoves++
+					continue
+				}
+				if (kind == 2 || kind == 3) && fpMoves < len(fpDsts) {
+					fpDsts[fpMoves], fpSrcs[fpMoves] = nextReg, r
+					fpMoves++
+					continue
+				}
 			}
 			switch kind {
 			case 1:
@@ -111,6 +152,12 @@ func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int
 			}
 		}
 	}
+	if intMoves != 0 {
+		e.emitParallelMoves(intDsts[:intMoves], intSrcs[:intMoves], e.operandRegister(0))
+	}
+	if fpMoves != 0 {
+		e.emitParallelFloatMoves(fpDsts[:fpMoves], fpSrcs[:fpMoves], 0)
+	}
 	if next != nil {
 		for _, s := range next.slots {
 			kind, r := registerLocation(next, s)
@@ -118,7 +165,11 @@ func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int
 			if kind == oldKind && r == oldReg {
 				continue
 			}
-			if e.overwrittenAtTarget(targetPC, s) {
+			if parallel && kind == oldKind && oldKind != 0 {
+				// Already transferred via register-to-register parallel move (or skipped as dead).
+				continue
+			}
+			if e.deadAtTarget(targetPC, s) {
 				continue
 			}
 			switch kind {

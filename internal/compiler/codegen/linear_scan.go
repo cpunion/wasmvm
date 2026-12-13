@@ -74,9 +74,22 @@ type registerResident struct {
 // lowering. Expiration and cost-based eviction split residency at block
 // boundaries. Spilled intervals can reenter when a register becomes available.
 type scanBank struct {
-	pool     []byte
-	resident []registerResident
-	pending  intervalQueue
+	pool            []byte
+	resident        []registerResident
+	pending         intervalQueue
+	callPCs         []int
+	calleeSavedMask uint32
+	lastReg         []byte
+	copyHint        []slots.Slot
+	expiredReg      []byte
+}
+
+func (b *scanBank) spansCall(iv registerInterval) bool {
+	if b.calleeSavedMask == 0 || len(b.callPCs) == 0 {
+		return false
+	}
+	idx, _ := slices.BinarySearch(b.callPCs, iv.first)
+	return idx < len(b.callPCs) && b.callPCs[idx] <= iv.last
 }
 
 func (b *scanBank) advance(block int, incoming []registerInterval) bool {
@@ -84,8 +97,17 @@ func (b *scanBank) advance(block int, incoming []registerInterval) bool {
 	if b.resident == nil {
 		b.resident = make([]registerResident, len(b.pool))
 	}
+	var expiredSlots [32]slots.Slot
+	expiredCount := 0
 	for i, r := range b.resident {
 		if r.valid && r.interval.last < block {
+			if b.expiredReg != nil && int(r.interval.slot) < len(b.expiredReg) {
+				b.expiredReg[r.interval.slot] = b.pool[i] + 1
+				if expiredCount < len(expiredSlots) {
+					expiredSlots[expiredCount] = r.interval.slot
+					expiredCount++
+				}
+			}
 			b.resident[i].valid = false
 			changed = true
 		}
@@ -99,15 +121,45 @@ func (b *scanBank) advance(block int, incoming []registerInterval) bool {
 			b.pending.pop()
 			continue
 		}
-		free, worst := -1, -1
+		var hint byte
+		if b.lastReg != nil && int(candidate.slot) < len(b.lastReg) {
+			hint = b.lastReg[candidate.slot]
+		}
+		if hint == 0 && b.copyHint != nil && b.expiredReg != nil && int(candidate.slot) < len(b.copyHint) {
+			if src := b.copyHint[candidate.slot]; src != slots.NoSlot && int(src) < len(b.expiredReg) {
+				hint = b.expiredReg[src]
+			}
+		}
+		wantCS := b.spansCall(candidate)
+		useCallClass := b.calleeSavedMask != 0 && len(b.callPCs) != 0
+		free, freeHint, freeClass, worst := -1, -1, -1, -1
 		for i, r := range b.resident {
 			if !r.valid {
-				free = i
-				break
+				if free < 0 {
+					free = i
+				}
+				isCS := b.calleeSavedMask&(uint32(1)<<b.pool[i]) != 0
+				matchesClass := !useCallClass || isCS == wantCS
+				if matchesClass && freeClass < 0 {
+					freeClass = i
+				}
+				if hint != 0 && b.pool[i]+1 == hint && matchesClass {
+					freeHint = i
+					break
+				}
+				if !useCallClass && hint == 0 {
+					break
+				}
+				continue
 			}
 			if worst < 0 || intervalBefore(b.resident[worst].interval, r.interval) {
 				worst = i
 			}
+		}
+		if freeHint >= 0 {
+			free = freeHint
+		} else if freeClass >= 0 {
+			free = freeClass
 		}
 		if free < 0 {
 			if worst < 0 || !intervalBefore(candidate, b.resident[worst].interval) {
@@ -120,7 +172,13 @@ func (b *scanBank) advance(block int, incoming []registerInterval) bool {
 			b.pending.push(b.resident[free].interval)
 		}
 		b.resident[free] = registerResident{candidate, true}
+		if b.lastReg != nil && int(candidate.slot) < len(b.lastReg) {
+			b.lastReg[candidate.slot] = b.pool[free] + 1
+		}
 		changed = true
+	}
+	for i := 0; i < expiredCount; i++ {
+		b.expiredReg[expiredSlots[i]] = 0
 	}
 	return changed
 }
@@ -279,11 +337,60 @@ func (e *functionEmitter) prepareSlotLinearScan(regions map[int]memoryRegion, ma
 	e.installRegisterPlans(order, blocks, maxCells)
 }
 
+func (e *functionEmitter) buildCopyHints() []slots.Slot {
+	n := len(e.f.Slots)
+	if n == 0 || n > 1024 {
+		return nil
+	}
+	hints := make([]slots.Slot, n)
+	for i := range hints {
+		hints[i] = slots.NoSlot
+	}
+	for _, m := range e.f.Moves {
+		if m.Src != slots.NoSlot && m.Dst != slots.NoSlot && m.Src != m.Dst && int(m.Dst) < n && hints[m.Dst] == slots.NoSlot {
+			hints[m.Dst] = m.Src
+		}
+	}
+	for _, in := range e.f.Code {
+		if in.Op == 0x20 && in.Dst != slots.NoSlot && int(in.Dst) < n && hints[in.Dst] == slots.NoSlot {
+			src := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			if src != in.Dst && int(src) < n {
+				hints[in.Dst] = src
+			}
+		} else if (in.Op == 0x21 || in.Op == 0x22) && in.A != slots.NoSlot {
+			dst := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			if dst != in.A && int(dst) < n && hints[dst] == slots.NoSlot {
+				hints[dst] = in.A
+			}
+		}
+	}
+	return hints
+}
+
 // Both conservative slot residency and SSA value ranges use this same bank,
 // mapping, spill/reload and cold-entry implementation. Endpoints are code PCs.
 func (e *functionEmitter) installRegisterPlans(order []registerInterval, blocks []int, maxCells int) {
-	integers := scanBank{pool: e.integerRegisterPool()}
-	floats := scanBank{pool: e.floatRegisterPool()}
+	var callPCs []int
+	var intCSMask, fpCSMask uint32
+	if e.a.arch == "arm64" && e.unmetered && e.frameRegisters && (e.calleeSavedCalls || len(e.config.FastLeafCallees) != 0 || len(e.config.FastLeafIndirectSigs) != 0) {
+		callPCs = e.nonInlinedCallPCs()
+		if len(callPCs) != 0 {
+			for r := byte(19); r <= 25; r++ {
+				intCSMask |= uint32(1) << r
+			}
+			for r := byte(8); r <= 15; r++ {
+				fpCSMask |= uint32(1) << r
+			}
+		}
+	}
+	copyHints := e.buildCopyHints()
+	var intLast, intExp, fpLast, fpExp []byte
+	if n := len(e.f.Slots); n > 0 && n <= 1024 {
+		intLast, intExp = make([]byte, n), make([]byte, n)
+		fpLast, fpExp = make([]byte, n), make([]byte, n)
+	}
+	integers := scanBank{pool: e.integerRegisterPool(), callPCs: callPCs, calleeSavedMask: intCSMask, lastReg: intLast, copyHint: copyHints, expiredReg: intExp}
+	floats := scanBank{pool: e.floatRegisterPool(), callPCs: callPCs, calleeSavedMask: fpCSMask, lastReg: fpLast, copyHint: copyHints, expiredReg: fpExp}
 	baseline := e.currentRegisterPlan()
 	plans := make([]*registerPlan, len(e.f.Code))
 	var previous *registerPlan

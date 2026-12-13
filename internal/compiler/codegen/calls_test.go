@@ -131,6 +131,9 @@ func TestLinkedCallBodiesAndRelocations(t *testing.T) {
 					}
 				}
 				for i := 5; i < len(callee.Slots); i++ {
+					if unmetered && i >= int(callee.LocalCount) && !callee.Slots[i].IsReference() {
+						continue
+					}
 					if got := readSlot(t, ctx, uint64(len(caller.Slots))*16, slots.Slot(i)); got != (value.Value{}) {
 						t.Fatal("uncleared child", i, got)
 					}

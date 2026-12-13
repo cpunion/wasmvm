@@ -56,6 +56,13 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 		return 0, false
 	}
 	op, left := in.Op, in.A
+	if constant.Dst == in.A && constant.Dst != in.B && in.B != slots.NoSlot &&
+		(in.Op == 0x6b || in.Op == 0x7d) && e.a.arch == "arm64" {
+		bits := e.f.Sources[constant.Source].Wasm.Bits
+		if (in.Op == 0x6b && uint32(bits) == 0) || (in.Op == 0x7d && bits == 0) {
+			return e.combineARM64Negate(pc, constant, in)
+		}
+	}
 	if constant.Dst == in.B && constant.Dst != in.A {
 		// Right operand is the literal.
 	} else if constant.Dst == in.A && constant.Dst != in.B && in.B != slots.NoSlot {
@@ -114,6 +121,74 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 		}
 		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
 			e.move(e.f.Code[end].Dst, in.Dst)
+		}
+	}
+	return end, true
+}
+
+// combineARM64Negate lowers (0 - x) directly to ARM64 NEG (SUB dst, zr, x)
+// without materializing the zero literal.
+func (e *functionEmitter) combineARM64Negate(pc int, constant, in slots.Instruction) (int, bool) {
+	wide := in.Op == 0x7d
+	right := e.frameRead(in.B)
+	for _, s := range []slots.Slot{right, in.Dst} {
+		if _, ok := e.floatRegisters[s]; ok {
+			return 0, false
+		}
+		if _, ok := e.vectorRegisters[s]; ok {
+			return 0, false
+		}
+	}
+	end, original := pc+1, in.Dst
+	dstSlot := in.Dst
+	if pc+2 < e.codeLimit() && pc/256 == (pc+2)/256 {
+		next := e.f.Code[pc+2]
+		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original {
+			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			if _, ok := e.floatRegisters[local]; !ok {
+				if _, ok := e.vectorRegisters[local]; !ok {
+					dstSlot, end = local, pc+2
+				}
+			}
+		}
+	}
+	deadLiteral := end != pc+1 && e.f.Code[end].Dst == constant.Dst || e.isDeadTemp(pc, constant.Dst, 1) || e.overwrittenBeforeExit(end+1, constant.Dst)
+	if constant.Dst != original && constant.Dst != dstSlot && !deadLiteral {
+		e.literal(constant)
+	}
+	r, rok := e.readIntegerHome(right)
+	if !rok {
+		e.slotLoad(right, 0, false, wide)
+		r = 9
+	}
+	d, dok := e.registers[dstSlot]
+	out := d
+	skipStore := dok
+	if !dok {
+		if end == pc+1 {
+			if reg, ok := e.tryAllocDeadTemp(pc+1, dstSlot); ok {
+				out = reg
+				skipStore = true
+			} else {
+				e.killDeadTempSlot(dstSlot)
+				out = 9
+			}
+		} else {
+			e.killDeadTempSlot(dstSlot)
+			out = 9
+		}
+	}
+	// NEG dst, r == SUB dst, zr, r: 0x4b0003e0 | (r<<16) | dst.
+	e.a.arm(wide, 0x4b0003e0|uint32(r)<<16|uint32(out))
+	if !skipStore {
+		e.frameRegister(dstSlot, 9, false, true)
+	}
+	if end != pc+1 {
+		if !e.isDeadTemp(pc+1, original, 1) && !e.overwrittenBeforeExit(end+1, original) {
+			e.move(original, dstSlot)
+		}
+		if !e.isDeadTemp(end, e.f.Code[end].Dst, 0) && !e.overwrittenBeforeExit(end+1, e.f.Code[end].Dst) {
+			e.move(e.f.Code[end].Dst, dstSlot)
 		}
 	}
 	return end, true

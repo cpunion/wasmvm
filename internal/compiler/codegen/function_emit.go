@@ -24,7 +24,8 @@ type functionEmitter struct {
 	intPoolBuf                                                   [24]byte
 	floatPoolBuf                                                 [24]byte
 	exit, bad, bodyBad, zero, overflow                           int
-	statusExit                                                   int // Encoded label + 1; zero means unused.
+	statusExit                                                   int
+	fastLeafAbortExit                                            int // Encoded label + 1; zero means unused.
 	edgeCopies                                                   uint32
 	mixedIntegers                                                uint32
 	unmetered                                                    bool
@@ -85,6 +86,8 @@ type functionEmitter struct {
 	allocationEntries                                            []allocationEdge
 	valueFlow                                                    *valueFlow
 	valueIntervals                                               []registerInterval
+	blockLiveIn                                                  [][]uint64
+	blockLiveWords                                               int
 	privatePollLabels                                            []int
 	frameAliases                                                 map[slots.Slot]slots.Slot
 	deferredFrameSlots                                           map[slots.Slot]bool
@@ -110,11 +113,35 @@ type functionEmitter struct {
 	inlineSlots, inlineFrames, inlinedOps                        uint32
 	start                                                        int
 	callResumes                                                  []nativeCallResume
+	callResumePCs                                                []int
 	linkedStart                                                  int
 	linkedRelocations                                            []linkedRelocation
 	linkedDispatch                                               int
 	dispatchRelocations                                          []int
 	hasLinkedDispatch                                            bool
+	hasCalls                                                     bool
+	pinMemoryBase                                                bool
+	fastLeaf                                                     bool
+	fastLeafPlanned                                              bool
+	fastLeafNeedsFrame                                           bool
+	fastLeafSavedGPRs                                            []byte
+	fastLeafSavedFPRs                                            []byte
+	fastLeafSpillBytes, fastLeafGPRBytes, fastLeafFPRBytes       uint32
+	fastLeafTotalStack                                           uint32
+	fastLeafRetPC                                                uint32
+	fastLeafRetSlot                                              slots.Slot
+	fastLeafRelocations                                          []linkedRelocation
+	fastDispatchRelocations                                      []int
+	calleeSavedCalls                                             bool
+	calleeSavedPlanned                                           bool
+	calleeSavedGPRs                                              []byte
+	calleeSavedFPRs                                              []byte
+	calleeSavedGPRBytes, calleeSavedFPRBytes                     uint32
+	calleeSavedTotalStack                                        uint32
+	calleeSavedStubs                                             []calleeSavedUnwindStub
+	calleeSavedUnwindExit                                        int
+	calleeSavedRootExit                                          int
+	calleeSavedTrapExit                                          int
 	skipCompareResult                                            bool
 	skipCompareSlot                                              slots.Slot
 	skippedCompare                                               pollCompare
@@ -195,6 +222,11 @@ func (e *functionEmitter) integer(in slots.Instruction) {
 		source := uint64(e.f.Sources[in.Source].Wasm.Offset)
 		zero = e.trapExit(wasm.TrapIntegerDivideByZero, source)
 		overflow = e.trapExit(wasm.TrapIntegerOverflow, source)
+	}
+	if e.skipCompareResult && op >= 0x45 && op <= 0x5a {
+		e.registerCompareFlags(e.operandRegister(0), e.operandRegister(1), op)
+		e.skippedCompare = pollCompare{active: true, slot: e.skipCompareSlot, op: op}
+		return
 	}
 	if e.a.arch == "amd64" {
 		integerAMD64Core(e.a, op, wide, zero, overflow)
@@ -461,6 +493,22 @@ func (e *functionEmitter) status(status nativeabi.Exit) {
 	e.rawStatus(status)
 }
 func (e *functionEmitter) rawStatus(status nativeabi.Exit) {
+	if e.fastLeaf && status != nativeabi.Return && status != nativeabi.BadState {
+		if e.fastLeafAbortExit == 0 {
+			e.fastLeafAbortExit = e.a.label() + 1
+		}
+		e.callConst(1, uint64(status))
+		e.a.branch(e.fastLeafAbortExit-1, false, 0)
+		return
+	}
+	if e.calleeSavedCalls && status == nativeabi.Trap {
+		if e.calleeSavedTrapExit == 0 {
+			e.calleeSavedTrapExit = e.a.label() + 1
+		}
+		e.callConst(1, uint64(status))
+		e.a.branch(e.calleeSavedTrapExit-1, false, 0)
+		return
+	}
 	if e.frameRegisters && status != nativeabi.BadState {
 		if e.statusExit == 0 {
 			e.statusExit = e.a.label() + 1
@@ -499,6 +547,19 @@ func (e *functionEmitter) badExit() int {
 	return e.bad
 }
 func (e *functionEmitter) emitStatusExit() {
+	if e.calleeSavedCalls {
+		e.emitCalleeSavedStatusExits()
+		return
+	}
+	if e.fastLeafAbortExit != 0 {
+		e.a.mark(e.fastLeafAbortExit - 1)
+		e.a.word(0xd10343bf) // sub sp, x29, #208
+		if e.nativeFunction != 0 {
+			e.contextConst(nativeabi.FunctionOffset, e.nativeFunction-1)
+		}
+		e.registerMove(0, e.callReg(1), false)
+		e.a.branch(e.exit, false, 0)
+	}
 	if e.statusExit != 0 {
 		e.a.mark(e.statusExit - 1)
 		if e.leafCallRegisters {
@@ -515,7 +576,11 @@ func (e *functionEmitter) leave(status nativeabi.Exit, payload, pc uint64) {
 }
 func (e *functionEmitter) trapCode(trap wasm.TrapCode) {
 	e.contextConst(nativeabi.PayloadOffset, uint64(trap))
-	e.status(nativeabi.Trap)
+	if e.fastLeaf {
+		e.rawStatus(nativeabi.Trap)
+	} else {
+		e.status(nativeabi.Trap)
+	}
 }
 func (e *functionEmitter) trap(trap wasm.TrapCode, source uint64) {
 	e.contextConst(nativeabi.SourceOffset, source)
@@ -733,6 +798,9 @@ func (e *functionEmitter) needsControlPoll(pc int) bool {
 	var count uint32
 	switch kind {
 	case ir.Return:
+		if e.config.StickyCancel && !e.hasCalls && len(e.f.Code) < 256 {
+			return false
+		}
 		return true
 	case ir.Jump:
 		count = 1
@@ -814,7 +882,11 @@ func (e *functionEmitter) emitPollExits() {
 			e.restoreLoopCallRegisters()
 			e.useRegisterPlan(nil)
 		}
-		e.leave(nativeabi.Poll, 0, uint64(exit.pc))
+		if e.fastLeaf {
+			e.callRawLeave(nativeabi.Poll, 0, uint64(exit.pc))
+		} else {
+			e.leave(nativeabi.Poll, 0, uint64(exit.pc))
+		}
 	}
 	e.useRegisterPlan(baseline)
 }
@@ -907,22 +979,87 @@ func (e *functionEmitter) isGuardedMemoryAccess(in slots.Instruction) bool {
 		e.f.Sources[in.Source].Wasm.MemoryOffset() <= nativeabi.GuardedMemoryMaxOffset
 }
 
+// computeResumablePCs marks every PC that can legally be entered via branches,
+// catch/prompt handlers, polls, calls, resumable runtime exits, memory region
+// exits, or allocation-plan boundaries. Straight-line interior PCs remain
+// unmarked so peepholeARM64 preserves forwarding and host-pointer CSE across
+// entire basic blocks without emitting unreachable cold stubs.
+func (e *functionEmitter) computeResumablePCs(isTarget []bool, regions map[int]memoryRegion, config Config) []bool {
+	n := len(e.f.Code)
+	resumable := make([]bool, n)
+	if n == 0 {
+		return resumable
+	}
+	resumable[0] = true
+	for start, region := range regions {
+		if start < n {
+			resumable[start] = true
+		}
+		for pc := range region.guards {
+			if pc < n {
+				resumable[pc] = true
+			}
+		}
+		if region.end+1 < n {
+			resumable[region.end+1] = true
+		}
+	}
+	for pc := range e.loopBackedges {
+		if pc < n {
+			resumable[pc] = true
+		}
+	}
+	isStrictlyNonResumable := func(pc int, in slots.Instruction) bool {
+		op := in.Op
+		if op >= slots.ControlBase {
+			kind := ir.TermKind(op - slots.ControlBase)
+			return (kind == ir.If || kind == ir.Jump) && !e.needsControlPoll(pc)
+		}
+		if op == 0x23 || op == 0x24 {
+			_, _, ok := globalCell(e.f, in, config)
+			return ok
+		}
+		if op == 0x3f {
+			return false
+		}
+		return plainOpcode(op)
+	}
+	for pc, in := range e.f.Code {
+		if isTarget[pc] || pc%256 == 0 {
+			resumable[pc] = true
+		}
+		if e.allocationPlans != nil && pc > 0 && e.allocationPlans[pc] != e.allocationPlans[pc-1] {
+			resumable[pc] = true
+		}
+		if !isStrictlyNonResumable(pc, in) {
+			resumable[pc] = true
+			if pc+1 < n {
+				resumable[pc+1] = true
+			}
+		}
+	}
+	return resumable
+}
+
 // planOmitPCLabels identifies straight-line plain instructions lying between
-// repeated accesses to the same spilled scalar slot so peepholeARM64 can keep
-// its frame load/store forwarding cache alive across them. Each omitted PC is
-// still emitted as an independent cold entry for external resumption.
+// repeated accesses to the same spilled scalar slot or sibling memory base so
+// peepholeARM64 can keep its frame forwarding and host-pointer CSE cache alive
+// across them. Each omitted PC is still emitted as an independent cold entry.
 func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 	n := len(e.f.Code)
-	if n == 0 || e.allocationPlans == nil && len(e.registers) >= len(e.f.Slots) {
+	if n == 0 {
 		return nil
 	}
+	allResident := e.allocationPlans == nil && len(e.registers) >= len(e.f.Slots)
 	var omit []bool
 	lastAccess := make([]int, len(e.f.Slots))
 	gen := make([]uint32, len(e.f.Slots))
+	lastMemBase := make([]int, len(e.f.Slots))
+	memGen := make([]uint32, len(e.f.Slots))
 	var curGen uint32
 	var activeRegs map[slots.Slot]byte
 	isSpilled := func(s slots.Slot) bool {
-		if s == slots.NoSlot {
+		if allResident || s == slots.NoSlot {
 			return false
 		}
 		t := e.f.Slots[s]
@@ -957,6 +1094,20 @@ func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 		if in.Op == 0x20 && in.Dst == slots.Slot(e.f.Sources[in.Source].Wasm.A) {
 			continue
 		}
+		if isMemoryAccess(in.Op) && in.A != slots.NoSlot {
+			if _, cached := activeRegs[in.A]; cached {
+				if memGen[in.A] == curGen && pc-lastMemBase[in.A] <= 8 {
+					if omit == nil {
+						omit = make([]bool, n)
+					}
+					for k := lastMemBase[in.A] + 1; k <= pc; k++ {
+						omit[k] = true
+					}
+				}
+				memGen[in.A] = curGen
+				lastMemBase[in.A] = pc
+			}
+		}
 		checkRead := func(s slots.Slot) {
 			if !isSpilled(s) {
 				return
@@ -979,6 +1130,9 @@ func (e *functionEmitter) planOmitPCLabels(isTarget []bool) []bool {
 			checkRead(slots.Slot(e.f.Sources[in.Source].Wasm.A))
 		}
 		markWrite := func(s slots.Slot) {
+			if s != slots.NoSlot {
+				memGen[s] = 0
+			}
 			if !isSpilled(s) {
 				return
 			}
