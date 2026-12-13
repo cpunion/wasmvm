@@ -222,6 +222,109 @@ func (e *functionEmitter) allocateRegisters(config Config, regions map[int]memor
 	e.transitionRegisters(plan)
 }
 
+func (e *functionEmitter) nonInlinedCallPCs() []int {
+	var callPCs []int
+	for pc, in := range e.f.Code {
+		if in.Op != 0x10 && in.Op != 0x11 && in.Op != 0x14 {
+			continue
+		}
+		if in.Op == 0x10 && e.config.DirectCallees != nil {
+			if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
+				(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
+				continue
+			}
+		}
+		callPCs = append(callPCs, pc)
+	}
+	return callPCs
+}
+
+func (e *functionEmitter) slotsCrossingCalls() []bool {
+	if e.a.arch != "arm64" || !e.hasCalls || !e.unmetered || !e.frameRegisters {
+		return nil
+	}
+	if !e.calleeSavedCalls && len(e.config.FastLeafCallees) == 0 && len(e.config.FastLeafIndirectSigs) == 0 {
+		return nil
+	}
+	callPCs := e.nonInlinedCallPCs()
+	if len(callPCs) == 0 {
+		return nil
+	}
+	n := len(e.f.Slots)
+	first := make([]int, n)
+	last := make([]int, n)
+	for i := range first {
+		first[i] = -1
+		last[i] = -1
+	}
+	touch := func(s slots.Slot, pc int) {
+		if s == slots.NoSlot || int(s) >= n {
+			return
+		}
+		if first[s] < 0 {
+			first[s] = pc
+		}
+		if pc > last[s] {
+			last[s] = pc
+		}
+	}
+	type pcSpan struct{ lo, hi int }
+	var callLoops []pcSpan
+	for pc, in := range e.f.Code {
+		touch(in.A, pc)
+		touch(in.B, pc)
+		touch(in.C, pc)
+		touch(in.Dst, pc)
+		if in.Op >= 0x20 && in.Op <= 0x22 {
+			touch(slots.Slot(e.f.Sources[in.Source].Wasm.A), pc)
+		}
+		if in.Op == 8 || in.Op == 10 || in.Op >= 0x10 && in.Op <= 0x15 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || in.Op == slots.ControlBase+uint32(ir.Return) || module.IsWideArithmetic(in.Op) {
+			count := uint64(in.Count)
+			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || module.IsWideArithmetic(in.Op) {
+				count += uint64(len(e.f.Sources[in.Source].Outputs))
+			}
+			if uint64(in.Extra)+count <= uint64(len(e.f.Args)) {
+				for _, s := range e.f.Args[in.Extra : in.Extra+uint32(count)] {
+					touch(s, pc)
+				}
+			}
+		} else if registerBranch(in.Op) {
+			for _, edge := range e.f.Edges[in.Extra : in.Extra+in.Count] {
+				for _, m := range e.f.Moves[edge.Start : edge.Start+edge.Count] {
+					touch(m.Src, pc)
+					touch(m.Dst, pc)
+				}
+				if int(edge.PC) <= pc {
+					idx, _ := slices.BinarySearch(callPCs, int(edge.PC))
+					if idx < len(callPCs) && callPCs[idx] <= pc {
+						callLoops = append(callLoops, pcSpan{int(edge.PC), pc})
+					}
+				}
+			}
+		}
+	}
+	crosses := make([]bool, n)
+	for s := 0; s < n; s++ {
+		if first[s] < 0 {
+			continue
+		}
+		if first[s] < last[s] {
+			idx, _ := slices.BinarySearch(callPCs, first[s]+1)
+			if idx < len(callPCs) && callPCs[idx] < last[s] {
+				crosses[s] = true
+				continue
+			}
+		}
+		for _, loop := range callLoops {
+			if first[s] <= loop.hi && last[s] >= loop.lo {
+				crosses[s] = true
+				break
+			}
+		}
+	}
+	return crosses
+}
+
 func (e *functionEmitter) selectRegisters(config Config, regions map[int]memoryRegion) {
 	frequencies := e.instructionFrequencies()
 	e.heapCaches = nil
@@ -253,23 +356,65 @@ func (e *functionEmitter) selectRegisters(config Config, regions map[int]memoryR
 	slices.SortFunc(candidates, compareRegisterCandidates)
 	available := e.integerRegisterPool()
 	floatAvailable := e.floatRegisterPool()
+	crossesCall := e.slotsCrossingCalls()
+	remainingCallerOnly := 0
+	freeCallerLow := 0
+	if crossesCall != nil {
+		for _, c := range candidates {
+			if c.kind == 1 || c.kind == 2 {
+				remainingCallerOnly++
+			} else if c.kind == 3 {
+				remainingCallerOnly += 2
+			}
+		}
+		for _, r := range available {
+			if r >= 1 && r <= 8 {
+				freeCallerLow++
+			}
+		}
+	}
 	integers, floats, vectors := map[slots.Slot]byte{}, map[slots.Slot]byte{}, map[slots.Slot]byte{}
 	e.constantRegisters, e.runtimeRegisters = map[uint64]byte{}, map[uint32]byte{}
 	var used [32]bool
+	var floatUsed [32]bool
 	for _, candidate := range candidates {
 		if candidate.kind == 3 {
+			if crossesCall != nil {
+				remainingCallerOnly = max(0, remainingCallerOnly-2)
+			}
+			prev := len(e.heapCaches)
 			e.selectHeapCache(candidate.key, available, &used)
+			if crossesCall != nil && len(e.heapCaches) > prev {
+				freeCallerLow = max(0, freeCallerLow-2)
+			}
 			continue
 		}
 		if candidate.kind == 0 {
 			s := slots.Slot(candidate.key)
 			t := e.f.Slots[s]
 			if t == wasm.F32 || t == wasm.F64 || t == wasm.V128 {
-				if len(floatAvailable) == 0 {
+				r, ok := byte(0), false
+				if crossesCall != nil {
+					wantCS := crossesCall[s]
+					for _, candR := range floatAvailable {
+						if !floatUsed[candR] && isARM64CalleeSavedFPR(candR) == wantCS {
+							r, ok = candR, true
+							break
+						}
+					}
+				}
+				if !ok {
+					for _, candR := range floatAvailable {
+						if !floatUsed[candR] {
+							r, ok = candR, true
+							break
+						}
+					}
+				}
+				if !ok {
 					continue
 				}
-				r := floatAvailable[0]
-				floatAvailable = floatAvailable[1:]
+				floatUsed[r] = true
 				if t == wasm.V128 {
 					vectors[s] = r
 				} else {
@@ -279,17 +424,43 @@ func (e *functionEmitter) selectRegisters(config Config, regions map[int]memoryR
 				continue
 			}
 		}
+		if crossesCall != nil && (candidate.kind == 1 || candidate.kind == 2) {
+			remainingCallerOnly = max(0, remainingCallerOnly-1)
+		}
 		reg, ok := byte(0), false
-		for _, r := range available {
-			if !used[r] && (candidate.kind == 0 || r >= 1 && r <= 8) {
-				reg, ok = r, true
-				break
+		if candidate.kind == 0 && crossesCall != nil && !crossesCall[slots.Slot(candidate.key)] {
+			// Non-call-crossing slots prefer reclaimed scratch regs (x14/x15/x17),
+			// then surplus x1..x8, leaving x19..x25 open for call-spanning values.
+			for _, r := range available {
+				if !used[r] && (r == 14 || r == 15 || r == 17) {
+					reg, ok = r, true
+					break
+				}
+			}
+			if !ok && freeCallerLow > remainingCallerOnly {
+				for _, r := range available {
+					if !used[r] && r >= 1 && r <= 8 {
+						reg, ok = r, true
+						break
+					}
+				}
+			}
+		}
+		if !ok {
+			for _, r := range available {
+				if !used[r] && (candidate.kind == 0 || r >= 1 && r <= 8) {
+					reg, ok = r, true
+					break
+				}
 			}
 		}
 		if !ok {
 			continue
 		}
 		used[reg] = true
+		if crossesCall != nil && reg >= 1 && reg <= 8 {
+			freeCallerLow = max(0, freeCallerLow-1)
+		}
 		switch candidate.kind {
 		case 0:
 			s := slots.Slot(candidate.key)

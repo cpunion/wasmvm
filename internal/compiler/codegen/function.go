@@ -77,6 +77,10 @@ type CompiledFunction struct {
 	NativeAllocationBatch         uint32
 	CallRelocations               []CallRelocation
 	DispatchRelocations           []uint32
+	FastLeafEntry                 uint32
+	HasFastLeaf                   bool
+	FastLeafRelocations           []CallRelocation
+	FastDispatchRelocations       []uint32
 	TrapSites                     []nativeabi.TrapSite
 }
 
@@ -168,6 +172,36 @@ type Config struct {
 	// OmitOffsets skips computing the per-PC machine offset table on
 	// CompiledFunction when the caller only needs entry/relocation metadata.
 	OmitOffsets bool
+	// ResumablePCsOnly restricts dispatch table entries and PC labels to PCs
+	// that can be targeted by branches, handlers, polls, calls, or resumable
+	// runtime exits. Requires OmitOffsets and Unmetered; eliminates interior
+	// basic-block peephole barriers and unreachable cold-entry copies.
+	ResumablePCsOnly bool
+	// StickyCancel certifies that ControlOffset is set only by sticky
+	// cancellation (never resumed in-place), allowing short leaf returns to
+	// omit redundant polls and fast-leaf callees to abort directly to exit.
+	StickyCancel bool
+	// PinMemoryBase certifies that MemoryBase is bound for every linked body
+	// in a single private guarded-memory module so x16 stays pinned across calls.
+	PinMemoryBase bool
+	// EmitFastLeaf compiles an eligible leaf function with a register-only
+	// FastLeafEntry (plus Go C-ABI and generic LinkedEntry adapters).
+	EmitFastLeaf bool
+	// FastLeafCallees maps defined function indices to FastLeaf callees whose
+	// FastLeafEntry can be called directly without CallRecord/frame setup.
+	FastLeafCallees map[uint32]*slots.Function
+	// FastLeafIndirectSigs marks module type indices whose defined callees are
+	// all FastLeaf functions, enabling register-only indirect dispatch.
+	FastLeafIndirectSigs []bool
+	// SharedFastDispatch emits forward relocations for the shared 8-byte-row
+	// fast-leaf indirect dispatch table.
+	SharedFastDispatch bool
+	// MaxFastLeafSlots bounds the stack/slot headroom needed by fast-leaf
+	// indirect targets in this module.
+	MaxFastLeafSlots uint32
+	// CalleeSavedCalls preserves x19..x25 and v8..v15 across ARM64 unmetered
+	// linked calls, unwinding saved registers to parent arena frames on cold exits.
+	CalleeSavedCalls bool
 }
 
 const (
@@ -460,10 +494,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.guardedMemory = config.GuardedMemory && unmetered && e.usesMemory && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
+	e.hasCalls = hasCalls
+	e.pinMemoryBase = config.PinMemoryBase && unmetered && e.frameRegisters && arch == "arm64" && !e.memoryViews && !e.sharedDefaultMemory && pageSize == 65536
+	e.fastLeaf = config.EmitFastLeaf && CanFastLeaf(arch, f, config) && !e.memoryViews && !e.sharedDefaultMemory
+	e.calleeSavedCalls = config.CalleeSavedCalls && unmetered && e.frameRegisters && arch == "arm64" && !e.fastLeaf
 	// Leaf functions with high register pressure save the three persistent
 	// call-state registers across the body to expand the integer pool
 	// (x26-x28 -> 18 base GPRs on ARM64; r13-r15 -> 6 GPRs on AMD64).
-	e.leafCallRegisters = unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory &&
+	e.leafCallRegisters = !e.fastLeaf && !e.calleeSavedCalls && unmetered && e.frameRegisters && !hasCalls && !e.memoryViews && !e.sharedDefaultMemory &&
 		(arch == "arm64" && len(f.Slots) > 15 || arch == "amd64" && len(f.Slots) > 3)
 	if e.leafCallRegisters {
 		e.bodyBad = a.label()
@@ -493,6 +531,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.memoryFunctions, e.memoryTables, e.memoryGlobals, e.memoryBindings = config.FunctionCount, config.TableCount, uint32(len(config.Globals)), uint32(len(globalIndices))
 	if e.usesMemory && (!e.memoryViews || e.sharedDefaultMemory) {
 		e.prepareMemory()
+	} else if e.pinMemoryBase {
+		e.callLoad(5, e.callContext(), uint32(nativeabi.MemoryBaseOffset))
+		e.contextLoad(0, nativeabi.ContinuationOffset)
 	}
 	regions := e.addNativeLoops(e.memoryRegions())
 	if len(regions) != 0 {
@@ -502,7 +543,7 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		}
 	}
 	e.usesMemoryLength = e.usesMemory
-	if arch == "arm64" && unmetered && !hasBulk && !hasAtomics && !e.memoryViews && !e.sharedDefaultMemory {
+	if unmetered && !hasBulk && !hasAtomics && !e.memoryViews && !e.sharedDefaultMemory {
 		hasMemLoop := false
 		for _, r := range regions {
 			if len(r.guards) != 0 || r.loop != nil && r.loop.memory != nil {
@@ -510,18 +551,23 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				break
 			}
 		}
-		if !e.hasAllocations && len(e.heapAccesses) == 0 {
-			if !hasIndirectCalls {
-				e.leafExtraRegs = append(e.leafExtraRegs, 14)
+		if arch == "arm64" {
+			if !e.hasAllocations && len(e.heapAccesses) == 0 {
+				if !hasIndirectCalls {
+					e.leafExtraRegs = append(e.leafExtraRegs, 14)
+				}
+				maxRuntimeOffset := (maxFuncs + maxTables*2 + uint64(len(config.Globals)) + uint64(len(globalIndices)) + uint64(config.MemoryCount)*2 + 4) * 8
+				if len(f.Slots) < 1024 && maxRuntimeOffset < 32768 {
+					e.leafExtraRegs = append(e.leafExtraRegs, 15)
+				}
 			}
-			maxRuntimeOffset := (maxFuncs + maxTables*2 + uint64(len(config.Globals)) + uint64(len(globalIndices)) + uint64(config.MemoryCount)*2 + 4) * 8
-			if len(f.Slots) < 1024 && maxRuntimeOffset < 32768 {
-				e.leafExtraRegs = append(e.leafExtraRegs, 15)
+			if !hasIndirectCalls && (!e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop) {
+				e.usesMemoryLength = false
+				e.leafExtraRegs = append(e.leafExtraRegs, 17)
 			}
-		}
-		if !hasIndirectCalls && (!e.usesMemory || e.guardedMemory && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop) {
+		} else if arch == "amd64" && e.guardedMemory && e.frameRegisters && !hasIndirectCalls && !hasMemSizeOrGrow && !hasSoftwareMem && !hasMemLoop {
 			e.usesMemoryLength = false
-			e.leafExtraRegs = append(e.leafExtraRegs, 17)
+			e.leafExtraRegs = append(e.leafExtraRegs, 11)
 		}
 	}
 	var initialPlan *registerPlan
@@ -529,31 +575,117 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		e.selectVectorConstants()
 		e.selectRegisters(config, regions)
 		regions = e.addStructLoops(regions)
-		e.reloadVectorConstants()
-		e.prepareConstants()
-		e.prepareRuntimeRegisters(config)
-		e.prepareHeapCaches()
+		if !e.fastLeaf {
+			e.reloadVectorConstants()
+			e.prepareConstants()
+			e.prepareRuntimeRegisters(config)
+			e.prepareHeapCaches()
+		}
 		e.prepareLinearScan(regions, 1<<18)
 		plan := e.currentRegisterPlan()
 		initialPlan = plan
-		e.useRegisterPlan(nil)
-		e.contextLoad(0, nativeabi.PayloadOffset+24)
-		e.test(true)
-		e.branch(e.bad, "ne")
-		if e.leafCallRegisters {
-			e.saveLoopCallRegisters()
-			e.leafCallSaved = true
+		if e.fastLeaf {
+			e.planFastLeafFrame(regions)
+			e.useRegisterPlan(nil)
+			e.contextLoad(0, nativeabi.PayloadOffset+24)
+			e.test(true)
+			e.branch(e.bad, "ne")
+			e.contextLoad(0, nativeabi.ContinuationOffset)
+		} else {
+			if e.calleeSavedCalls {
+				e.planCalleeSavedFrame(regions)
+			}
+			e.useRegisterPlan(nil)
+			e.contextLoad(0, nativeabi.PayloadOffset+24)
+			e.test(true)
+			e.branch(e.bad, "ne")
+			if e.leafCallRegisters {
+				e.saveLoopCallRegisters()
+				e.leafCallSaved = true
+			}
+			if e.allocationPlans == nil {
+				e.transitionRegisters(plan)
+			}
+			e.contextLoad(0, nativeabi.ContinuationOffset)
 		}
-		if e.allocationPlans == nil {
-			e.transitionRegisters(plan)
+	}
+	var isLoopHeader []bool
+	var isTarget []bool
+	if unmetered {
+		isTarget = make([]bool, len(f.Code))
+		if len(f.Code) != 0 {
+			isTarget[0] = true
 		}
-		e.contextLoad(0, nativeabi.ContinuationOffset)
+		for pc, in := range f.Code {
+			if in.Op < slots.ControlBase {
+				continue
+			}
+			kind := ir.TermKind(in.Op - slots.ControlBase)
+			var count uint32
+			switch kind {
+			case ir.Jump:
+				count = 1
+			case ir.If, ir.IfNull, ir.IfCast:
+				count = 2
+			case ir.Table:
+				count = in.Count
+			}
+			for i := uint32(0); i < count; i++ {
+				edge := f.Edges[in.Extra+i]
+				if int(edge.PC) < len(isTarget) {
+					isTarget[edge.PC] = true
+				}
+				if arch == "arm64" && len(f.Code) <= 8192 && (kind == ir.Jump || kind == ir.If) && int(edge.PC) <= pc && int(edge.PC) < len(f.Code) && f.Code[edge.PC].Op < slots.ControlBase {
+					if edge.PC/256 != uint32(pc)/256 || e.intraBucketReaches(int(edge.PC), pc, uint32(pc)/256) {
+						if isLoopHeader == nil {
+							isLoopHeader = make([]bool, len(f.Code))
+						}
+						isLoopHeader[edge.PC] = true
+					}
+				}
+			}
+		}
+		for _, handler := range f.Handlers {
+			for _, c := range handler.Catches {
+				if int(c.PC) < len(isTarget) {
+					isTarget[c.PC] = true
+				}
+			}
+		}
+		for _, catches := range f.Prompts {
+			for _, c := range catches {
+				if int(c.PC) < len(isTarget) {
+					isTarget[c.PC] = true
+				}
+			}
+		}
+		e.branchTargets = isTarget
+	}
+	var resumable []bool
+	if unmetered && config.ResumablePCsOnly && config.OmitOffsets {
+		resumable = e.computeResumablePCs(isTarget, regions, config)
 	}
 	entryPCs := pcs
+	dispatchPCs := pcs
+	if resumable != nil {
+		dispatchPCs = make([]int, len(pcs))
+		for pc, l := range pcs {
+			if resumable[pc] {
+				dispatchPCs[pc] = l
+			} else {
+				dispatchPCs[pc] = e.bad
+			}
+		}
+		entryPCs = dispatchPCs
+	}
 	if e.allocationPlans != nil {
 		entryPCs = make([]int, len(pcs))
 		entries := map[*registerPlan]int{}
 		for pc, plan := range e.allocationPlans {
+			if resumable != nil && !resumable[pc] {
+				entryPCs[pc] = e.bad
+				continue
+			}
 			label, ok := entries[plan]
 			if !ok {
 				label = a.label()
@@ -563,7 +695,16 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			entryPCs[pc] = label
 		}
 	}
-	a.dispatch(entryPCs)
+	var linkedEntry, fastLeafEntry int
+	if e.fastLeaf {
+		linkedEntry, fastLeafEntry = e.emitFastLeafEntries(initialPlan)
+		if e.allocationPlans == nil {
+			e.useRegisterPlan(initialPlan)
+		}
+	} else {
+		a.dispatch(entryPCs)
+		linkedEntry = e.emitCallStart(pcs, initialPlan)
+	}
 	var offsets []uint32
 	if !config.OmitOffsets {
 		offsets = make([]uint32, len(pcs))
@@ -592,56 +733,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	var independentEntries []int
 	var omitPCLabel []bool
-	var isLoopHeader []bool
 	if arch == "arm64" && unmetered {
-		isTarget := make([]bool, len(f.Code))
-		isTarget[0] = true
-		for pc, in := range f.Code {
-			if in.Op < slots.ControlBase {
-				continue
-			}
-			kind := ir.TermKind(in.Op - slots.ControlBase)
-			var count uint32
-			switch kind {
-			case ir.Jump:
-				count = 1
-			case ir.If, ir.IfNull, ir.IfCast:
-				count = 2
-			case ir.Table:
-				count = in.Count
-			}
-			for i := uint32(0); i < count; i++ {
-				edge := f.Edges[in.Extra+i]
-				if int(edge.PC) < len(isTarget) {
-					isTarget[edge.PC] = true
-				}
-				if len(f.Code) <= 8192 && (kind == ir.Jump || kind == ir.If) && int(edge.PC) <= pc && int(edge.PC) < len(f.Code) && f.Code[edge.PC].Op < slots.ControlBase {
-					if edge.PC/256 != uint32(pc)/256 || e.intraBucketReaches(int(edge.PC), pc, uint32(pc)/256) {
-						if isLoopHeader == nil {
-							isLoopHeader = make([]bool, len(f.Code))
-						}
-						isLoopHeader[edge.PC] = true
-					}
-				}
-			}
-		}
-		for _, handler := range f.Handlers {
-			for _, c := range handler.Catches {
-				if int(c.PC) < len(isTarget) {
-					isTarget[c.PC] = true
-				}
-			}
-		}
-		for _, catches := range f.Prompts {
-			for _, c := range catches {
-				if int(c.PC) < len(isTarget) {
-					isTarget[c.PC] = true
-				}
-			}
-		}
-		e.branchTargets = isTarget
 		e.slotZeroExt32 = e.computeSlotZeroExt32()
-		if len(f.Code) <= 8192 {
+		if resumable == nil && len(f.Code) <= 8192 {
 			omitPCLabel = e.planOmitPCLabels(isTarget)
 		}
 	}
@@ -780,7 +874,9 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			continue
 		}
 		e.skippedCompare = pollCompare{}
-		if omitPCLabel != nil && omitPCLabel[pc] {
+		if resumable != nil && !resumable[pc] {
+			// Non-resumable straight-line PC: omit label barrier and cold entry.
+		} else if omitPCLabel != nil && omitPCLabel[pc] {
 			independentEntries = append(independentEntries, pc)
 		} else if isLoopHeader != nil && isLoopHeader[pc] {
 			e.flushDeadTemps()
@@ -805,6 +901,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				independentEntries = append(independentEntries, entry)
 			}
 			combinedThrough = region.end
+			continue
+		}
+		if end, ok := e.combineARM64CompareBranch(pc, pcs); ok {
+			out.ForwardedPredicates++
+			for entry := pc + 1; entry <= end; entry++ {
+				independentEntries = append(independentEntries, entry)
+			}
+			combinedThrough = end
 			continue
 		}
 		if end, ok := e.combinePlain(pc, 0, out); ok {
@@ -840,6 +944,10 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 			kind := ir.TermKind(op - slots.ControlBase)
 			switch kind {
 			case ir.Return:
+				if e.fastLeaf {
+					e.emitFastLeafReturn(in)
+					continue
+				}
 				if config.LinkedCallees != nil {
 					e.linkedReturn(pc)
 					continue
@@ -994,7 +1102,15 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 				}
 				continue
 			}
+			if (op == 0x11 || op == 0x14) && e.linkedFastLeafIndirect(pc, config) {
+				out.InlinedCalls++
+				continue
+			}
 			if (op == 0x11 || op == 0x14) && e.linkedIndirect(pc, config) {
+				continue
+			}
+			if op == 0x10 && e.linkedFastLeafCall(pc, config.FastLeafCallees[src.Wasm.A]) {
+				out.InlinedCalls++
 				continue
 			}
 			if op == 0x10 && e.linkedCall(pc, config.LinkedCallees[src.Wasm.A]) {
@@ -1013,28 +1129,52 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.flushDeadTemps()
 	e.currentPC = -1
 	e.inColdEntry = true
+	emitColdTail := func(start int, markFirst bool) {
+		for cur := start; cur < len(f.Code); cur++ {
+			if cur != start {
+				if resumable == nil || resumable[cur] || a.labels[pcs[cur]] != 0 {
+					a.branch(e.targetPC(pcs, cur), false, 0)
+					return
+				}
+				if e.allocationPlans != nil {
+					e.transitionRegistersAt(e.allocationPlans[cur], cur)
+				}
+			} else if markFirst {
+				a.mark(pcs[cur])
+			}
+			in := f.Code[cur]
+			if in.Op == slots.ControlBase+uint32(ir.If) {
+				if cur%256 == 0 || e.needsControlPoll(cur) {
+					e.interrupt(uint32(cur))
+				}
+				e.conditionalEdges(in, pcs, -1)
+				return
+			}
+			if in.Op == slots.ControlBase+uint32(ir.Jump) {
+				if cur%256 == 0 || e.needsControlPoll(cur) {
+					e.interrupt(uint32(cur))
+				}
+				e.edge(in.Extra, pcs, -1)
+				return
+			}
+			if !e.heapInstruction(in) && !e.atomicInstruction(in, uint32(cur)) && !((in.Op == 0x23 || in.Op == 0x24) && e.globalInstruction(in, config)) {
+				e.plain(in, false)
+			}
+			if cur+1 >= len(f.Code) || resumable == nil || resumable[cur+1] || a.labels[pcs[cur+1]] != 0 {
+				a.branch(e.targetPC(pcs, cur+1), false, 0)
+				return
+			}
+		}
+	}
 	// A validated function never falls through its final terminator.
 	for _, pc := range independentEntries {
+		if resumable != nil && !resumable[pc] {
+			continue
+		}
 		if e.allocationPlans != nil {
 			e.useRegisterPlan(e.allocationPlans[pc])
 		}
-		a.mark(pcs[pc])
-		if f.Code[pc].Op == slots.ControlBase+uint32(ir.If) {
-			if pc%256 == 0 || e.needsControlPoll(pc) {
-				e.interrupt(uint32(pc))
-			}
-			e.conditionalEdges(f.Code[pc], pcs, -1)
-		} else if f.Code[pc].Op == slots.ControlBase+uint32(ir.Jump) {
-			if pc%256 == 0 || e.needsControlPoll(pc) {
-				e.interrupt(uint32(pc))
-			}
-			e.edge(f.Code[pc].Extra, pcs, -1)
-		} else {
-			if !e.heapInstruction(f.Code[pc]) && !e.atomicInstruction(f.Code[pc], uint32(pc)) && !((f.Code[pc].Op == 0x23 || f.Code[pc].Op == 0x24) && e.globalInstruction(f.Code[pc], config)) {
-				e.plain(f.Code[pc], false)
-			}
-			a.branch(e.targetPC(pcs, pc+1), false, 0)
-		}
+		emitColdTail(pc, true)
 	}
 	for _, fallback := range e.memoryFallbacks {
 		e.useRegisterPlan(fallback.registers)
@@ -1042,10 +1182,16 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 		if !e.heapInstruction(f.Code[fallback.pc]) && !e.atomicInstruction(f.Code[fallback.pc], uint32(fallback.pc)) {
 			e.plain(f.Code[fallback.pc], false)
 		}
-		a.branch(e.targetPC(pcs, fallback.pc+1), false, 0)
+		if resumable != nil && fallback.pc+1 < len(f.Code) && !resumable[fallback.pc+1] && a.labels[pcs[fallback.pc+1]] == 0 {
+			emitColdTail(fallback.pc+1, false)
+		} else {
+			a.branch(e.targetPC(pcs, fallback.pc+1), false, 0)
+		}
 	}
 	e.emitAllocationEdges()
-	e.emitAllocationEntries(pcs)
+	if !e.fastLeaf {
+		e.emitAllocationEntries(dispatchPCs)
+	}
 	e.emitPollExits()
 	e.emitCallExits(config)
 	e.emitLinkedCallExits()
@@ -1055,12 +1201,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	e.emitTrapExits()
 	e.emitGuardTrap()
 	e.emitLinkedDispatch(config)
-	linkedEntry := e.emitCallStart(pcs, initialPlan)
 	if e.leafCallRegisters {
 		a.mark(e.bodyBad)
 		e.restoreLoopCallRegisters()
 	}
 	a.mark(e.bad)
+	if e.fastLeaf || e.calleeSavedCalls {
+		a.word(0xd10343bf) // sub sp, x29, #208
+	}
 	e.rawStatus(nativeabi.BadState)
 	a.mark(e.zero)
 	e.trapCode(wasm.TrapIntegerDivideByZero)
@@ -1086,6 +1234,11 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	}
 	linkedPosition, _ := a.labelAt(linkedEntry)
 	out.LinkedEntry = out.Entry.BodyOffset + uint32(linkedPosition)
+	if e.fastLeaf {
+		fastPosition, _ := a.labelAt(fastLeafEntry)
+		out.FastLeafEntry = out.Entry.BodyOffset + uint32(fastPosition)
+		out.HasFastLeaf = true
+	}
 	if !config.OmitOffsets {
 		for i, l := range pcs {
 			position, _ := a.labelAt(l)
@@ -1103,6 +1256,14 @@ func compileFunction(arch string, f *slots.Function, limits Limits, config Confi
 	for _, label := range e.dispatchRelocations {
 		position, _ := a.labelAt(label)
 		out.DispatchRelocations = append(out.DispatchRelocations, out.Entry.BodyOffset+uint32(position))
+	}
+	for _, call := range e.fastLeafRelocations {
+		position, _ := a.labelAt(call.label)
+		out.FastLeafRelocations = append(out.FastLeafRelocations, CallRelocation{Offset: out.Entry.BodyOffset + uint32(position), Function: call.target})
+	}
+	for _, label := range e.fastDispatchRelocations {
+		position, _ := a.labelAt(label)
+		out.FastDispatchRelocations = append(out.FastDispatchRelocations, out.Entry.BodyOffset+uint32(position))
 	}
 	if len(e.guardTrapSites) != 0 {
 		out.TrapSites = make([]nativeabi.TrapSite, 0, len(e.guardTrapSites))

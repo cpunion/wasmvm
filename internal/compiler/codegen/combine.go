@@ -44,25 +44,35 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 		return 0, false
 	}
 	add := e.f.Code[end]
-	if add.Op != mul.Op-2 {
+	isSub := add.Op == mul.Op-1
+	if add.Op != mul.Op-2 && !isSub {
 		return 0, false
 	}
-	addend := add.B
-	if add.A != mul.Dst {
-		if add.B != mul.Dst {
+	var addend slots.Slot
+	if isSub {
+		// MSUB computes addend - l*r, so mul.Dst must be the subtrahend (add.B).
+		if add.B != mul.Dst || add.A == mul.Dst {
 			return 0, false
 		}
 		addend = add.A
-	}
-	if addend == mul.Dst {
-		return 0, false
+	} else {
+		addend = add.B
+		if add.A != mul.Dst {
+			if add.B != mul.Dst {
+				return 0, false
+			}
+			addend = add.A
+		}
+		if addend == mul.Dst {
+			return 0, false
+		}
 	}
 	l, lok := e.registers[mul.A]
 	r, rok := e.registers[mul.B]
 	p, pok := e.registers[mul.Dst]
 	c, cok := e.registers[addend]
 	d, dok := e.registers[add.Dst]
-	if !lok || !rok || !pok || !cok || !dok {
+	if !lok || !rok || !cok || !dok {
 		return 0, false
 	}
 	if prefix != nil {
@@ -89,6 +99,9 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 
 	wide := integerWide(mul.Op)
 	keepProduct := mul.Dst != result && mul.Dst != add.Dst && !e.isDeadTemp(pc, mul.Dst, 1) && !e.overwrittenBeforeExit(originalEnd+1, mul.Dst)
+	if keepProduct && !pok {
+		return 0, false
+	}
 	if prefix != nil && prefix.Dst != mul.Dst && !e.isDeadTemp(start, prefix.Dst, 1) && !e.overwrittenBeforeExit(pc+1, prefix.Dst) {
 		e.literal(*prefix)
 	}
@@ -104,10 +117,12 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 		// The constant may replace a multiplicand's reusable slot. Save only
 		// the clobbered inputs; x11/x13 are excluded from the register cache.
 		if materialize && in.Dst == mul.A && l == e.registers[mul.A] {
+			e.flushDeadTempReg(13)
 			e.registerMove(13, l, wide)
 			l = 13
 		}
 		if materialize && in.Dst == mul.B && r == e.registers[mul.B] {
+			e.flushDeadTempReg(11)
 			e.registerMove(11, r, wide)
 			r = 11
 		}
@@ -121,9 +136,16 @@ func (e *functionEmitter) combineMultiplyAdd(pc int) (int, bool) {
 		e.registerMove(10, c, wide)
 		c = 10
 	}
-	e.a.arm(wide, 0x1b000000|uint32(r)<<16|uint32(c)<<10|uint32(l)<<5|uint32(d))
-	if keepProduct {
-		e.a.arm(wide, 0x4b000000|uint32(c)<<16|uint32(d)<<5|uint32(p)) // product = sum - addend
+	if isSub {
+		e.a.arm(wide, 0x1b008000|uint32(r)<<16|uint32(c)<<10|uint32(l)<<5|uint32(d)) // msub d, l, r, c
+		if keepProduct {
+			e.a.arm(wide, 0x4b000000|uint32(d)<<16|uint32(c)<<5|uint32(p)) // product = c - diff
+		}
+	} else {
+		e.a.arm(wide, 0x1b000000|uint32(r)<<16|uint32(c)<<10|uint32(l)<<5|uint32(d)) // madd d, l, r, c
+		if keepProduct {
+			e.a.arm(wide, 0x4b000000|uint32(c)<<16|uint32(d)<<5|uint32(p)) // product = sum - addend
+		}
 	}
 	if end != originalEnd {
 		if !e.isDeadTemp(originalEnd, add.Dst, 1) && !e.overwrittenBeforeExit(end+1, add.Dst) {
@@ -248,7 +270,7 @@ func (e *functionEmitter) overwrittenBeforeExitDepth(pc int, slot slots.Slot, de
 // overwritten before any exit on both targets. Polled branches materialize the
 // boolean only inside the cold poll exit using the preserved NZCV flags.
 func (e *functionEmitter) canSkipCompareResult(cmpPC int, dst slots.Slot) bool {
-	if !e.unmetered || e.a.arch != "arm64" || e.regionEnd != 0 || dst == slots.NoSlot || cmpPC+1 >= e.codeLimit() {
+	if !e.unmetered || (e.a.arch != "arm64" && e.a.arch != "amd64") || e.regionEnd != 0 || dst == slots.NoSlot || cmpPC+1 >= e.codeLimit() {
 		return false
 	}
 	ifPC := cmpPC + 1
@@ -258,6 +280,10 @@ func (e *functionEmitter) canSkipCompareResult(cmpPC int, dst slots.Slot) bool {
 		return false
 	}
 	if ifPC%256 == 0 {
+		return false
+	}
+	if e.a.arch == "amd64" && e.needsControlPoll(ifPC) {
+		// AMD64 interrupt poll (cmpq $0, Control) clobbers EFLAGS.
 		return false
 	}
 	if e.allocationPlans != nil && e.allocationPlans[ifPC] != e.allocationPlans[cmpPC] {

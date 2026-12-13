@@ -244,11 +244,23 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	out.linked = linkedCallees0 != nil
 	relocations := [2][]codegen.CallRelocation{}
 	dispatchSites := [2][]uint32{}
+	var fastLeafRelocations []codegen.CallRelocation
+	var fastDispatchSites []uint32
+	var fastLeafTargets map[uint32]uint32
+	var fastLeafActual map[uint32]bool
+	var fastLeafCallees map[uint32]*slots.Function
+	var fastLeafIndirectSigs []bool
+	var maxFastLeafSlots uint32
 	var trapSites []native.TrapSite
 	var dispatchBytes uint64
 	var targets [2]map[uint32]uint32
 	if out.linked {
 		targets = [2]map[uint32]uint32{make(map[uint32]uint32, len(m.Functions)), make(map[uint32]uint32, len(m.Functions))}
+		if runtime.GOARCH == "arm64" {
+			fastLeafTargets = make(map[uint32]uint32)
+			fastLeafActual = make(map[uint32]bool)
+			fastLeafCallees = make(map[uint32]*slots.Function)
+		}
 	}
 	usesMemory := false
 	var keys []uint32
@@ -373,6 +385,10 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		case 1:
 			tierFuncs = m.Functions
 		case 2:
+			if out.linked && len(fastLeafActual) != 0 {
+				fastLeafIndirectSigs = buildFastLeafIndirectSigs(linkedSignatures, keys, importedFunctions, fastLeafActual, definition.Types)
+				markFastLeafCallers(tier2Funcs, ordinaryFuncs, wantExpansion, fastLeafActual, fastLeafIndirectSigs)
+			}
 			tierFuncs = tier2Funcs
 			tierWanted = make(map[*slots.Function]bool, len(wantExpansion))
 			for i, f := range tier2Funcs {
@@ -400,12 +416,23 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		config.GuardedMemory = tier != 1 && guardedMemory0
 		config.SharedDispatch = true
 		config.OmitOffsets = true
+		config.ResumablePCsOnly = tier != 1
+		config.StickyCancel = tier != 1
+		config.PinMemoryBase = tier != 1 && runtime.GOARCH == "arm64" && config.LinkedCallees != nil && guardedMemory0 && memories == 1 && (len(shared) == 0 || !shared[0])
+		config.EmitFastLeaf = tier == 0 && out.linked && runtime.GOARCH == "arm64"
+		config.CalleeSavedCalls = tier != 1 && out.linked && runtime.GOARCH == "arm64"
 		if config.LinkedCallees != nil {
 			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
 		}
 		if tier == 2 {
 			config.DirectCallees = callees
 			config.IndirectCallees = indirect
+			if len(fastLeafCallees) != 0 {
+				config.FastLeafCallees = fastLeafCallees
+				config.FastLeafIndirectSigs = fastLeafIndirectSigs
+				config.SharedFastDispatch = true
+				config.MaxFastLeafSlots = maxFastLeafSlots
+			}
 		}
 		if err := func() error {
 			compiler := newFunctionCompiler(ctx, tierFuncs, bounded, config, tier == 2, tierWanted, compilers...)
@@ -437,7 +464,10 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				var newDispatchBytes uint64
 				if err == nil {
 					if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
-						newDispatchBytes = uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+						newDispatchBytes += uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+					}
+					if len(body.FastDispatchRelocations) != 0 && len(fastDispatchSites) == 0 {
+						newDispatchBytes += uint64(len(linkedSignatures)) * codegen.FastDispatchRowBytes
 					}
 					if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
 						err = wasm.ErrLimit
@@ -515,12 +545,26 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				for _, site := range body.DispatchRelocations {
 					dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
 				}
+				for _, site := range body.FastDispatchRelocations {
+					fastDispatchSites = append(fastDispatchSites, uint32(len(code))+site)
+				}
 				if out.linked && (tier != 2 || policy == 0) {
 					targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
+				}
+				if tier == 0 && body.HasFastLeaf && fastLeafTargets != nil {
+					fnIdx := importedFunctions + uint32(functionIndex)
+					fastLeafTargets[fnIdx] = uint32(len(code)) + body.FastLeafEntry
+					fastLeafActual[fnIdx] = true
+					fastLeafCallees[fnIdx] = f
+					maxFastLeafSlots = max(maxFastLeafSlots, uint32(len(f.Slots)))
 				}
 				for _, relocation := range body.CallRelocations {
 					relocation.Offset += uint32(len(code))
 					relocations[policy] = append(relocations[policy], relocation)
+				}
+				for _, relocation := range body.FastLeafRelocations {
+					relocation.Offset += uint32(len(code))
+					fastLeafRelocations = append(fastLeafRelocations, relocation)
 				}
 				baseOffset := uint32(len(code))
 				for _, site := range body.TrapSites {
@@ -567,12 +611,37 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			relocations[policy] = append(relocations[policy], call)
 		}
 	}
+	if len(fastDispatchSites) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		table, calls, err := codegen.FastLeafDispatchTable(runtime.GOARCH, codegen.Config{
+			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedSignatures: linkedSignatures,
+		}, fastLeafActual)
+		if err != nil {
+			return nil, err
+		}
+		offset := uint32(len(code))
+		code = append(code, table...)
+		if err := codegen.LinkDispatch(runtime.GOARCH, code, fastDispatchSites, offset); err != nil {
+			return nil, err
+		}
+		for _, call := range calls {
+			call.Offset += offset
+			fastLeafRelocations = append(fastLeafRelocations, call)
+		}
+	}
 	for policy := range relocations {
 		if err := codegen.LinkCalls(runtime.GOARCH, code, relocations[policy], targets[policy]); err != nil {
 			return nil, err
 		}
 	}
-	if out.linked && usesMemory {
+	if len(fastLeafRelocations) != 0 {
+		if err := codegen.LinkCalls(runtime.GOARCH, code, fastLeafRelocations, fastLeafTargets); err != nil {
+			return nil, err
+		}
+	}
+	if out.linked && (usesMemory || runtime.GOARCH == "arm64" && guardedMemory0 && memories == 1 && (len(shared) == 0 || !shared[0])) {
 		for f, entry := range out.entries {
 			entry.nativeMemory = true
 			out.entries[f] = entry
@@ -674,4 +743,61 @@ func (l *Lease) function(fn *state.Function) (*functionEntries, bool) {
 	}
 	entry := &l.entries[index]
 	return entry, fn.Code != nil && entry.function == fn.Code
+}
+
+func buildFastLeafIndirectSigs(linkedSignatures, keys []uint32, importedFunctions uint32, fastLeafActual map[uint32]bool, types []module.FuncType) []bool {
+	if len(linkedSignatures) == 0 || len(keys) == 0 {
+		return nil
+	}
+	sigTotal := map[uint32]int{}
+	sigFast := map[uint32]int{}
+	for i, sig := range linkedSignatures {
+		sigTotal[sig]++
+		if fastLeafActual[importedFunctions+uint32(i)] {
+			sigFast[sig]++
+		}
+	}
+	sigs := make([]bool, len(keys))
+	for typeIdx, key := range keys {
+		if sigTotal[key] == 0 || sigFast[key] != sigTotal[key] {
+			continue
+		}
+		ft := types[typeIdx]
+		if len(ft.Params) > 8 || len(ft.Results) > 1 {
+			continue
+		}
+		allInt := true
+		for _, p := range ft.Params {
+			if p != wasm.I32 && p != wasm.I64 {
+				allInt = false
+				break
+			}
+		}
+		for _, r := range ft.Results {
+			if r != wasm.I32 && r != wasm.I64 {
+				allInt = false
+				break
+			}
+		}
+		sigs[typeIdx] = allInt
+	}
+	return sigs
+}
+
+func markFastLeafCallers(tier2Funcs, ordinaryFuncs []*slots.Function, wantExpansion map[*slots.Function]bool, fastLeafActual map[uint32]bool, fastLeafIndirectSigs []bool) {
+	for i, f := range tier2Funcs {
+		if wantExpansion[ordinaryFuncs[i]] {
+			continue
+		}
+		for _, in := range f.Code {
+			if in.Op == 0x10 && fastLeafActual[f.Sources[in.Source].Wasm.A] {
+				wantExpansion[ordinaryFuncs[i]] = true
+				break
+			}
+			if (in.Op == 0x11 || in.Op == 0x14) && int(f.Sources[in.Source].Wasm.A) < len(fastLeafIndirectSigs) && fastLeafIndirectSigs[f.Sources[in.Source].Wasm.A] {
+				wantExpansion[ordinaryFuncs[i]] = true
+				break
+			}
+		}
+	}
 }

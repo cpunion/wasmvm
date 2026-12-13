@@ -29,15 +29,54 @@ var (
 func (e *functionEmitter) integerRegisterPool() []byte {
 	var base []byte
 	if e.a.arch == "arm64" {
+		if e.fastLeaf {
+			if len(e.f.Slots) > 10 {
+				// High-pressure loop leaves preserve x1..x8 for constants/runtime
+				// metadata and unlock x26..x28 (full 21 GPRs), saving used regs on sp.
+				n := 0
+				if e.fastLeafPlanned {
+					n += copy(e.intPoolBuf[n:], e.fastLeafSavedGPRs)
+				} else {
+					n += copy(e.intPoolBuf[n:], arm64FastLeafLargeIntPool[:10])
+				}
+				n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
+				n += copy(e.intPoolBuf[n:], arm64FastLeafLargeIntPool[10:])
+				base = e.intPoolBuf[:n:n]
+			} else {
+				// Small leaves use caller-saved regs first for zero stack spills.
+				n := copy(e.intPoolBuf[:], arm64FastLeafSmallIntPool[:8])
+				n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
+				if e.fastLeafPlanned {
+					n += copy(e.intPoolBuf[n:], e.fastLeafSavedGPRs)
+				} else {
+					n += copy(e.intPoolBuf[n:], arm64FastLeafSmallIntPool[8:])
+				}
+				base = e.intPoolBuf[:n:n]
+			}
+		} else {
+			if e.calleeSavedPlanned {
+				n := copy(e.intPoolBuf[:], e.calleeSavedGPRs)
+				n += copy(e.intPoolBuf[n:], arm64IntRegisterPool[7:])
+				if len(e.leafExtraRegs) != 0 {
+					n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
+				}
+				base = e.intPoolBuf[:n:n]
+			} else if len(e.leafExtraRegs) != 0 {
+				n := copy(e.intPoolBuf[:], arm64IntRegisterPool[:])
+				n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
+				base = e.intPoolBuf[:n:n]
+			} else {
+				base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+			}
+		}
+	} else if e.usesMemory {
 		if len(e.leafExtraRegs) != 0 {
-			n := copy(e.intPoolBuf[:], arm64IntRegisterPool[:])
+			n := copy(e.intPoolBuf[:], amd64IntMemoryRegisterPool[:])
 			n += copy(e.intPoolBuf[n:], e.leafExtraRegs)
 			base = e.intPoolBuf[:n:n]
 		} else {
-			base = arm64IntRegisterPool[:len(arm64IntRegisterPool):len(arm64IntRegisterPool)]
+			base = amd64IntMemoryRegisterPool[:len(amd64IntMemoryRegisterPool):len(amd64IntMemoryRegisterPool)]
 		}
-	} else if e.usesMemory {
-		base = amd64IntMemoryRegisterPool[:len(amd64IntMemoryRegisterPool):len(amd64IntMemoryRegisterPool)]
 	} else {
 		base = amd64IntRegisterPool[:len(amd64IntRegisterPool):len(amd64IntRegisterPool)]
 	}
@@ -45,7 +84,7 @@ func (e *functionEmitter) integerRegisterPool() []byte {
 		return base
 	}
 	var used [32]bool
-	if e.frameRegisters && !e.leafCallRegisters {
+	if e.frameRegisters && !e.leafCallRegisters && !(e.fastLeaf && len(e.f.Slots) > 10) {
 		used[e.callReg(callUsed)], used[e.callReg(callDepth)] = true, true
 		used[e.callReg(callTop)] = true
 	}
@@ -477,6 +516,14 @@ func armRegisterImmediate(op uint32, dst, left byte, value uint64) (uint32, bool
 			ins |= 1 << 30
 		}
 	case 0x71, 0x83, 0x72, 0x84, 0x73, 0x85:
+		if (op == 0x73 || op == 0x85) && (!wide && uint32(value) == ^uint32(0) || wide && value == ^uint64(0)) {
+			// xor with -1 -> MVN d, l (ORN d, zr, l).
+			word := uint32(0x2a2003e0) | uint32(left)<<16 | uint32(dst)
+			if wide {
+				word |= 1 << 31
+			}
+			return word, true
+		}
 		if imm, valid := armLogicalImmediate(value, wide); valid {
 			base := uint32(0x12000000) // and
 			if op == 0x72 || op == 0x84 {
@@ -599,12 +646,12 @@ func (e *functionEmitter) registerCompare(dst, left, right byte, op uint32) {
 }
 
 func (e *functionEmitter) emitCompareResult(dst byte, op uint32) {
+	if e.skipCompareResult {
+		e.skippedCompare = pollCompare{active: true, slot: e.skipCompareSlot, op: op}
+		return
+	}
 	a := e.a
 	if a.arch == "arm64" {
-		if e.skipCompareResult {
-			e.skippedCompare = pollCompare{active: true, slot: e.skipCompareSlot, op: op}
-			return
-		}
 		cc := uint32(armIntegerCondition(op))
 		a.word(0x1a9f07e0 | ((cc ^ 1) << 12) | uint32(dst))
 		return

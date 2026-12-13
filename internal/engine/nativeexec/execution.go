@@ -2,6 +2,7 @@ package nativeexec
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 
@@ -423,6 +424,11 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			}
 		}
 		if enabled {
+			if !e.metered && runtime.GOARCH == "arm64" {
+				// Bound native hardware stack depth for callee-saved linked frames;
+				// deeper recursion falls back to Go and resumes on a fresh C stack.
+				callFrames = min(callFrames, uint64(depth)+512)
+			}
 			var err error
 			s.Payload[1], err = e.prepareCalls(callSlots, callFrames)
 			if err != nil {
@@ -467,6 +473,16 @@ func (e *Execution) run(module *Lease, entries *functionEntries, fn *state.Funct
 			fn, ok = linkedFunction(instance, s.Function)
 			if !ok {
 				return 0, s.Fuel, wasm.ErrInvalid
+			}
+		}
+		if exit == native.Trap {
+			return 0, s.Fuel, &wasm.Trap{Code: wasm.TrapCode(s.Payload[0]), Function: fn.Index, Offset: s.Source}
+		}
+		if exit == native.Poll {
+			if e.cancelFlag == nil || e.cancelFlag.Load() {
+				if err := e.ctx.Err(); err != nil {
+					return 0, s.Fuel, err
+				}
 			}
 		}
 		if module.linked && e.callEnabled {

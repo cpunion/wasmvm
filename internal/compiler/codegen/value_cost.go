@@ -4,6 +4,7 @@ import (
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/internal/core/module"
+	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
 // inlineRegisterOpcode reports whether in executes inline without spilling
@@ -26,6 +27,62 @@ func (e *functionEmitter) inlineRegisterOpcode(in slots.Instruction) bool {
 		return ok
 	}
 	return false
+}
+
+func (e *functionEmitter) callSpillMode(in slots.Instruction) (all, callerOnly bool) {
+	if in.Op == slots.ControlBase+uint32(ir.Return) {
+		return e.config.LinkedCallees == nil, false
+	}
+	if in.Op >= slots.ControlBase || e.inlineRegisterOpcode(in) {
+		return false, false
+	}
+	if in.Op == 0x10 && e.config.DirectCallees != nil {
+		if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
+			(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
+			return false, false
+		}
+	}
+	if e.a.arch == "arm64" && e.unmetered && e.frameRegisters {
+		if in.Op == 0x10 && e.config.FastLeafCallees != nil && e.config.FastLeafCallees[e.f.Sources[in.Source].Wasm.A] != nil {
+			return false, true
+		}
+		if (in.Op == 0x11 || in.Op == 0x14) && e.config.SharedFastDispatch {
+			sig := e.f.Sources[in.Source].Wasm.A
+			if uint64(sig) < uint64(len(e.config.FastLeafIndirectSigs)) && e.config.FastLeafIndirectSigs[sig] {
+				return false, true
+			}
+		}
+		if e.calleeSavedCalls && (in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14) {
+			outputs := e.f.Sources[in.Source].Outputs
+			if len(outputs) == 0 || (len(outputs) == 1 && outputs[0] != wasm.F32 && outputs[0] != wasm.F64 && outputs[0] != wasm.V128) {
+				return false, true
+			}
+		}
+	}
+	return true, false
+}
+
+func valuePlanCallerSavedCost(plan *registerPlan) uint64 {
+	if plan == nil {
+		return 0
+	}
+	var cost uint64
+	for _, s := range plan.slots {
+		if r, ok := plan.homes[s]; ok {
+			if !isARM64CalleeSavedGPR(r) {
+				cost++
+			}
+		} else if r, ok := plan.floats[s]; ok {
+			if !isARM64CalleeSavedFPR(r) {
+				cost++
+			}
+		} else if r, ok := plan.vectors[s]; ok {
+			if !isARM64CalleeSavedFPR(r) {
+				cost++
+			}
+		}
+	}
+	return cost
 }
 
 // Compare the complete ordinary CFG, not just shorter interval lengths. Both
@@ -57,18 +114,11 @@ func (e *functionEmitter) valueAllocationCost(plans []*registerPlan, regions map
 				cost += weight * 2 * valuePlanTransitionCost(at(pc-1), plan)
 			}
 		}
-		spills := in.Op == slots.ControlBase+uint32(ir.Return) && e.config.LinkedCallees == nil
-		if !spills && in.Op < slots.ControlBase && !e.inlineRegisterOpcode(in) {
-			spills = true
-			if in.Op == 0x10 && e.config.DirectCallees != nil {
-				if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
-					(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
-					spills = false
-				}
-			}
-		}
-		if spills {
+		all, callerOnly := e.callSpillMode(in)
+		if all {
 			cost += weight * 2 * valuePlanTransitionCost(plan, nil)
+		} else if callerOnly {
+			cost += weight * 2 * valuePlanCallerSavedCost(plan)
 		}
 	}
 	for _, edge := range e.valueFlow.edges {
