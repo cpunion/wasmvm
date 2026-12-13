@@ -131,7 +131,14 @@ func TestGroupTrapExitAndCancel(t *testing.T) {
 		// Compilation is setup, outside the worker-cancellation deadline.
 		m := compileGroupModule(t, e, nil)
 		for _, mode := range []uint32{1, 2, 3, 9} {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			// Only mode 3 tests deadline cancellation; trap/exit modes (which may
+			// also trigger lazy metered Tier 1 compilation on first call) use a
+			// generous safety bound so loaded CI runners do not time out first.
+			timeout := 5 * time.Second
+			if mode == 3 {
+				timeout = 100 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			cfg := DefaultConfig()
 			cfg.Execution = options
 			g, _ := groupFromModule(t, e, m, ctx, cfg, mode)
