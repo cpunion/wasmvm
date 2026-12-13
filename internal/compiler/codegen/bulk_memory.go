@@ -12,7 +12,7 @@ func (e *functionEmitter) bulkMemoryOpcode(in slots.Instruction) bool {
 	if !e.nativeBulk || in.Op != 0xfc000a && in.Op != 0xfc000b {
 		return false
 	}
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	return source.Op == in.Op && source.A == 0 && (in.Op != 0xfc000a || source.B == 0)
 }
 
@@ -20,7 +20,7 @@ func (e *functionEmitter) bulkMemory(in slots.Instruction, pc uint32) {
 	e.slotLoad(in.A, 0, false, e.f.Slots[in.A] == wasm.I64)
 	e.slotLoad(in.B, 1, false, e.f.Slots[in.B] == wasm.I64)
 	e.slotLoad(in.C, 2, false, e.f.Slots[in.C] == wasm.I64)
-	trap := e.trapExit(wasm.TrapMemoryBounds, e.f.Sources[in.Source].Wasm.Offset)
+	trap := e.trapExit(wasm.TrapMemoryBounds, e.f.SourceOffset(in.Source))
 	done := e.a.label()
 	if e.a.arch == "arm64" {
 		// Check complete ranges, including u64 addition overflow, before writes.

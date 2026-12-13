@@ -12,7 +12,7 @@ func globalCell(f *slots.Function, in slots.Instruction, config Config) (uint32,
 	if in.Op != 0x23 && in.Op != 0x24 {
 		return 0, 0, false
 	}
-	index := f.Sources[in.Source].Wasm.A
+	index := f.SourceA(in.Source)
 	if uint64(index) >= uint64(len(config.Globals)) {
 		return 0, 0, false
 	}
@@ -39,7 +39,7 @@ func (e *functionEmitter) prepareRuntimeData(config Config) ([]uint32, bool) {
 			needed = true
 		}
 		if _, _, ok := globalCell(e.f, in, config); ok {
-			seen[e.f.Sources[in.Source].Wasm.A] = true
+			seen[e.f.SourceA(in.Source)] = true
 			needed = true
 		}
 		if _, ok := referenceCell(e.f, in, config); ok {

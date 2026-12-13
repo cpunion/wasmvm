@@ -2,6 +2,7 @@ package opt
 
 import (
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
@@ -20,6 +21,12 @@ type InlinePlan struct {
 // graph, exclude recursive SCCs and stack-switching functions, and pick bounded
 // inline candidates together with exact caller refcounts for streaming cache eviction.
 func PlanInlining(def *module.Module, importedFuncs uint32, limits Limits) *InlinePlan {
+	return PlanInliningWithFeatures(def, importedFuncs, 0, limits)
+}
+
+// PlanInliningWithFeatures supports both materialized Body and deferred RawBody
+// functions using a single reused decode scratch buffer.
+func PlanInliningWithFeatures(def *module.Module, importedFuncs uint32, features wasm.Features, limits Limits) *InlinePlan {
 	n := len(def.Functions)
 	plan := &InlinePlan{
 		Candidate:         make([]bool, n),
@@ -38,8 +45,8 @@ func PlanInlining(def *module.Module, importedFuncs uint32, limits Limits) *Inli
 	seen := make([]uint32, n)
 	for i := range def.Functions {
 		epoch := uint32(i) + 1
-		body := def.Functions[i].Body
-		for _, in := range body {
+		f := &def.Functions[i]
+		scanInstr := func(_ int, in module.Instr) error {
 			if in.Op >= 0xe0 && in.Op <= 0xe6 {
 				hasStack[i] = true
 			}
@@ -56,6 +63,14 @@ func PlanInlining(def *module.Module, importedFuncs uint32, limits Limits) *Inli
 					}
 				}
 			}
+			return nil
+		}
+		if len(f.Body) != 0 || len(f.RawBody) == 0 {
+			for pc, in := range f.Body {
+				_ = scanInstr(pc, in)
+			}
+		} else if err := decode.DecodeBodyStream(def, f, features, scanInstr); err != nil {
+			hasStack[i] = true
 		}
 	}
 
@@ -133,7 +148,7 @@ func PlanInlining(def *module.Module, importedFuncs uint32, limits Limits) *Inli
 		if hasStack[i] || selfRec[i] || inCycle[i] {
 			continue
 		}
-		bodyLen := len(def.Functions[i].Body)
+		bodyLen := def.Functions[i].InstrCount()
 		if bodyLen == 0 {
 			continue
 		}

@@ -72,13 +72,17 @@ func (e *functionEmitter) overwrittenAtTarget(targetPC int, slot slots.Slot) boo
 	if !e.unmetered || targetPC < 0 || targetPC >= len(e.f.Code) || targetPC%256 == 0 || slot == slots.NoSlot || e.regionStarts[targetPC] {
 		return false
 	}
+	limit := e.allocationBlockEnd(targetPC)
+	if capLimit := targetPC + 32; capLimit < limit {
+		limit = capLimit
+	}
 	scan := functionEmitter{
 		a:               e.a,
 		f:               e.f,
 		unmetered:       e.unmetered,
 		guardedMemory:   e.guardedMemory,
 		allocationPlans: e.allocationPlans,
-		allocationLimit: e.allocationBlockEnd(targetPC),
+		allocationLimit: limit,
 		pollCache:       e.ensurePollCache(),
 	}
 	return scan.overwrittenBeforeExit(targetPC, slot)
@@ -88,24 +92,15 @@ func (e *functionEmitter) deadAtTarget(targetPC int, slot slots.Slot) bool {
 	if targetPC < 0 || slot == slots.NoSlot {
 		return false
 	}
-	if e.overwrittenAtTarget(targetPC, slot) {
-		return true
+	if e.blockLiveIn != nil && e.unmetered && targetPC%256 != 0 && int(slot) < len(e.f.Slots) && !e.f.Slots[slot].IsReference() &&
+		(e.valueFlow == nil || !e.valueFlow.remapped[slot]) {
+		if blk, found := slices.BinarySearch(e.allocationStarts, targetPC); found && blk < len(e.blockLiveIn) {
+			if w := int(slot) / 64; w < e.blockLiveWords && e.blockLiveIn[blk][w]&(uint64(1)<<(uint(slot)&63)) == 0 {
+				return true
+			}
+		}
 	}
-	if e.blockLiveIn == nil || !e.unmetered || targetPC%256 == 0 || int(slot) >= len(e.f.Slots) || e.f.Slots[slot].IsReference() {
-		return false
-	}
-	if e.valueFlow != nil && e.valueFlow.remapped[slot] {
-		return false
-	}
-	blk, found := slices.BinarySearch(e.allocationStarts, targetPC)
-	if !found || blk >= len(e.blockLiveIn) {
-		return false
-	}
-	w := int(slot) / 64
-	if w >= e.blockLiveWords {
-		return false
-	}
-	return e.blockLiveIn[blk][w]&(uint64(1)<<(uint(slot)&63)) == 0
+	return e.overwrittenAtTarget(targetPC, slot)
 }
 
 func (e *functionEmitter) transitionRegistersAt(next *registerPlan, targetPC int) {

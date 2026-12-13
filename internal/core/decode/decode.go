@@ -32,8 +32,12 @@ type decoder struct {
 	nodes          uint64
 	needsDataCount bool
 	inCode         bool
+	indexed        bool
+	dropCustom     bool
 	definition     *module.Module
 }
+
+var emptySegmentBytes = []byte{}
 
 // Decode takes a snapshot of input. It returns no partial module on failure.
 // Returned data/custom slices never alias the caller's bytes. A successful
@@ -44,6 +48,19 @@ func Decode(input []byte, limits Limits) (*module.Module, error) {
 
 // DecodeWithFeatures preserves the base grammar unless extensions are explicit.
 func DecodeWithFeatures(input []byte, limits Limits, features wasm.Features) (result *module.Module, err error) {
+	return decodeModule(input, limits, features, false)
+}
+
+// DecodeIndexedWithFeatures syntax-checks the entire binary with identical
+// grammar and limit rules, but stores each function's validated raw instruction
+// slice instead of retaining every decoded []module.Instr simultaneously, drops
+// custom section payloads after validating their names/framing, and repacks
+// data segments so the full binary buffer is released once lowering completes.
+func DecodeIndexedWithFeatures(input []byte, limits Limits, features wasm.Features) (result *module.Module, err error) {
+	return decodeModule(input, limits, features, true)
+}
+
+func decodeModule(input []byte, limits Limits, features wasm.Features, indexed bool) (result *module.Module, err error) {
 	if features & ^wasm.SupportedFeatures != 0 {
 		return nil, wasm.ErrUnsupported
 	}
@@ -67,8 +84,95 @@ func DecodeWithFeatures(input []byte, limits Limits, features wasm.Features) (re
 		return nil, &wasm.Error{Kind: wasm.ErrLimit, Detail: "module bytes"}
 	}
 	owned := append([]byte(nil), input...)
-	d := decoder{r: binary.New(owned), limits: limits, features: features}
-	return d.module(), nil
+	d := decoder{r: binary.New(owned), limits: limits, features: features, indexed: indexed, dropCustom: indexed}
+	m := d.module()
+	if indexed {
+		repackDataSegments(m, len(owned))
+	}
+	return m, nil
+}
+
+func repackDataSegments(m *module.Module, ownedLen int) {
+	if len(m.Data) == 0 {
+		return
+	}
+	total := 0
+	for i := range m.Data {
+		total += len(m.Data[i].Bytes)
+	}
+	if total == 0 {
+		for i := range m.Data {
+			m.Data[i].Bytes = emptySegmentBytes
+		}
+		return
+	}
+	if total >= ownedLen*3/4 {
+		return
+	}
+	slab := make([]byte, total)
+	at := 0
+	for i := range m.Data {
+		n := len(m.Data[i].Bytes)
+		if n == 0 {
+			m.Data[i].Bytes = emptySegmentBytes
+			continue
+		}
+		copy(slab[at:at+n], m.Data[i].Bytes)
+		m.Data[i].Bytes = slab[at : at+n : at+n]
+		at += n
+	}
+}
+
+// DecodeBodyStream streams each decoded instruction of f to visit without
+// allocating a full []module.Instr slice when f is stored in f.RawBody.
+// Returning a non-nil error from visit stops decoding immediately and returns
+// that error.
+func DecodeBodyStream(m *module.Module, f *module.Function, features wasm.Features, visit func(pc int, in module.Instr) error) (err error) {
+	if len(f.Body) != 0 || len(f.RawBody) == 0 {
+		for pc, in := range f.Body {
+			if err := visit(pc, in); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	defer func() {
+		if failure := recover(); failure != nil {
+			switch e := failure.(type) {
+			case *wasm.Error:
+				err = e
+			case *binary.Error:
+				kind := wasm.ErrMalformed
+				if errors.Is(e, binary.ErrLimit) {
+					kind = wasm.ErrLimit
+				}
+				err = &wasm.Error{Kind: kind, Offset: e.Offset, Detail: e.Reason.Error()}
+			default:
+				panic(failure)
+			}
+		}
+	}()
+	d := decoder{
+		r: binary.NewAt(f.RawBody, f.RawOffset),
+		limits: Limits{
+			MaxNodes:   math.MaxUint64,
+			MaxNesting: math.MaxUint32,
+		},
+		features:   features,
+		inCode:     true,
+		definition: m,
+	}
+	pc := 0
+	_, err = d.scanExpr(func(in module.Instr) error {
+		vErr := visit(pc, in)
+		pc++
+		return vErr
+	})
+	if err != nil {
+		return err
+	}
+	check(d.r.Finish())
+	return nil
 }
 
 func (d *decoder) module() *module.Module {
@@ -114,7 +218,10 @@ func (d *decoder) module() *module.Module {
 		case 0:
 			d.charge(1)
 			name := d.name()
-			m.Custom = append(m.Custom, module.Custom{Name: name, Data: d.bytes(uint64(d.r.Remaining()))})
+			data := d.bytes(uint64(d.r.Remaining()))
+			if !d.dropCustom {
+				m.Custom = append(m.Custom, module.Custom{Name: name, Data: data})
+			}
 		case 1:
 			d.typeSection(m)
 		case 2:
@@ -187,7 +294,16 @@ func (d *decoder) module() *module.Module {
 					d.limit("locals")
 				}
 				d.inCode = true
-				f.LocalCount, f.Body = uint32(total), d.expr()
+				f.LocalCount = uint32(total)
+				if d.indexed {
+					raw := d.r.PeekRemaining()
+					off := d.r.Offset()
+					f.BodyCount = d.skipExpr()
+					f.RawBody = raw
+					f.RawOffset = off
+				} else {
+					f.Body = d.expr()
+				}
 				d.inCode = false
 				check(d.r.Finish())
 				d.r = section

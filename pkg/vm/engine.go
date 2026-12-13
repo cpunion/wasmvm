@@ -98,7 +98,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 	}
 	// Stream lowering into slot compilation per function so decoded bodies,
 	// SSA IR graphs, and temporary slot maps are released before native codegen.
-	enableOpt := e.config.Backend == "native" && !opt.ModuleHasStackSwitching(def)
+	enableOpt := e.config.Backend == "native" && !opt.ModuleHasStackSwitchingWithFeatures(def, e.config.Features)
 	var (
 		modInfo       opt.ModuleInfo
 		optLimits     opt.Limits
@@ -125,7 +125,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 		for _, g := range def.Globals {
 			modInfo.Globals = append(modInfo.Globals, g.Type)
 		}
-		inlinePlan = opt.PlanInlining(def, modInfo.ImportedFunctions, optLimits)
+		inlinePlan = opt.PlanInliningWithFeatures(def, modInfo.ImportedFunctions, e.config.Features, optLimits)
 		calleeSlots = make([]uint32, len(def.Functions))
 		calleeRem = append([]int(nil), inlinePlan.CallerCount...)
 		optChangedSet = make([]bool, len(def.Functions))
@@ -137,7 +137,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 		if cached, ok := calleeCache[defIdx]; ok {
 			return cached, calleeSlots[defIdx], inlinePlan.SingleCaller[defIdx], 0, 0, true
 		}
-		if len(def.Functions[defIdx].Body) == 0 {
+		if !def.Functions[defIdx].HasBody() {
 			return nil, 0, false, 0, 0, false
 		}
 		if lazyLower == nil {
@@ -161,6 +161,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 		calleeCache[defIdx] = raw
 		return raw, calleeSlots[defIdx], inlinePlan.SingleCaller[defIdx], 0, 0, true
 	}
+	isNative := e.config.Backend == "native"
 	irMod, err := lower.CompileStream(v, e.config.Lower, func(index int, f *ir.Function, _ *lower.Module) error {
 		if err := e.check(ctx); err != nil {
 			return err
@@ -170,7 +171,13 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 			return err
 		}
 		fn.ValueSlots, fn.BlockPC = nil, nil
-		fn.CompactSources()
+		if isNative {
+			if err := fn.FreezeCompactSources(ctx); err != nil {
+				return err
+			}
+		} else {
+			fn.CompactSources()
+		}
 		if enableOpt {
 			calleeSlots[index] = uint32(len(fn.Slots))
 			trivial := len(f.Blocks) == 1 && len(f.Blocks[0].Ops) <= 2 && !inlinePlan.HasInlineableCall[index]
@@ -181,10 +188,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 					optIR = cached
 					optChanged = optChangedSet[index]
 				} else {
-					// CompileStream does not retain f after this callback and fn only
-					// borrows f.Sources (if CompactSources did not reallocate it).
-					// Detach Sources and optimize f directly in place to avoid cloning.
-					if len(fn.Sources) != 0 && len(f.Sources) != 0 && &fn.Sources[0] == &f.Sources[0] {
+					if !isNative && len(fn.Sources) != 0 && len(f.Sources) != 0 && &fn.Sources[0] == &f.Sources[0] {
 						f.Sources = append([]ir.Source(nil), f.Sources...)
 					}
 					optIR = f
@@ -206,12 +210,18 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 					lower.ScheduleHighLatency(optView)
 					if optFn, sErr := stream.CompileExtra(optView); sErr == nil {
 						optFn.ValueSlots, optFn.BlockPC = nil, nil
-						optFn.CompactSources()
 						if len(optFn.Slots) <= len(fn.Slots) {
-							stream.SetOpt(index, optFn)
-							if len(optFn.Sources) != 0 && len(optIR.Sources) != 0 && &optFn.Sources[0] == &optIR.Sources[0] {
-								optIR.Sources = append([]ir.Source(nil), optIR.Sources...)
+							if isNative {
+								if err := optFn.FreezeCompactSources(ctx); err != nil {
+									return err
+								}
+							} else {
+								optFn.CompactSources()
+								if len(optFn.Sources) != 0 && len(optIR.Sources) != 0 && &optFn.Sources[0] == &optIR.Sources[0] {
+									optIR.Sources = append([]ir.Source(nil), optIR.Sources...)
+								}
 							}
+							stream.SetOpt(index, optFn)
 						}
 					} else if !errors.Is(sErr, wasm.ErrLimit) {
 						return sErr
@@ -228,12 +238,18 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 						lower.ScheduleHighLatency(inlIR)
 						if inlFn, sErr := stream.CompileExtra(inlIR); sErr == nil {
 							inlFn.ValueSlots, inlFn.BlockPC = nil, nil
-							inlFn.CompactSources()
 							// Keep inlined frames within tight slot bounds so linked-call
 							// frame zeroing and register pressure never regress hot callers.
 							maxInlSlots := max(len(fn.Slots)+2, 12)
 							cost := uint64(len(inlFn.Code)) + uint64(len(inlFn.Slots))
 							if len(inlFn.Slots) <= maxInlSlots && len(inlFn.Slots) <= 48 && cost <= inlineBudget {
+								if isNative {
+									if err := inlFn.FreezeCompactSources(ctx); err != nil {
+										return err
+									}
+								} else {
+									inlFn.CompactSources()
+								}
 								inlineBudget -= cost
 								reqSlots := max(uint32(len(inlFn.Slots)), uint32(len(fn.Slots))+inlSlots)
 								stream.SetInline(index, &slots.InlineFunction{
@@ -258,7 +274,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 				}
 			}
 		}
-		def.Functions[index].Body, def.Functions[index].Locals = nil, nil
+		def.Functions[index].Body, def.Functions[index].RawBody, def.Functions[index].Locals = nil, nil, nil
 		return nil
 	})
 	calleeCache = nil
@@ -266,6 +282,7 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 	if err != nil {
 		return nil, err
 	}
+	v.TrimAfterLowering()
 	if err = e.check(ctx); err != nil {
 		return nil, err
 	}
@@ -291,28 +308,6 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 			out.Close()
 			return nil, err
 		}
-		for _, function := range code.Functions {
-			if err := function.FreezeSources(ctx); err != nil {
-				out.Close()
-				return nil, err
-			}
-		}
-		for _, function := range code.OptFunctions {
-			if function != nil {
-				if err := function.FreezeSources(ctx); err != nil {
-					out.Close()
-					return nil, err
-				}
-			}
-		}
-		for _, inl := range code.InlineFunctions {
-			if inl != nil && inl.Code != nil {
-				if err := inl.Code.FreezeSources(ctx); err != nil {
-					out.Close()
-					return nil, err
-				}
-			}
-		}
 	}
 	if err := e.check(ctx); err != nil {
 		out.Close()
@@ -331,7 +326,7 @@ func (e *Engine) frontend(ctx context.Context, input []byte) (*validate.Module, 
 	if err := e.check(ctx); err != nil {
 		return nil, err
 	}
-	m, err := decode.DecodeWithFeatures(input, e.config.Decode, e.config.Features)
+	m, err := decode.DecodeIndexedWithFeatures(input, e.config.Decode, e.config.Features)
 	if err != nil {
 		return nil, err
 	}

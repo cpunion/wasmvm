@@ -11,6 +11,10 @@ func ARM64CPUFeatures() uint32 { return 0 }
 func CPUFeatures() uint32 { return 0 }
 
 func publish([]byte) unsafe.Pointer                                              { return nil }
+func publishBegin(uint64) unsafe.Pointer                                         { return nil }
+func publishWrite(unsafe.Pointer, uint64, []byte)                                {}
+func publishFinish(unsafe.Pointer, uint64) bool                                  { return false }
+func publishAbort(unsafe.Pointer, uint64)                                        {}
 func unpublish(unsafe.Pointer, uint64)                                           {}
 func guardPagesSupported() bool                                                  { return false }
 func trapTableCreate(unsafe.Pointer, uint64, []TrapSite) unsafe.Pointer          { return nil }

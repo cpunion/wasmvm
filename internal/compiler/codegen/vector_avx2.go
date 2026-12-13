@@ -14,7 +14,7 @@ func (e *functionEmitter) vectorComplexAVX2(in slots.Instruction, l, r byte) boo
 	d := e.vectorDestination(in.Dst)
 	switch op {
 	case 13:
-		e.vectorShuffleAVX2(e.f.Sources[in.Source].Wasm.Vector, d, l, r)
+		e.vectorShuffleAVX2(e.f.SourceVector(in.Source), d, l, r)
 	case 14:
 		mask := e.vectorConstantOperand([2]uint64{0x7070707070707070, 0x7070707070707070}, 12)
 		e.a.xvex(1, 1, 0xdc, 1, r, mask, false)

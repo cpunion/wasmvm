@@ -62,7 +62,7 @@ func (e *functionEmitter) vectorComplexARM64(in slots.Instruction, d, l, r byte)
 			e.vectorMove(4, r)
 			table = 3
 		}
-		b := e.f.Sources[in.Source].Wasm.Vector
+		b := e.f.SourceVector(in.Source)
 		index := e.vectorConstantOperand([2]uint64{binary.LittleEndian.Uint64(b[:8]), binary.LittleEndian.Uint64(b[8:])}, 2)
 		e.a.word(0x4e002000 | uint32(index)<<16 | uint32(table)<<5 | uint32(d)) // TBL with two source registers.
 		return
@@ -117,7 +117,7 @@ func (e *functionEmitter) vectorComplexAMD64(in slots.Instruction) {
 	op := in.Op & 0xffff
 	switch op {
 	case 13:
-		e.vectorShuffleAMD64(e.f.Sources[in.Source].Wasm.Vector)
+		e.vectorShuffleAMD64(e.f.SourceVector(in.Source))
 	case 14:
 		e.vectorSwizzleAMD64()
 	case 98:

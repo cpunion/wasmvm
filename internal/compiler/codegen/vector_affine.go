@@ -55,12 +55,12 @@ func (e *functionEmitter) vectorAffinePlan(pc int) (p vectorAffine, ok bool) {
 		if p.prefix.Dst != p.input {
 			return p, false
 		}
-		p.input = slots.Slot(e.f.Sources[p.prefix.Source].Wasm.A)
+		p.input = slots.Slot(e.f.SourceA(p.prefix.Source))
 	}
 	if p.input == p.a.Dst {
 		return p, false
 	}
-	a, b := e.f.Sources[p.a.Source].Wasm.Vector, e.f.Sources[p.b.Source].Wasm.Vector
+	a, b := e.f.SourceVector(p.a.Source), e.f.SourceVector(p.b.Source)
 	multiplier, addend := a, b
 	if addFirst {
 		multiplier = b
@@ -92,7 +92,7 @@ func (e *functionEmitter) combineVectorAffine(pc int) (int, bool) {
 	if end+1 < e.codeLimit() && pc/256 == (end+1)/256 {
 		next := e.f.Code[end+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == dst {
-			dst = slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			dst = slots.Slot(e.f.SourceA(next.Source))
 			end++
 		}
 	}

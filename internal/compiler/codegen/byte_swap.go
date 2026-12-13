@@ -50,7 +50,7 @@ func (e *functionEmitter) combineByteSwap(start int) (int, bool) {
 	first, next := e.f.Code[start], e.f.Code[start+1]
 	root := slots.NoSlot
 	if first.Op == 0x20 && next.Op == 0x41 {
-		root = slots.Slot(e.f.Sources[first.Source].Wasm.A)
+		root = slots.Slot(e.f.SourceA(first.Source))
 	} else if first.Op == 0x41 && next.B == first.Dst && next.A != first.Dst {
 		root = next.A
 	}
@@ -77,9 +77,9 @@ func (e *functionEmitter) combineByteSwap(start int) (int, bool) {
 		var v byteExpression
 		switch in.Op {
 		case 0x20:
-			v, ok = values[slots.Slot(e.f.Sources[in.Source].Wasm.A)]
+			v, ok = values[slots.Slot(e.f.SourceA(in.Source))]
 		case 0x41:
-			v, ok = byteExpression{literal: uint32(e.f.Sources[in.Source].Wasm.Bits), constant: true}, true
+			v, ok = byteExpression{literal: uint32(e.f.SourceBits(in.Source)), constant: true}, true
 		case 0x71:
 			if a.constant {
 				a, b = b, a

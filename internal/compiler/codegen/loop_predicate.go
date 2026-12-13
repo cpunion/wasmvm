@@ -51,7 +51,7 @@ func (e *functionEmitter) deferPredicateLiteral(p *loopPredicate, v *loopValues,
 	if len(versions) < 2 || v.versions[versions[0]].last >= v.versions[versions[0]].first {
 		return
 	}
-	if _, ok := comparisonImmediate(e.a.arch, integerWide(p.in.Op), e.f.Sources[in.Source].Wasm.Bits); !ok {
+	if _, ok := comparisonImmediate(e.a.arch, integerWide(p.in.Op), e.f.SourceBits(in.Source)); !ok {
 		return
 	}
 	if r.copies != nil {
@@ -74,7 +74,7 @@ func (e *functionEmitter) predicateFlags(p *loopPredicate) {
 		l = e.operandRegister(0)
 	}
 	if p.literal != nil {
-		e.registerCompareImmediateFlags(l, in.Op, e.f.Sources[p.literal.Source].Wasm.Bits)
+		e.registerCompareImmediateFlags(l, in.Op, e.f.SourceBits(p.literal.Source))
 		return
 	}
 	if !rok && in.Op != 0x45 && in.Op != 0x50 {

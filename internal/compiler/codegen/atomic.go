@@ -25,7 +25,7 @@ func (e *functionEmitter) canNativeAtomicMemory(in slots.Instruction) (width, gr
 	sub := in.Op & 0xffff
 	width = [...]uint32{4, 8, 1, 2, 1, 2, 4}[(sub-0x10)%7]
 	group = (sub - 0x10) / 7
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if source.Op != in.Op || group != 0 && in.B == slots.NoSlot || group == 8 && in.C == slots.NoSlot {
 		return 0, 0, false
 	}
@@ -61,7 +61,7 @@ func (e *functionEmitter) atomicInstructionAt(in slots.Instruction, pc uint32, p
 	} else if sub == 2 {
 		width = 8
 	}
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if source.Op != in.Op || (sub <= 2 || group != 0) && in.B == slots.NoSlot || (sub == 1 || sub == 2 || group == 8) && in.C == slots.NoSlot {
 		return false
 	}
@@ -424,12 +424,12 @@ func (e *functionEmitter) atomicAMD64(in slots.Instruction, width, group uint32,
 }
 
 func (e *functionEmitter) atomicShared(in slots.Instruction) bool {
-	index := e.f.Sources[in.Source].Wasm.Memory
+	index := e.f.SourceMemory(in.Source)
 	return uint64(index) < uint64(len(e.sharedMemories)) && e.sharedMemories[index]
 }
 
 func (e *functionEmitter) atomicWaitNotify(in slots.Instruction, sub, width, pc uint32) {
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if sub != 0 && !e.atomicShared(in) {
 		e.trap(wasm.TrapWaitUnshared, source.Offset)
 		return

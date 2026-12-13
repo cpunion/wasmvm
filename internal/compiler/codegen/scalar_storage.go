@@ -7,10 +7,10 @@ import (
 )
 
 func scalarStorageCall(f *slots.Function, in slots.Instruction, config Config) (slots.Slot, wasm.ValueType, bool) {
-	if in.Op != 0x10 || f.Sources[in.Source].Wasm.A >= config.ScalarImports {
+	if in.Op != 0x10 || f.SourceA(in.Source) >= config.ScalarImports {
 		return 0, 0, false
 	}
-	outputs := f.Sources[in.Source].Outputs
+	outputs := f.SourceOutputTypes(in.Source)
 	var slot slots.Slot
 	if in.Count == 0 && len(outputs) == 1 {
 		slot = f.Args[in.Extra]
@@ -33,7 +33,7 @@ func (e *functionEmitter) scalarStorageCall(pc int, config Config, globals uint3
 		return false
 	}
 	offset, valid := nativeabi.HeapPairOffset(config.FunctionCount, config.TableCount, uint32(len(config.Globals)), globals, config.MemoryCount)
-	index := uint64(e.f.Sources[in.Source].Wasm.A) * 16
+	index := uint64(e.f.SourceA(in.Source)) * 16
 	if !valid || offset > 1<<31-33 || index > 1<<31-9 {
 		return false
 	}
@@ -63,6 +63,6 @@ func (e *functionEmitter) scalarStorageCall(pc int, config Config, globals uint3
 		e.slotLoad(slot, 0, false, typ == wasm.I64)
 		e.callStore(0, e.operandRegister(2), 0)
 	}
-	e.callExits = append(e.callExits, nativeCallExit{fallback, pc, e.f.Sources[in.Source].Wasm.Offset, e.currentRegisterPlan()})
+	e.callExits = append(e.callExits, nativeCallExit{fallback, pc, e.f.SourceOffset(in.Source), e.currentRegisterPlan()})
 	return true
 }

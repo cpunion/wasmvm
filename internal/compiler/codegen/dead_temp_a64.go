@@ -324,7 +324,7 @@ func (e *functionEmitter) computeSlotZeroExt32() []bool {
 	for _, in := range e.f.Code {
 		op := in.Op
 		if op == 0x10 || op == 0x11 || op == 0x14 || op>>16 == 0xfb || op >= 0xe0 && op <= 0xe6 {
-			nOut := uint32(len(e.f.Sources[in.Source].Outputs))
+			nOut := uint32(e.f.SourceOutputs(in.Source))
 			for _, s := range e.f.Args[in.Extra+in.Count : in.Extra+in.Count+nOut] {
 				if int(s) < len(z) {
 					z[s] = false
@@ -344,13 +344,13 @@ func (e *functionEmitter) computeSlotZeroExt32() []bool {
 		for _, in := range e.f.Code {
 			switch in.Op {
 			case 0x20:
-				local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+				local := slots.Slot(e.f.SourceA(in.Source))
 				if in.Dst != slots.NoSlot && z[in.Dst] && !z[local] {
 					z[in.Dst] = false
 					changed = true
 				}
 			case 0x21, 0x22:
-				local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+				local := slots.Slot(e.f.SourceA(in.Source))
 				srcZ := in.A != slots.NoSlot && z[in.A]
 				if z[local] && !srcZ {
 					z[local] = false

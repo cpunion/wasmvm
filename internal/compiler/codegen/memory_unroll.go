@@ -77,7 +77,7 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 				return nil
 			}
 		}
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, b, v := get(in.A), get(in.B), value{}
 		switch in.Op {
 		case 0x20:
@@ -134,10 +134,10 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 			}
 			v = origin{} // A loaded value is not independent address generation.
 		} else if in.Op == 0x20 {
-			v = input(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+			v = input(slots.Slot(e.f.SourceA(in.Source)))
 		} else if in.Op == 0x21 || in.Op == 0x22 {
 			v = a
-			origins[slots.Slot(e.f.Sources[in.Source].Wasm.A)] = v
+			origins[slots.Slot(e.f.SourceA(in.Source))] = v
 		}
 		if in.Dst != slots.NoSlot {
 			origins[in.Dst] = v
@@ -157,7 +157,7 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 	keepPredicate := true
 	for pc := start; pc < r.end; pc++ {
 		in := e.f.Code[pc]
-		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(in.Source))
 		read, write := scalarSlotUse(in, local, cmp.Dst)
 		if read {
 			break

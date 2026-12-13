@@ -92,7 +92,7 @@ func (e *functionEmitter) planNativeLoopUnroll(start int, r memoryRegion, predic
 		if in.Op>>16 == 0xfd {
 			hasVector = true
 		}
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, b, v := get(in.A), get(in.B), affine{}
 		switch in.Op {
 		case 0x20:

@@ -106,7 +106,7 @@ func (e *functionEmitter) memoryLoop(start int, r memoryRegion) *memoryLoop {
 		if !plainOpcode(in.Op) || scalarCanTrap(in.Op) {
 			return nil
 		}
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, b := get(in.A), get(in.B)
 		if pc == end-1 {
 			lastA, lastB = a, b
@@ -576,7 +576,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 		e.emitMemoryRegionRange(start, r.end, warm, pcs, out)
 	} else {
 		_, size := memoryAccess(scaled.load.Op)
-		offset := uint32(e.f.Sources[scaled.load.Source].Wasm.MemoryOffset())
+		offset := uint32(e.f.SourceMemoryOffset(scaled.load.Source))
 		if e.a.arch == "arm64" {
 			e.memoryARM64Indexed(scaled.load, true, size, e.registers[scaled.input], offset, scaled.scale)
 		} else {

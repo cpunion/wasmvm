@@ -51,32 +51,59 @@ func PublishIntegerCodeTrapped(code []byte, entries []uint32, traps []TrapSite, 
 	return publishCode(code, entries, traps, maxBytes, true)
 }
 
-func publishCode(code []byte, entries []uint32, traps []TrapSite, maxBytes uint64, integerOnly bool) (*Code, error) {
+// PublishChunks publishes executable code accumulated across independent byte
+// chunks without flattening them into one contiguous Go slice.
+func PublishChunks(chunks [][]byte, entries []uint32, maxBytes uint64) (*Code, error) {
+	return publishChunks(chunks, entries, nil, maxBytes, false)
+}
+
+// PublishChunksIntegerCode publishes chunked integer-only executable code.
+func PublishChunksIntegerCode(chunks [][]byte, entries []uint32, maxBytes uint64) (*Code, error) {
+	return publishChunks(chunks, entries, nil, maxBytes, true)
+}
+
+// PublishChunksTrapped publishes chunked executable code with hardware trap
+// recovery sites. traps may be sorted in place by the publisher.
+func PublishChunksTrapped(chunks [][]byte, entries []uint32, traps []TrapSite, maxBytes uint64) (*Code, error) {
+	return publishChunks(chunks, entries, traps, maxBytes, false)
+}
+
+// PublishChunksIntegerCodeTrapped combines PublishChunksIntegerCode with
+// hardware trap recovery sites. traps may be sorted in place by the publisher.
+func PublishChunksIntegerCodeTrapped(chunks [][]byte, entries []uint32, traps []TrapSite, maxBytes uint64) (*Code, error) {
+	return publishChunks(chunks, entries, traps, maxBytes, true)
+}
+
+func validatePublishMetadata(total uint64, entries []uint32, traps []TrapSite, maxBytes uint64, sortInPlace bool) ([]TrapSite, error) {
 	if !Available {
 		return nil, ErrUnavailable
 	}
-	if len(code) == 0 || len(entries) == 0 {
+	if total == 0 || len(entries) == 0 {
 		return nil, ErrInvalid
 	}
-	if uint64(len(code)) > maxBytes {
+	if total > maxBytes {
 		return nil, ErrLimit
 	}
 	for _, off := range entries {
-		if uint64(off) >= uint64(len(code)) || runtime.GOARCH == "arm64" && off%4 != 0 {
+		if uint64(off) >= total || runtime.GOARCH == "arm64" && off%4 != 0 {
 			return nil, ErrInvalid
 		}
 	}
-	if runtime.GOARCH == "arm64" && len(code)%4 != 0 {
+	if runtime.GOARCH == "arm64" && total%4 != 0 {
 		return nil, ErrInvalid
 	}
 	var sortedTraps []TrapSite
 	if len(traps) != 0 {
-		sortedTraps = append([]TrapSite(nil), traps...)
+		if sortInPlace {
+			sortedTraps = traps
+		} else {
+			sortedTraps = append([]TrapSite(nil), traps...)
+		}
 		slices.SortFunc(sortedTraps, func(a, b TrapSite) int {
 			return cmp.Compare(a.PCOffset, b.PCOffset)
 		})
 		for i, site := range sortedTraps {
-			if uint64(site.PCOffset) >= uint64(len(code)) || uint64(site.HandlerOffset) >= uint64(len(code)) {
+			if uint64(site.PCOffset) >= total || uint64(site.HandlerOffset) >= total {
 				return nil, ErrInvalid
 			}
 			if runtime.GOARCH == "arm64" && (site.PCOffset%4 != 0 || site.HandlerOffset%4 != 0) {
@@ -86,6 +113,55 @@ func publishCode(code []byte, entries []uint32, traps []TrapSite, maxBytes uint6
 				return nil, ErrInvalid
 			}
 		}
+	}
+	return sortedTraps, nil
+}
+
+func publishChunks(chunks [][]byte, entries []uint32, traps []TrapSite, maxBytes uint64, integerOnly bool) (*Code, error) {
+	var total uint64
+	for _, c := range chunks {
+		if uint64(len(c)) > maxBytes-total {
+			if !Available {
+				return nil, ErrUnavailable
+			}
+			return nil, ErrLimit
+		}
+		total += uint64(len(c))
+	}
+	sortedTraps, err := validatePublishMetadata(total, entries, traps, maxBytes, true)
+	if err != nil {
+		return nil, err
+	}
+	p := publishBegin(total)
+	if p == nil {
+		return nil, ErrUnavailable
+	}
+	var off uint64
+	for _, c := range chunks {
+		if len(c) == 0 {
+			continue
+		}
+		publishWrite(p, off, c)
+		off += uint64(len(c))
+	}
+	if !publishFinish(p, total) {
+		return nil, ErrUnavailable
+	}
+	var table unsafe.Pointer
+	if len(sortedTraps) != 0 {
+		table = trapTableCreate(p, total, sortedTraps)
+		if table == nil {
+			unpublish(p, total)
+			return nil, ErrUnavailable
+		}
+	}
+	return &Code{address: p, size: total, entries: append([]uint32(nil), entries...), trapTable: table, integerOnly: integerOnly}, nil
+}
+
+func publishCode(code []byte, entries []uint32, traps []TrapSite, maxBytes uint64, integerOnly bool) (*Code, error) {
+	sortedTraps, err := validatePublishMetadata(uint64(len(code)), entries, traps, maxBytes, false)
+	if err != nil {
+		return nil, err
 	}
 	p := publish(code)
 	if p == nil {

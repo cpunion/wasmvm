@@ -76,7 +76,7 @@ func (e *functionEmitter) memoryGuards(start, end int, proven map[int]bool) (map
 	}
 	for pc := start; pc < end; pc++ {
 		in := e.f.Code[pc]
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		a, b := get(in.A), get(in.B)
 		if isMemoryAccess(in.Op) && !proven[pc] && a.affine {
 			_, size := memoryAccess(in.Op)
@@ -237,7 +237,7 @@ func (e *functionEmitter) deadAddressTemps(start, end int, r memoryRegion) map[i
 			continue
 		}
 		write(in.Dst)
-		local := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(in.Source))
 		if in.Op == 0x21 || in.Op == 0x22 {
 			write(local)
 		}

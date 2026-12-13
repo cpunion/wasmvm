@@ -22,7 +22,7 @@ func (e *functionEmitter) inlineRegisterOpcode(in slots.Instruction) bool {
 		_, ok := referenceCell(e.f, in, e.config)
 		return ok
 	}
-	if op>>16 == 0xfb && e.heapAccesses != nil && int(in.Source) < len(e.f.Sources) && in.Op == e.f.Sources[in.Source].Wasm.Op {
+	if op>>16 == 0xfb && e.heapAccesses != nil && int(in.Source) < e.f.SourceCount() && in.Op == e.f.SourceOp(in.Source) {
 		_, ok := e.heapAccesses[in.Source]
 		return ok
 	}
@@ -37,23 +37,23 @@ func (e *functionEmitter) callSpillMode(in slots.Instruction) (all, callerOnly b
 		return false, false
 	}
 	if in.Op == 0x10 && e.config.DirectCallees != nil {
-		if callee := e.config.DirectCallees[e.f.Sources[in.Source].Wasm.A]; callee != nil &&
+		if callee := e.config.DirectCallees[e.f.SourceA(in.Source)]; callee != nil &&
 			(CanExpandLeaf(callee, e.config.DirectCallees) || e.guardedMemory && CanExpandGuardedLeaf(callee, e.config.DirectCallees)) {
 			return false, false
 		}
 	}
 	if e.a.arch == "arm64" && e.unmetered && e.frameRegisters {
-		if in.Op == 0x10 && e.config.FastLeafCallees != nil && e.config.FastLeafCallees[e.f.Sources[in.Source].Wasm.A] != nil {
+		if in.Op == 0x10 && e.config.FastLeafCallees != nil && e.config.FastLeafCallees[e.f.SourceA(in.Source)] != nil {
 			return false, true
 		}
 		if (in.Op == 0x11 || in.Op == 0x14) && e.config.SharedFastDispatch {
-			sig := e.f.Sources[in.Source].Wasm.A
+			sig := e.f.SourceA(in.Source)
 			if uint64(sig) < uint64(len(e.config.FastLeafIndirectSigs)) && e.config.FastLeafIndirectSigs[sig] {
 				return false, true
 			}
 		}
 		if e.calleeSavedCalls && (in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14) {
-			outputs := e.f.Sources[in.Source].Outputs
+			outputs := e.f.SourceOutputTypes(in.Source)
 			if len(outputs) == 0 || (len(outputs) == 1 && outputs[0] != wasm.F32 && outputs[0] != wasm.F64 && outputs[0] != wasm.V128) {
 				return false, true
 			}

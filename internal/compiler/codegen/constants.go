@@ -55,7 +55,7 @@ func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64
 	}
 	for pc, in := range e.f.Code {
 		if in.Op == 0x41 || in.Op == 0x42 {
-			add(in.Op, e.f.Sources[in.Source].Wasm.Bits, frequency(frequencies, pc))
+			add(in.Op, e.f.SourceBits(in.Source), frequency(frequencies, pc))
 		}
 	}
 	work := uint64(len(e.f.Code)) * 8
@@ -83,12 +83,12 @@ func (e *functionEmitter) constantPriorities(config Config, frequencies []uint64
 	}
 	for pc, in := range e.f.Code {
 		if in.Op == 0x10 || in.Op == 0x12 {
-			callee := config.DirectCallees[e.f.Sources[in.Source].Wasm.A]
+			callee := config.DirectCallees[e.f.SourceA(in.Source)]
 			if plan, ok := planLeafExpressions(callee, e.f.Args[in.Extra:in.Extra+in.Count], config.DirectCallees, e.guardedMemory, e.guardedMemory); ok && !score(plan, frequency(frequencies, pc)) {
 				return weights
 			}
 		} else if in.Op == 0x11 {
-			targets := config.IndirectCallees[e.f.Sources[in.Source].Wasm.A]
+			targets := config.IndirectCallees[e.f.SourceA(in.Source)]
 			for _, index := range targets[:min(4, len(targets))] {
 				callee := config.DirectCallees[index]
 				if callee == nil || len(callee.Signature.Params) > 32 {
@@ -142,7 +142,7 @@ func (e *functionEmitter) pooledInteger(in slots.Instruction, v uint64) bool {
 }
 
 func (e *functionEmitter) literalRegister(in slots.Instruction) (byte, bool) {
-	v := e.f.Sources[in.Source].Wasm.Bits
+	v := e.f.SourceBits(in.Source)
 	if in.Op == 0x41 {
 		v = uint64(uint32(v))
 	}

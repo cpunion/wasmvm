@@ -18,7 +18,7 @@ func sharedMemoryHelpers(f *slots.Function, shared []bool) *slots.Function {
 		if !isMemoryAccess(in.Op) && in.Op != 0x3f && in.Op != 0x40 {
 			continue
 		}
-		source := f.Sources[in.Source].Wasm
+		source := f.SourceWasm(in.Source)
 		index := source.Memory
 		if in.Op == 0x3f || in.Op == 0x40 {
 			index = source.A

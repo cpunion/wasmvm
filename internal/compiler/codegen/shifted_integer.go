@@ -60,7 +60,7 @@ func (e *functionEmitter) combineShiftedInteger(pc int) (int, bool) {
 	if mode == 3 && (in.Op == add || in.Op == add+1) {
 		return 0, false // ADD/SUB have no rotated-register form.
 	}
-	count := uint32(e.f.Sources[constant.Source].Wasm.Bits) & (width - 1)
+	count := uint32(e.f.SourceBits(constant.Source)) & (width - 1)
 	if kind == 3 {
 		count = (width - count) & (width - 1)
 	}
@@ -71,7 +71,7 @@ func (e *functionEmitter) combineShiftedInteger(pc int) (int, bool) {
 	if keepShift {
 		// Reuse the ordinary immediate encoder and preserve every word exposed
 		// by a later trap, poll or cold continuation. No extra scratch move.
-		instruction, _ := armRegisterImmediate(shift.Op, intermediate, r, e.f.Sources[constant.Source].Wasm.Bits)
+		instruction, _ := armRegisterImmediate(shift.Op, intermediate, r, e.f.SourceBits(constant.Source))
 		e.a.word(instruction)
 	}
 	return pc + 2, true
@@ -101,7 +101,7 @@ func (e *functionEmitter) combineExtendedInteger(pc int) (int, bool) {
 	if pc+2 < e.codeLimit() && pc/256 == (pc+2)/256 {
 		next := e.f.Code[pc+2]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == in.Dst {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.registers[local]; ok {
 				dst, end = local, pc+2
 			}

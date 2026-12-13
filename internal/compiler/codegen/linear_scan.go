@@ -273,12 +273,12 @@ func (e *functionEmitter) prepareSlotLinearScan(regions map[int]memoryRegion, ma
 		use(in.C)
 		use(in.Dst)
 		if in.Op >= 0x20 && in.Op <= 0x22 {
-			use(slots.Slot(e.f.Sources[in.Source].Wasm.A))
+			use(slots.Slot(e.f.SourceA(in.Source)))
 		}
 		if in.Op == 8 || in.Op == 10 || in.Op >= 0x10 && in.Op <= 0x15 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || in.Op == slots.ControlBase+uint32(ir.Return) || module.IsWideArithmetic(in.Op) {
 			count := uint64(in.Count)
 			if in.Op == 0x10 || in.Op == 0x11 || in.Op == 0x14 || in.Op>>16 == 0xfb || in.Op >= 0xe0 && in.Op <= 0xe6 || module.IsWideArithmetic(in.Op) {
-				count += uint64(len(e.f.Sources[in.Source].Outputs))
+				count += uint64(e.f.SourceOutputs(in.Source))
 			}
 			if count > work {
 				return
@@ -353,12 +353,12 @@ func (e *functionEmitter) buildCopyHints() []slots.Slot {
 	}
 	for _, in := range e.f.Code {
 		if in.Op == 0x20 && in.Dst != slots.NoSlot && int(in.Dst) < n && hints[in.Dst] == slots.NoSlot {
-			src := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			src := slots.Slot(e.f.SourceA(in.Source))
 			if src != in.Dst && int(src) < n {
 				hints[in.Dst] = src
 			}
 		} else if (in.Op == 0x21 || in.Op == 0x22) && in.A != slots.NoSlot {
-			dst := slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			dst := slots.Slot(e.f.SourceA(in.Source))
 			if dst != in.A && int(dst) < n && hints[dst] == slots.NoSlot {
 				hints[dst] = in.A
 			}
@@ -506,10 +506,50 @@ func (e *functionEmitter) emitAllocationEdges() {
 	e.useRegisterPlan(previous)
 }
 
+func (e *functionEmitter) emitContinuationDispatch(labels []int, resumable []bool) {
+	if resumable != nil {
+		count, last := 0, -1
+		for pc, ok := range resumable {
+			if ok {
+				count++
+				last = pc
+			}
+		}
+		if count == 0 {
+			e.a.branch(e.bad, false, 0)
+			return
+		}
+		if count <= 4 {
+			for pc, ok := range resumable {
+				if !ok {
+					continue
+				}
+				if pc == 0 {
+					e.test(true)
+				} else {
+					e.constant(1, uint64(pc))
+					e.compare(true)
+				}
+				e.branch(labels[pc], "eq")
+			}
+			e.a.branch(e.bad, false, 0)
+			return
+		}
+		if last+1 < len(labels) {
+			e.constant(1, uint64(last+1))
+			e.compare(true)
+			e.branch(e.bad, "hs")
+			e.a.dispatch(labels[:last+1])
+			return
+		}
+	}
+	e.a.dispatch(labels)
+}
+
 // One entry transition per distinct plan serves every original PC in its
 // block. The second shared dispatch retains arbitrary continuation identity
 // without copying a complete spill/reload sequence for every instruction.
-func (e *functionEmitter) emitAllocationEntries(pcs []int) {
+func (e *functionEmitter) emitAllocationEntries(pcs []int, resumable []bool) {
 	if len(e.allocationEntries) == 0 {
 		return
 	}
@@ -523,6 +563,6 @@ func (e *functionEmitter) emitAllocationEntries(pcs []int) {
 		e.a.branch(dispatch, false, 0)
 	}
 	e.a.mark(dispatch)
-	e.a.dispatch(pcs)
+	e.emitContinuationDispatch(pcs, resumable)
 	e.useRegisterPlan(previous)
 }

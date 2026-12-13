@@ -9,6 +9,8 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
@@ -20,42 +22,157 @@ import (
 
 type Module struct {
 	code            *native.Code
+	shared          *sharedState
 	entries         []functionEntries
 	first           uint32
 	linked          bool
 	maxInlineSlots  uint32
 	maxInlineFrames uint32
 }
+
 type Lease struct {
 	code            *native.Lease
+	shared          *sharedState
 	entries         []functionEntries
 	first           uint32
 	linked          bool
 	maxInlineSlots  uint32
 	maxInlineFrames uint32
+	closed          atomic.Bool
 }
 
 type functionEntries struct {
-	function                    *slots.Function
-	ordinaryCode                *slots.Function
-	inlineCode                  *slots.Function
-	linkedCode                  *slots.Function
-	ordinary, metered, expanded uint32
-	inlineSlots, inlineFrames   uint32
-	requiredSlots               uint32
-	hasExpansion                bool
-	directRuntimeData           bool
-	meteredRuntimeData          bool
-	usesRuntimeData             bool
-	globals                     []uint32
-	meteredGlobals              []uint32
-	inlineGlobals               []uint32
-	allocationBatch             uint32
-	nativeMemory                bool
-	integerOnly                 bool
+	function                  *slots.Function
+	ordinaryCode              *slots.Function
+	inlineCode                *slots.Function
+	linkedCode                *slots.Function
+	ordinary, expanded        uint32
+	inlineSlots, inlineFrames uint32
+	requiredSlots             uint32
+	hasExpansion              bool
+	directRuntimeData         bool
+	usesRuntimeData           bool
+	globals                   []uint32
+	inlineGlobals             []uint32
+	allocationBatch           uint32
+	nativeMemory              bool
+	integerOnly               bool
 }
 
-// InlinePublished reports whether function index published an SSA-inlined Tier 2
+type meteredFunctionEntry struct {
+	entry        uint32
+	runtimeData  bool
+	globals      []uint32
+	nativeMemory bool
+	integerOnly  bool
+}
+
+type unexpandedEntry struct {
+	code            *native.Code
+	lease           *native.Lease
+	globals         []uint32
+	runtimeData     bool
+	nativeMemory    bool
+	integerOnly     bool
+	allocationBatch uint32
+}
+
+type lazyPlan struct {
+	m                 *slots.Module
+	limits            codegen.Limits
+	baseConfig        codegen.Config
+	linkedCallees1    map[uint32]*slots.Function
+	linkedGlobals     []uint32
+	linkedSignatures  []uint32
+	keys              []uint32
+	importedFunctions uint32
+	hasLinked         bool
+	allowLink         bool
+	guardedMemory0    bool
+	integerOnly       bool
+	perFuncInteger    []bool
+	entries           []functionEntries
+}
+
+// sharedState coordinates lifetime and lazy compilation (metered Tier 1 and
+// tight-quota unexpanded fallbacks) across a Module and all live Leases so
+// existing Stores remain callable even after CompiledModule.Close()/Engine.Close().
+type sharedState struct {
+	code *native.Code
+	plan *lazyPlan
+
+	mu             sync.Mutex
+	refs           int
+	retired        bool
+	remainingBytes uint64
+
+	meteredReady   atomic.Bool
+	meteredCode    *native.Code
+	meteredLease   *native.Lease
+	meteredEntries []meteredFunctionEntry
+	meteredLinked  bool
+
+	unexpanded map[int]*unexpandedEntry
+}
+
+func (s *sharedState) freeLocked() {
+	if s.meteredLease != nil {
+		s.meteredLease.Close()
+		s.meteredLease = nil
+	}
+	if s.meteredCode != nil {
+		s.meteredCode.Close()
+		s.meteredCode = nil
+	}
+	for k, u := range s.unexpanded {
+		if u != nil {
+			if u.lease != nil {
+				u.lease.Close()
+			}
+			if u.code != nil {
+				u.code.Close()
+			}
+		}
+		delete(s.unexpanded, k)
+	}
+	s.unexpanded = nil
+	s.plan = nil
+}
+
+func (s *sharedState) retireModule() {
+	if s == nil {
+		return
+	}
+	var codeToClose *native.Code
+	s.mu.Lock()
+	if !s.retired {
+		s.retired = true
+		codeToClose = s.code
+		s.code = nil
+		s.refs--
+		if s.refs == 0 {
+			s.freeLocked()
+		}
+	}
+	s.mu.Unlock()
+	if codeToClose != nil {
+		codeToClose.Close()
+	}
+}
+
+func (s *sharedState) releaseLease() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.refs--
+	if s.refs == 0 {
+		s.freeLocked()
+	}
+	s.mu.Unlock()
+}
+
+// InlinePublished reports whether function index published an SSA-inlined
 // variant together with its combined logical frame and slot headroom requirements.
 func (m *Module) InlinePublished(index int) (inlineFrames, requiredSlots uint32, ok bool) {
 	if m == nil || index < 0 || index >= len(m.entries) {
@@ -68,7 +185,9 @@ func (m *Module) InlinePublished(index int) (inlineFrames, requiredSlots uint32,
 	return e.inlineFrames, e.requiredSlots, true
 }
 
-// Compile prepares both policy tiers within one aggregate code-byte budget.
+// Compile prepares the unmetered execution tier in a single pass within the
+// aggregate code-byte budget; metered Tier 1 and tight-quota unexpanded bodies
+// compile lazily within the remaining budget when first needed.
 // Publication is atomic: no executable allocation survives a failed compile.
 func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Module, error) {
 	if !native.Available {
@@ -81,35 +200,73 @@ func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Modu
 			break
 		}
 	}
-	compiled, err := compileModule(ctx, m, limits, true, hasSSAInline)
+	compiled, err := compileModuleOptions(ctx, m, limits, true, hasSSAInline, true)
 	if errors.Is(err, wasm.ErrLimit) && hasSSAInline {
 		// SSA inlining is an optimization. Retry linked compilation without
-		// SSA-inlined bodies before falling back to unlinked compilation.
-		compiled, err = compileModule(ctx, m, limits, true, false)
+		// SSA-inlined bodies before shedding leaf expansion or linking.
+		compiled, err = compileModuleOptions(ctx, m, limits, true, false, true)
+	}
+	if errors.Is(err, wasm.ErrLimit) {
+		// Leaf/FastLeaf expansion is optional under tight code budgets.
+		compiled, err = compileModuleOptions(ctx, m, limits, true, false, false)
 	}
 	if errors.Is(err, wasm.ErrLimit) {
 		// Linking is an optimization. A module that fits the complete ordinary
-		// tiers must still compile when its linked metadata exceeds the budget.
-		return compileModule(ctx, m, limits, false, false)
+		// tier must still compile when its linked metadata exceeds the budget.
+		return compileModuleOptions(ctx, m, limits, false, false, false)
 	}
 	return compiled, err
 }
 
 func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink, allowSSAInline bool) (*Module, error) {
+	return compileModuleOptions(ctx, m, limits, allowLink, allowSSAInline, true)
+}
+
+const (
+	codeChunkShift = 19
+	codeChunkSize  = 1 << codeChunkShift // 512 KiB fixed chunks; zero slice doubling
+)
+
+type chunkBuffer struct {
+	chunks [][]byte
+	total  uint64
+}
+
+func (b *chunkBuffer) appendBytes(src []byte) {
+	for len(src) != 0 {
+		if len(b.chunks) == 0 || len(b.chunks[len(b.chunks)-1]) == codeChunkSize {
+			allocCap := codeChunkSize
+			if len(b.chunks) == 0 && len(src) < 16384 {
+				allocCap = 16384
+			}
+			b.chunks = append(b.chunks, make([]byte, 0, allocCap))
+		}
+		last := b.chunks[len(b.chunks)-1]
+		// Grow the very first small chunk up to codeChunkSize if needed before
+		// starting a second chunk so every non-final chunk has exact length codeChunkSize.
+		if len(b.chunks) == 1 && cap(last) < codeChunkSize && len(last)+len(src) > cap(last) {
+			grown := make([]byte, len(last), codeChunkSize)
+			copy(grown, last)
+			b.chunks[0] = grown
+			last = grown
+		}
+		space := codeChunkSize - len(last)
+		n := min(space, len(src))
+		b.chunks[len(b.chunks)-1] = append(last, src[:n]...)
+		src = src[n:]
+		b.total += uint64(n)
+	}
+}
+
+func (b *chunkBuffer) release() {
+	b.chunks = nil
+	b.total = 0
+}
+
+func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink, allowSSAInline, allowExpand bool) (*Module, error) {
 	out := &Module{}
-	var totalInstrs uint64
-	for _, f := range m.Functions {
-		totalInstrs += uint64(len(f.Code))
-	}
-	codeCap := min(limits.MaxCodeBytes, uint64(math.MaxUint32), uint64(2<<20))
-	if est := totalInstrs * 160; est < codeCap {
-		codeCap = est
-	}
-	var code []byte
-	if codeCap > 0 {
-		code = make([]byte, 0, int(codeCap))
-	}
-	entries := make([]uint32, 0, len(m.Functions)*2)
+	var codeBuf chunkBuffer
+	entries := make([]uint32, 0, len(m.Functions))
 	definition := m.IR.Validated.Definition()
 	var minimum uint32
 	var hasMax bool
@@ -145,9 +302,9 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			globals = append(globals, im.Global)
 		}
 	}
-	for _, m := range definition.Memories {
-		shared = append(shared, m.Shared)
-		pageSizes = append(pageSizes, m.PageBytes())
+	for _, mem := range definition.Memories {
+		shared = append(shared, mem.Shared)
+		pageSizes = append(pageSizes, mem.PageBytes())
 	}
 	tables += uint32(len(definition.Tables))
 	memories += uint32(len(definition.Memories))
@@ -168,7 +325,6 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	out.entries = make([]functionEntries, len(m.Functions))
 	ordinaryFuncs := make([]*slots.Function, len(m.Functions))
 	var ssaInlineInfo []*slots.InlineFunction
-	hasSSAInline := false
 	for i, f := range m.Functions {
 		ordinaryFuncs[i] = f
 		if i < len(m.OptFunctions) && m.OptFunctions[i] != nil {
@@ -179,15 +335,14 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				ssaInlineInfo = make([]*slots.InlineFunction, len(m.Functions))
 			}
 			ssaInlineInfo[i] = m.InlineFunctions[i]
-			hasSSAInline = true
 		}
 	}
-	tier2Funcs := make([]*slots.Function, len(m.Functions))
+	tier0Funcs := make([]*slots.Function, len(m.Functions))
 	for i := range m.Functions {
 		if ssaInlineInfo != nil && ssaInlineInfo[i] != nil {
-			tier2Funcs[i] = ssaInlineInfo[i].Code
+			tier0Funcs[i] = ssaInlineInfo[i].Code
 		} else {
-			tier2Funcs[i] = ordinaryFuncs[i]
+			tier0Funcs[i] = ordinaryFuncs[i]
 		}
 	}
 	hasCalls := false
@@ -205,6 +360,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	var callees map[uint32]*slots.Function
 	var linkedCallees0, linkedCallees1 map[uint32]*slots.Function
 	var linkedGlobals []uint32
+	hasLinked := false
 	if hasCalls {
 		callees = make(map[uint32]*slots.Function, len(m.Functions))
 		for i, f := range ordinaryFuncs {
@@ -212,17 +368,16 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		}
 		if allowLink {
 			var seen map[uint32]bool
-			hasLinked := false
 			for _, f := range m.Functions {
 				for _, in := range f.Code {
-					if in.Op == 0x11 || in.Op == 0x14 || (in.Op == 0x10 || in.Op == 0x12) && callees[f.Sources[in.Source].Wasm.A] != nil {
+					if in.Op == 0x11 || in.Op == 0x14 || (in.Op == 0x10 || in.Op == 0x12) && callees[f.SourceA(in.Source)] != nil {
 						hasLinked = true
 					}
 					if in.Op == 0x23 || in.Op == 0x24 {
 						if seen == nil {
 							seen = map[uint32]bool{}
 						}
-						seen[f.Sources[in.Source].Wasm.A] = true
+						seen[f.SourceA(in.Source)] = true
 					}
 				}
 			}
@@ -231,7 +386,7 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 				linkedCallees1 = make(map[uint32]*slots.Function, len(m.Functions))
 				for i := range m.Functions {
 					fnIdx := importedFunctions + uint32(i)
-					linkedCallees0[fnIdx] = tier2Funcs[i]
+					linkedCallees0[fnIdx] = tier0Funcs[i]
 					linkedCallees1[fnIdx] = m.Functions[i]
 				}
 			}
@@ -242,8 +397,8 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		}
 	}
 	out.linked = linkedCallees0 != nil
-	relocations := [2][]codegen.CallRelocation{}
-	dispatchSites := [2][]uint32{}
+	var relocations []codegen.CallRelocation
+	var dispatchSites []uint32
 	var fastLeafRelocations []codegen.CallRelocation
 	var fastDispatchSites []uint32
 	var fastLeafTargets map[uint32]uint32
@@ -253,362 +408,296 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	var maxFastLeafSlots uint32
 	var trapSites []native.TrapSite
 	var dispatchBytes uint64
-	var targets [2]map[uint32]uint32
+	var targets map[uint32]uint32
 	if out.linked {
-		targets = [2]map[uint32]uint32{make(map[uint32]uint32, len(m.Functions)), make(map[uint32]uint32, len(m.Functions))}
+		targets = make(map[uint32]uint32, len(m.Functions))
 		if runtime.GOARCH == "arm64" {
 			fastLeafTargets = make(map[uint32]uint32)
-			fastLeafActual = make(map[uint32]bool)
-			fastLeafCallees = make(map[uint32]*slots.Function)
 		}
 	}
 	usesMemory := false
 	var keys []uint32
-	var leafCandidates map[uint32]bool
 	var indirect map[uint32][]uint32
 	var linkedSignatures []uint32
-	var wantExpansion map[*slots.Function]bool
 	if hasCalls {
-		// Index structurally identical types once. Prefer functions referenced
-		// by tables, ref.func, or exports so indirect devirtualization targets
-		// real table entries without depending on map iteration order.
 		keys = m.IR.Validated.TypeLabels()
-		referenced := map[uint32]bool{}
-		for _, elem := range definition.Elements {
-			for _, fnIdx := range elem.Functions {
-				referenced[fnIdx] = true
-			}
-			for _, expr := range elem.Expressions {
-				for _, ins := range expr {
-					if ins.Op == 0xd2 {
-						referenced[ins.A] = true
+		if allowExpand {
+			referenced := map[uint32]bool{}
+			for _, elem := range definition.Elements {
+				for _, fnIdx := range elem.Functions {
+					referenced[fnIdx] = true
+				}
+				for _, expr := range elem.Expressions {
+					for _, ins := range expr {
+						if ins.Op == 0xd2 {
+							referenced[ins.A] = true
+						}
 					}
 				}
 			}
-		}
-		for _, exp := range definition.Exports {
-			if exp.Kind == 0 {
-				referenced[exp.Index] = true
-			}
-		}
-		for _, f := range m.Functions {
-			for _, ins := range f.Code {
-				if ins.Op == 0xd2 {
-					referenced[f.Sources[ins.Source].Wasm.A] = true
+			for _, exp := range definition.Exports {
+				if exp.Kind == 0 {
+					referenced[exp.Index] = true
 				}
 			}
-		}
-		bySignature := map[uint32][]uint32{}
-		leafCandidates = map[uint32]bool{}
-		refTotal := map[uint32]int{}
-		var fallbackBySig map[uint32][]uint32
-		for i, f := range ordinaryFuncs {
-			fnIdx := importedFunctions + uint32(i)
-			key := keys[definition.Functions[i].Type]
-			if referenced[fnIdx] {
-				refTotal[key]++
+			for _, f := range m.Functions {
+				for _, ins := range f.Code {
+					if ins.Op == 0xd2 {
+						referenced[f.SourceA(ins.Source)] = true
+					}
+				}
 			}
-			if codegen.CanExpandLeaf(f, callees) {
-				leafCandidates[fnIdx] = true
+			bySignature := map[uint32][]uint32{}
+			refTotal := map[uint32]int{}
+			var fallbackBySig map[uint32][]uint32
+			for i, f := range ordinaryFuncs {
+				fnIdx := importedFunctions + uint32(i)
+				key := keys[definition.Functions[i].Type]
 				if referenced[fnIdx] {
-					if len(bySignature[key]) < 4 {
+					refTotal[key]++
+				}
+				if codegen.CanExpandLeaf(f, callees) {
+					if referenced[fnIdx] {
+						if len(bySignature[key]) < 4 {
+							bySignature[key] = append(bySignature[key], fnIdx)
+						}
+					} else if len(bySignature[key]) < 4 {
+						if fallbackBySig == nil {
+							fallbackBySig = map[uint32][]uint32{}
+						}
+						if len(fallbackBySig[key]) < 4 {
+							fallbackBySig[key] = append(fallbackBySig[key], fnIdx)
+						}
+					}
+				} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
+					if referenced[fnIdx] && len(bySignature[key]) < 4 && codegen.CanExpandGuardedReadOnlyLeaf(f, callees) {
 						bySignature[key] = append(bySignature[key], fnIdx)
 					}
-				} else if len(bySignature[key]) < 4 {
-					if fallbackBySig == nil {
-						fallbackBySig = map[uint32][]uint32{}
-					}
-					if len(fallbackBySig[key]) < 4 {
-						fallbackBySig[key] = append(fallbackBySig[key], fnIdx)
-					}
 				}
-			} else if guardedMemory0 && codegen.CanExpandGuardedLeaf(f, callees) {
-				leafCandidates[fnIdx] = true
-				if referenced[fnIdx] && len(bySignature[key]) < 4 && codegen.CanExpandGuardedReadOnlyLeaf(f, callees) {
+			}
+			for key, total := range refTotal {
+				if total > 4 || len(bySignature[key]) != total {
+					delete(bySignature, key)
+				}
+			}
+			for key, list := range fallbackBySig {
+				if refTotal[key] != 0 {
+					continue
+				}
+				for _, fnIdx := range list {
+					if len(bySignature[key]) >= 4 {
+						break
+					}
 					bySignature[key] = append(bySignature[key], fnIdx)
 				}
 			}
-		}
-		// Only emit inline indirect dispatch for signatures whose table-referenced
-		// targets are all covered by the <=4 inline leaf candidates; otherwise go
-		// straight to the linked indirect dispatch table without stub checks.
-		for key, total := range refTotal {
-			if total > 4 || len(bySignature[key]) != total {
-				delete(bySignature, key)
+			indirect = map[uint32][]uint32{}
+			for i, key := range keys {
+				indirect[uint32(i)] = bySignature[key]
 			}
-		}
-		for key, list := range fallbackBySig {
-			if refTotal[key] != 0 {
-				continue
-			}
-			for _, fnIdx := range list {
-				if len(bySignature[key]) >= 4 {
-					break
-				}
-				bySignature[key] = append(bySignature[key], fnIdx)
-			}
-		}
-		indirect = map[uint32][]uint32{}
-		for i, key := range keys {
-			indirect[uint32(i)] = bySignature[key]
 		}
 		linkedSignatures = make([]uint32, len(m.Functions))
 		for i, f := range definition.Functions {
 			linkedSignatures[i] = keys[f.Type]
 		}
-		wantExpansion = map[*slots.Function]bool{}
 	}
 	features := codegen.X86Features(native.CPUFeatures())
 	armFeatures := codegen.ARM64Features(native.ARM64CPUFeatures())
-	// Publish all required ordinary tiers before spending spare code budget
-	// on optional expansion, including when later functions are large.
-	tiers := 2
-	if hasCalls || hasSSAInline {
-		tiers = 3
+	baseConfig := codegen.Config{
+		NativeThreads:      true,
+		MemoryMinimumPages: minimum,
+		MemoryHasMax:       hasMax,
+		MemoryMaximumPages: maximum,
+		X86Features:        features,
+		ARM64Features:      armFeatures,
+		MemoryPageSizes:    pageSizes,
+		HeapTypes:          definition.TypeDefs,
+		FunctionCount:      importedFunctions + uint32(len(m.Functions)),
+		ScalarImports:      importedFunctions,
+		TableCount:         tables,
+		MemoryCount:        memories,
+		SharedMemories:     shared,
+		Globals:            globals,
+		SharedDispatch:     true,
+		OmitOffsets:        true,
 	}
+	config := baseConfig
+	config.Unmetered = true
+	config.NativeAllocations = true
+	config.LinkedCallees = linkedCallees0
+	config.LinkedGlobals = linkedGlobals
+	config.NativeFrameRegisters = config.LinkedCallees != nil
+	config.NativeCallLimits = config.NativeFrameRegisters
+	config.GuardedMemory = guardedMemory0
+	config.ResumablePCsOnly = true
+	config.StickyCancel = true
+	config.PinMemoryBase = runtime.GOARCH == "arm64" && config.LinkedCallees != nil && guardedMemory0 && memories == 1 && (len(shared) == 0 || !shared[0])
+	config.EmitFastLeaf = out.linked && runtime.GOARCH == "arm64"
+	config.CalleeSavedCalls = out.linked && runtime.GOARCH == "arm64"
+	if config.LinkedCallees != nil {
+		config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
+	}
+	// Precompute FastLeaf targets before Tier 0 so callers emit direct and
+	// indirect fast-leaf calls in the single Tier 0 compilation pass.
+	if allowExpand && config.EmitFastLeaf {
+		for i, f := range tier0Funcs {
+			if codegen.CanFastLeaf(runtime.GOARCH, f, config) {
+				if fastLeafActual == nil {
+					fastLeafActual = make(map[uint32]bool)
+					fastLeafCallees = make(map[uint32]*slots.Function)
+				}
+				fnIdx := importedFunctions + uint32(i)
+				fastLeafActual[fnIdx] = true
+				fastLeafCallees[fnIdx] = f
+				maxFastLeafSlots = max(maxFastLeafSlots, uint32(len(f.Slots)))
+			}
+		}
+		if len(fastLeafActual) != 0 {
+			fastLeafIndirectSigs = buildFastLeafIndirectSigs(linkedSignatures, keys, importedFunctions, fastLeafActual, definition.Types)
+		}
+	}
+	if allowExpand && hasCalls {
+		config.DirectCallees = callees
+		config.IndirectCallees = indirect
+		if len(fastLeafCallees) != 0 {
+			config.FastLeafCallees = fastLeafCallees
+			config.FastLeafIndirectSigs = fastLeafIndirectSigs
+			config.SharedFastDispatch = true
+			config.MaxFastLeafSlots = maxFastLeafSlots
+		}
+	}
+
 	workerCount := min(4, runtime.GOMAXPROCS(0), len(m.Functions))
 	compilers := make([]*codegen.Compiler, workerCount)
 	for i := range compilers {
 		compilers[i] = new(codegen.Compiler)
 	}
-	for tier := 0; tier < tiers; tier++ {
-		if tier == 1 {
-			for _, c := range compilers {
-				c.ResetValueFlow()
+	bounded := limits
+	bounded.MaxCodeBytes = min(limits.MaxCodeBytes, uint64(math.MaxUint32))
+	if err := func() error {
+		compiler := newFunctionCompiler(ctx, tier0Funcs, bounded, config, false, nil, compilers...)
+		defer compiler.close()
+		for row, f := range tier0Funcs {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}
-		var tierFuncs []*slots.Function
-		var tierWanted map[*slots.Function]bool
-		switch tier {
-		case 0:
-			tierFuncs = ordinaryFuncs
-		case 1:
-			tierFuncs = m.Functions
-		case 2:
-			if out.linked && len(fastLeafActual) != 0 {
-				fastLeafIndirectSigs = buildFastLeafIndirectSigs(linkedSignatures, keys, importedFunctions, fastLeafActual, definition.Types)
-				markFastLeafCallers(tier2Funcs, ordinaryFuncs, wantExpansion, fastLeafActual, fastLeafIndirectSigs)
+			remaining := min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - codeBuf.total - dispatchBytes
+			result := compiler.next(remaining)
+			if result.panicked {
+				panic(result.panicValue)
 			}
-			tierFuncs = tier2Funcs
-			tierWanted = make(map[*slots.Function]bool, len(wantExpansion))
-			for i, f := range tier2Funcs {
-				if (ssaInlineInfo != nil && ssaInlineInfo[i] != nil) || wantExpansion[ordinaryFuncs[i]] {
-					tierWanted[f] = true
+			body, err := result.body, result.err
+			var newDispatchBytes uint64
+			if err == nil {
+				if len(body.DispatchRelocations) != 0 && len(dispatchSites) == 0 {
+					newDispatchBytes += uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+				}
+				if len(body.FastDispatchRelocations) != 0 && len(fastDispatchSites) == 0 {
+					newDispatchBytes += uint64(len(linkedSignatures)) * codegen.FastDispatchRowBytes
+				}
+				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
+					err = wasm.ErrLimit
 				}
 			}
-			if len(tierWanted) == 0 {
-				continue
+			if err != nil {
+				return fmt.Errorf("native function %d tier 0 (%d instructions, %d slots, %d/%d code bytes): %w", importedFunctions+uint32(row), len(f.Code), len(f.Slots), codeBuf.total, limits.MaxCodeBytes, err)
 			}
-		}
-		bounded := limits
-		bounded.MaxCodeBytes = min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
-		config := codegen.Config{Unmetered: tier != 1, NativeAllocations: tier != 1, NativeThreads: true, MemoryMinimumPages: minimum, MemoryHasMax: hasMax, MemoryMaximumPages: maximum, X86Features: features, ARM64Features: armFeatures,
-			MemoryPageSizes: pageSizes, HeapTypes: definition.TypeDefs,
-			FunctionCount: importedFunctions + uint32(len(m.Functions)), ScalarImports: importedFunctions, TableCount: tables, MemoryCount: memories, SharedMemories: shared, Globals: globals}
-		if tier == 1 {
-			config.LinkedCallees = linkedCallees1
-		} else {
-			config.LinkedCallees = linkedCallees0
-		}
-		config.LinkedGlobals = linkedGlobals
-		config.NativeFrameRegisters = tier != 1 && config.LinkedCallees != nil
-		config.NativeCallLimits = config.NativeFrameRegisters
-		config.GuardedMemory = tier != 1 && guardedMemory0
-		config.SharedDispatch = true
-		config.OmitOffsets = true
-		config.ResumablePCsOnly = tier != 1
-		config.StickyCancel = tier != 1
-		config.PinMemoryBase = tier != 1 && runtime.GOARCH == "arm64" && config.LinkedCallees != nil && guardedMemory0 && memories == 1 && (len(shared) == 0 || !shared[0])
-		config.EmitFastLeaf = tier == 0 && out.linked && runtime.GOARCH == "arm64"
-		config.CalleeSavedCalls = tier != 1 && out.linked && runtime.GOARCH == "arm64"
-		if config.LinkedCallees != nil {
-			config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
-		}
-		if tier == 2 {
-			config.DirectCallees = callees
-			config.IndirectCallees = indirect
-			if len(fastLeafCallees) != 0 {
-				config.FastLeafCallees = fastLeafCallees
-				config.FastLeafIndirectSigs = fastLeafIndirectSigs
-				config.SharedFastDispatch = true
-				config.MaxFastLeafSlots = maxFastLeafSlots
+			index := uint32(len(entries))
+			hasSSA := ssaInlineInfo != nil && ssaInlineInfo[row] != nil
+			indexes := functionEntries{
+				function:          m.Functions[row],
+				ordinaryCode:      ordinaryFuncs[row],
+				linkedCode:        f,
+				ordinary:          index,
+				globals:           body.GlobalIndices,
+				directRuntimeData: body.UsesRuntimeData,
+				allocationBatch:   body.NativeAllocationBatch,
+				nativeMemory:      body.UsesMemory,
 			}
-		}
-		if err := func() error {
-			compiler := newFunctionCompiler(ctx, tierFuncs, bounded, config, tier == 2, tierWanted, compilers...)
-			defer compiler.close()
-			for functionIndex, f := range tierFuncs {
-				row := functionIndex
-				indexes := out.entries[row]
-				indexes.function = m.Functions[row]
-				indexes.ordinaryCode = ordinaryFuncs[row]
-				if indexes.linkedCode == nil {
-					indexes.linkedCode = ordinaryFuncs[row]
+			if hasSSA {
+				inl := ssaInlineInfo[row]
+				indexes.expanded, indexes.hasExpansion = index, true
+				indexes.inlineCode = f
+				indexes.inlineGlobals = body.GlobalIndices
+				indexes.usesRuntimeData = body.UsesRuntimeData
+				totalFrames := inl.InlineFrames + body.InlineFrames
+				canonNeed := uint32(len(m.Functions[row].Slots)) + inl.InlineSlots + body.InlineSlots
+				actualNeed := uint32(len(f.Slots)) + body.InlineSlots
+				reqSlots := max(canonNeed, actualNeed)
+				extraSlots := body.InlineSlots
+				if reqSlots > uint32(len(f.Slots)) {
+					extraSlots = max(extraSlots, reqSlots-uint32(len(f.Slots)))
 				}
-				if tier == 2 && !tierWanted[f] {
-					continue
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				remaining := min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - uint64(len(code)) - dispatchBytes
-				result := compiler.next(remaining)
-				if result.panicked {
-					panic(result.panicValue)
-				}
-				body, err := result.body, result.err
-				policy := 0
-				if tier == 1 {
-					policy = 1
-				}
-				var newDispatchBytes uint64
-				if err == nil {
-					if len(body.DispatchRelocations) != 0 && len(dispatchSites[policy]) == 0 {
-						newDispatchBytes += uint64(len(linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
-					}
-					if len(body.FastDispatchRelocations) != 0 && len(fastDispatchSites) == 0 {
-						newDispatchBytes += uint64(len(linkedSignatures)) * codegen.FastDispatchRowBytes
-					}
-					if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
-						err = wasm.ErrLimit
-					}
-				}
-				hasSSA := ssaInlineInfo != nil && ssaInlineInfo[row] != nil
-				if tier == 2 && errors.Is(err, wasm.ErrLimit) {
-					if hasSSA && out.linked {
-						// linkedCallees0 promised this SSA-inlined body's slot layout to callers;
-						// signal ErrLimit so Compile retries linked compilation without SSA inlining.
-						return wasm.ErrLimit
-					}
-					// The optional expansion cannot consume the ordinary tiers'
-					// code budget or make an otherwise valid module unavailable.
-					continue
-				}
-				if err != nil {
-					return fmt.Errorf("native function %d tier %d (%d instructions, %d slots, %d/%d code bytes): %w", importedFunctions+uint32(functionIndex), tier, len(f.Code), len(f.Slots), len(code), limits.MaxCodeBytes, err)
-				}
-				if tier == 2 && !hasSSA && body.InlinedCalls == 0 {
-					continue
-				}
-				index := uint32(len(entries))
-				switch tier {
-				case 0:
-					indexes.ordinary = index
-					indexes.globals = body.GlobalIndices
-					indexes.directRuntimeData = body.UsesRuntimeData
-					indexes.allocationBatch = body.NativeAllocationBatch
-					if body.Calls != 0 {
-						for _, instruction := range f.Code {
-							source := f.Sources[instruction.Source].Wasm
-							if (instruction.Op == 0x10 || instruction.Op == 0x12) && leafCandidates[source.A] || instruction.Op == 0x11 && len(indirect[source.A]) != 0 {
-								wantExpansion[f] = true
-								break
-							}
-						}
-					}
-				case 1:
-					indexes.metered = index
-					indexes.meteredRuntimeData = body.UsesRuntimeData
-					indexes.meteredGlobals = body.GlobalIndices
-				case 2:
-					indexes.expanded, indexes.hasExpansion = index, true
-					indexes.usesRuntimeData = body.UsesRuntimeData
-					if hasSSA {
-						inl := ssaInlineInfo[row]
-						indexes.inlineCode = f
-						indexes.linkedCode = f
-						indexes.inlineGlobals = body.GlobalIndices
-						indexes.allocationBatch = max(indexes.allocationBatch, body.NativeAllocationBatch)
-						totalFrames := inl.InlineFrames + body.InlineFrames
-						canonNeed := uint32(len(m.Functions[row].Slots)) + inl.InlineSlots + body.InlineSlots
-						actualNeed := uint32(len(f.Slots)) + body.InlineSlots
-						reqSlots := max(canonNeed, actualNeed)
-						extraSlots := body.InlineSlots
-						if reqSlots > uint32(len(f.Slots)) {
-							extraSlots = max(extraSlots, reqSlots-uint32(len(f.Slots)))
-						}
-						indexes.inlineFrames = totalFrames
-						indexes.inlineSlots = extraSlots
-						indexes.requiredSlots = reqSlots
-						out.maxInlineSlots = max(out.maxInlineSlots, extraSlots)
-						out.maxInlineFrames = max(out.maxInlineFrames, totalFrames)
-					} else {
-						indexes.inlineSlots = body.InlineSlots
-						indexes.inlineFrames = body.InlineFrames
-						out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
-						out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
-					}
-				}
-				indexes.nativeMemory = indexes.nativeMemory || body.UsesMemory
-				usesMemory = usesMemory || body.UsesMemory
-				dispatchBytes += newDispatchBytes
-				for _, site := range body.DispatchRelocations {
-					dispatchSites[policy] = append(dispatchSites[policy], uint32(len(code))+site)
-				}
-				for _, site := range body.FastDispatchRelocations {
-					fastDispatchSites = append(fastDispatchSites, uint32(len(code))+site)
-				}
-				if out.linked && (tier != 2 || policy == 0) {
-					targets[policy][importedFunctions+uint32(functionIndex)] = uint32(len(code)) + body.LinkedEntry
-				}
-				if tier == 0 && body.HasFastLeaf && fastLeafTargets != nil {
-					fnIdx := importedFunctions + uint32(functionIndex)
-					fastLeafTargets[fnIdx] = uint32(len(code)) + body.FastLeafEntry
-					fastLeafActual[fnIdx] = true
-					fastLeafCallees[fnIdx] = f
-					maxFastLeafSlots = max(maxFastLeafSlots, uint32(len(f.Slots)))
-				}
-				for _, relocation := range body.CallRelocations {
-					relocation.Offset += uint32(len(code))
-					relocations[policy] = append(relocations[policy], relocation)
-				}
-				for _, relocation := range body.FastLeafRelocations {
-					relocation.Offset += uint32(len(code))
-					fastLeafRelocations = append(fastLeafRelocations, relocation)
-				}
-				baseOffset := uint32(len(code))
-				for _, site := range body.TrapSites {
-					trapSites = append(trapSites, native.TrapSite{
-						PCOffset:      baseOffset + site.PCOffset,
-						HandlerOffset: baseOffset + site.HandlerOffset,
-						Source:        site.Source,
-					})
-				}
-				entries = append(entries, baseOffset)
-				code = append(code, body.Entry.Code...)
-				out.entries[row] = indexes
+				indexes.inlineFrames = totalFrames
+				indexes.inlineSlots = extraSlots
+				indexes.requiredSlots = reqSlots
+				out.maxInlineSlots = max(out.maxInlineSlots, extraSlots)
+				out.maxInlineFrames = max(out.maxInlineFrames, totalFrames)
+			} else if body.InlinedCalls > 0 {
+				indexes.expanded, indexes.hasExpansion = index, true
+				indexes.usesRuntimeData = body.UsesRuntimeData
+				indexes.inlineSlots = body.InlineSlots
+				indexes.inlineFrames = body.InlineFrames
+				out.maxInlineSlots = max(out.maxInlineSlots, body.InlineSlots)
+				out.maxInlineFrames = max(out.maxInlineFrames, body.InlineFrames)
 			}
-			return nil
-		}(); err != nil {
-			return nil, err
+			usesMemory = usesMemory || body.UsesMemory
+			dispatchBytes += newDispatchBytes
+			baseOffset := uint32(codeBuf.total)
+			for _, site := range body.DispatchRelocations {
+				dispatchSites = append(dispatchSites, baseOffset+site)
+			}
+			for _, site := range body.FastDispatchRelocations {
+				fastDispatchSites = append(fastDispatchSites, baseOffset+site)
+			}
+			if out.linked {
+				targets[importedFunctions+uint32(row)] = baseOffset + body.LinkedEntry
+			}
+			if body.HasFastLeaf && fastLeafTargets != nil {
+				fastLeafTargets[importedFunctions+uint32(row)] = baseOffset + body.FastLeafEntry
+			}
+			for _, relocation := range body.CallRelocations {
+				relocation.Offset += baseOffset
+				relocations = append(relocations, relocation)
+			}
+			for _, relocation := range body.FastLeafRelocations {
+				relocation.Offset += baseOffset
+				fastLeafRelocations = append(fastLeafRelocations, relocation)
+			}
+			for _, site := range body.TrapSites {
+				trapSites = append(trapSites, native.TrapSite{
+					PCOffset:      baseOffset + site.PCOffset,
+					HandlerOffset: baseOffset + site.HandlerOffset,
+					Source:        site.Source,
+				})
+			}
+			entries = append(entries, baseOffset)
+			codeBuf.appendBytes(body.Entry.Code)
+			out.entries[row] = indexes
 		}
+		return nil
+	}(); err != nil {
+		return nil, err
 	}
 	compilers = nil
-	for policy, sites := range dispatchSites {
-		if len(sites) == 0 {
-			continue
-		}
+	if len(dispatchSites) != 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		policyCallees := linkedCallees0
-		if policy == 1 {
-			policyCallees = linkedCallees1
-		}
 		table, calls, err := codegen.LinkedDispatchTable(runtime.GOARCH, codegen.Config{
-			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedCallees: policyCallees, LinkedSignatures: linkedSignatures,
+			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedCallees: linkedCallees0, LinkedSignatures: linkedSignatures,
 		})
 		if err != nil {
 			return nil, err
 		}
-		offset := uint32(len(code))
-		code = append(code, table...)
-		if err := codegen.LinkDispatch(runtime.GOARCH, code, sites, offset); err != nil {
+		offset := uint32(codeBuf.total)
+		codeBuf.appendBytes(table)
+		if err := codegen.LinkDispatchChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, dispatchSites, offset); err != nil {
 			return nil, err
 		}
 		for _, call := range calls {
 			call.Offset += offset
-			relocations[policy] = append(relocations[policy], call)
+			relocations = append(relocations, call)
 		}
 	}
 	if len(fastDispatchSites) != 0 {
@@ -621,9 +710,9 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		if err != nil {
 			return nil, err
 		}
-		offset := uint32(len(code))
-		code = append(code, table...)
-		if err := codegen.LinkDispatch(runtime.GOARCH, code, fastDispatchSites, offset); err != nil {
+		offset := uint32(codeBuf.total)
+		codeBuf.appendBytes(table)
+		if err := codegen.LinkDispatchChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, fastDispatchSites, offset); err != nil {
 			return nil, err
 		}
 		for _, call := range calls {
@@ -631,13 +720,13 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 			fastLeafRelocations = append(fastLeafRelocations, call)
 		}
 	}
-	for policy := range relocations {
-		if err := codegen.LinkCalls(runtime.GOARCH, code, relocations[policy], targets[policy]); err != nil {
+	if len(relocations) != 0 {
+		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, relocations, targets); err != nil {
 			return nil, err
 		}
 	}
 	if len(fastLeafRelocations) != 0 {
-		if err := codegen.LinkCalls(runtime.GOARCH, code, fastLeafRelocations, fastLeafTargets); err != nil {
+		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, fastLeafRelocations, fastLeafTargets); err != nil {
 			return nil, err
 		}
 	}
@@ -649,28 +738,17 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	}
 	if out.linked {
 		anyRuntimeData := false
-		anyMeteredRuntimeData := false
 		for _, entry := range out.entries {
-			if entry.hasExpansion && entry.usesRuntimeData {
+			if entry.directRuntimeData || (entry.hasExpansion && entry.usesRuntimeData) {
 				anyRuntimeData = true
-			}
-			if entry.meteredRuntimeData {
-				anyMeteredRuntimeData = true
+				break
 			}
 		}
-		if anyRuntimeData || anyMeteredRuntimeData {
+		if anyRuntimeData {
 			for f, entry := range out.entries {
-				if anyRuntimeData {
-					entry.directRuntimeData = true
-					if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
-						entry.globals = linkedGlobals
-					}
-				}
-				if anyMeteredRuntimeData {
-					entry.meteredRuntimeData = true
-					if len(entry.meteredGlobals) == 0 && len(linkedGlobals) != 0 {
-						entry.meteredGlobals = linkedGlobals
-					}
+				entry.directRuntimeData = true
+				if len(entry.globals) == 0 && len(linkedGlobals) != 0 {
+					entry.globals = linkedGlobals
 				}
 				out.entries[f] = entry
 			}
@@ -679,8 +757,12 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var integerOnly bool
+	var perFunc []bool
+	usedBytes := codeBuf.total
 	if len(entries) != 0 {
-		integerOnly, perFunc, err := integerFunctions(ctx, m, importedFunctions, out.linked)
+		var err error
+		integerOnly, perFunc, err = integerFunctions(ctx, m, importedFunctions, out.linked)
 		if err != nil {
 			return nil, err
 		}
@@ -691,58 +773,389 @@ func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, 
 		}
 		if len(trapSites) != 0 {
 			if integerOnly {
-				out.code, err = native.PublishIntegerCodeTrapped(code, entries, trapSites, limits.MaxCodeBytes)
+				out.code, err = native.PublishChunksIntegerCodeTrapped(codeBuf.chunks, entries, trapSites, limits.MaxCodeBytes)
 			} else {
-				out.code, err = native.PublishTrapped(code, entries, trapSites, limits.MaxCodeBytes)
+				out.code, err = native.PublishChunksTrapped(codeBuf.chunks, entries, trapSites, limits.MaxCodeBytes)
 			}
+		} else if integerOnly {
+			out.code, err = native.PublishChunksIntegerCode(codeBuf.chunks, entries, limits.MaxCodeBytes)
 		} else {
-			publish := native.Publish
-			if integerOnly {
-				publish = native.PublishIntegerCode
-			}
-			out.code, err = publish(code, entries, limits.MaxCodeBytes)
+			out.code, err = native.PublishChunks(codeBuf.chunks, entries, limits.MaxCodeBytes)
 		}
+		codeBuf.release()
 		if err != nil {
 			return nil, err
 		}
 	}
+	remainingBytes := uint64(0)
+	if capLimit := min(limits.MaxCodeBytes, uint64(math.MaxUint32)); capLimit > usedBytes {
+		remainingBytes = capLimit - usedBytes
+	}
+	out.shared = &sharedState{
+		code:           out.code,
+		refs:           1,
+		remainingBytes: remainingBytes,
+		plan: &lazyPlan{
+			m:                 m,
+			limits:            limits,
+			baseConfig:        baseConfig,
+			linkedCallees1:    linkedCallees1,
+			linkedGlobals:     linkedGlobals,
+			linkedSignatures:  linkedSignatures,
+			keys:              keys,
+			importedFunctions: importedFunctions,
+			hasLinked:         hasLinked,
+			allowLink:         allowLink,
+			guardedMemory0:    guardedMemory0,
+			integerOnly:       integerOnly,
+			perFuncInteger:    perFunc,
+			entries:           out.entries,
+		},
+	}
 	return out, nil
 }
+
+func (s *sharedState) ensureMetered(ctx context.Context) error {
+	if s.meteredReady.Load() {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.meteredReady.Load() {
+		return nil
+	}
+	if s.plan == nil || len(s.plan.m.Functions) == 0 {
+		s.meteredReady.Store(true)
+		return nil
+	}
+	compileCtx := ctx
+	if compileCtx == nil || compileCtx.Done() == nil {
+		compileCtx = context.Background()
+	}
+	allowLink := s.plan.allowLink && s.plan.hasLinked
+	compiled, lease, entries, used, linked, err := compileMeteredLocked(compileCtx, s.plan, s.remainingBytes, allowLink)
+	if errors.Is(err, wasm.ErrLimit) && allowLink {
+		compiled, lease, entries, used, linked, err = compileMeteredLocked(compileCtx, s.plan, s.remainingBytes, false)
+	}
+	if err != nil {
+		return err
+	}
+	if used <= s.remainingBytes {
+		s.remainingBytes -= used
+	} else {
+		s.remainingBytes = 0
+	}
+	s.meteredCode = compiled
+	s.meteredLease = lease
+	s.meteredEntries = entries
+	s.meteredLinked = linked
+	s.meteredReady.Store(true)
+	return nil
+}
+
+func compileMeteredLocked(ctx context.Context, p *lazyPlan, maxBytes uint64, allowLink bool) (*native.Code, *native.Lease, []meteredFunctionEntry, uint64, bool, error) {
+	m := p.m
+	var codeBuf chunkBuffer
+	entries := make([]uint32, 0, len(m.Functions))
+	outEntries := make([]meteredFunctionEntry, len(m.Functions))
+	linked := allowLink && p.linkedCallees1 != nil
+	config := p.baseConfig
+	config.Unmetered = false
+	config.NativeAllocations = false
+	config.LinkedGlobals = p.linkedGlobals
+	if linked {
+		config.LinkedCallees = p.linkedCallees1
+		config.LinkedSignatures, config.LinkedTypeLabels = p.linkedSignatures, p.keys
+	}
+	var relocations []codegen.CallRelocation
+	var dispatchSites []uint32
+	var targets map[uint32]uint32
+	if linked {
+		targets = make(map[uint32]uint32, len(m.Functions))
+	}
+	var dispatchBytes uint64
+	usesMemory := false
+	workerCount := min(4, runtime.GOMAXPROCS(0), len(m.Functions))
+	compilers := make([]*codegen.Compiler, workerCount)
+	for i := range compilers {
+		compilers[i] = new(codegen.Compiler)
+	}
+	bounded := p.limits
+	bounded.MaxCodeBytes = maxBytes
+	if err := func() error {
+		compiler := newFunctionCompiler(ctx, m.Functions, bounded, config, false, nil, compilers...)
+		defer compiler.close()
+		for row, f := range m.Functions {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			remaining := maxBytes - codeBuf.total - dispatchBytes
+			result := compiler.next(remaining)
+			if result.panicked {
+				panic(result.panicValue)
+			}
+			body, err := result.body, result.err
+			var newDispatchBytes uint64
+			if err == nil {
+				if len(body.DispatchRelocations) != 0 && len(dispatchSites) == 0 {
+					newDispatchBytes += uint64(len(p.linkedSignatures)) * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+				}
+				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
+					err = wasm.ErrLimit
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("native function %d tier 1 (%d instructions, %d slots, %d/%d code bytes): %w", p.importedFunctions+uint32(row), len(f.Code), len(f.Slots), codeBuf.total, maxBytes, err)
+			}
+			baseOffset := uint32(codeBuf.total)
+			index := uint32(len(entries))
+			outEntries[row] = meteredFunctionEntry{
+				entry:        index,
+				runtimeData:  body.UsesRuntimeData,
+				globals:      body.GlobalIndices,
+				nativeMemory: body.UsesMemory,
+			}
+			usesMemory = usesMemory || body.UsesMemory
+			dispatchBytes += newDispatchBytes
+			for _, site := range body.DispatchRelocations {
+				dispatchSites = append(dispatchSites, baseOffset+site)
+			}
+			if linked {
+				targets[p.importedFunctions+uint32(row)] = baseOffset + body.LinkedEntry
+			}
+			for _, relocation := range body.CallRelocations {
+				relocation.Offset += baseOffset
+				relocations = append(relocations, relocation)
+			}
+			entries = append(entries, baseOffset)
+			codeBuf.appendBytes(body.Entry.Code)
+		}
+		return nil
+	}(); err != nil {
+		return nil, nil, nil, 0, false, err
+	}
+	if len(dispatchSites) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, 0, false, err
+		}
+		table, calls, err := codegen.LinkedDispatchTable(runtime.GOARCH, codegen.Config{
+			FunctionCount: p.importedFunctions + uint32(len(m.Functions)), LinkedCallees: p.linkedCallees1, LinkedSignatures: p.linkedSignatures,
+		})
+		if err != nil {
+			return nil, nil, nil, 0, false, err
+		}
+		offset := uint32(codeBuf.total)
+		codeBuf.appendBytes(table)
+		if err := codegen.LinkDispatchChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, dispatchSites, offset); err != nil {
+			return nil, nil, nil, 0, false, err
+		}
+		for _, call := range calls {
+			call.Offset += offset
+			relocations = append(relocations, call)
+		}
+	}
+	if len(relocations) != 0 {
+		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, relocations, targets); err != nil {
+			return nil, nil, nil, 0, false, err
+		}
+	}
+	if linked && usesMemory {
+		for i := range outEntries {
+			outEntries[i].nativeMemory = true
+		}
+	}
+	if linked {
+		anyRuntimeData := false
+		for _, e := range outEntries {
+			if e.runtimeData {
+				anyRuntimeData = true
+				break
+			}
+		}
+		if anyRuntimeData {
+			for i := range outEntries {
+				outEntries[i].runtimeData = true
+				if len(outEntries[i].globals) == 0 && len(p.linkedGlobals) != 0 {
+					outEntries[i].globals = p.linkedGlobals
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, 0, false, err
+	}
+	for i := range outEntries {
+		if i < len(p.perFuncInteger) {
+			outEntries[i].integerOnly = p.perFuncInteger[i]
+		}
+	}
+	used := codeBuf.total
+	var published *native.Code
+	var err error
+	if p.integerOnly {
+		published, err = native.PublishChunksIntegerCode(codeBuf.chunks, entries, maxBytes)
+	} else {
+		published, err = native.PublishChunks(codeBuf.chunks, entries, maxBytes)
+	}
+	codeBuf.release()
+	if err != nil {
+		return nil, nil, nil, 0, false, err
+	}
+	lease, err := published.Acquire()
+	if err != nil {
+		published.Close()
+		return nil, nil, nil, 0, false, err
+	}
+	return published, lease, outEntries, used, linked, nil
+}
+
+func (s *sharedState) ensureUnexpanded(ctx context.Context, row int) (*unexpandedEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.unexpanded[row]; u != nil {
+		return u, nil
+	}
+	if s.plan == nil || row < 0 || row >= len(s.plan.entries) {
+		return nil, wasm.ErrInvalid
+	}
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	p := s.plan
+	f := p.entries[row].ordinaryCode
+	config := p.baseConfig
+	config.Unmetered = true
+	config.NativeAllocations = true
+	config.GuardedMemory = p.guardedMemory0
+	config.ResumablePCsOnly = true
+	config.StickyCancel = true
+	bounded := p.limits
+	bounded.MaxCodeBytes = s.remainingBytes
+	body, err := codegen.CompileFunctionWithConfig(runtime.GOARCH, f, bounded, config)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(body.Entry.Code)) > s.remainingBytes {
+		return nil, wasm.ErrLimit
+	}
+	var trapSites []native.TrapSite
+	for _, site := range body.TrapSites {
+		trapSites = append(trapSites, native.TrapSite{
+			PCOffset:      site.PCOffset,
+			HandlerOffset: site.HandlerOffset,
+			Source:        site.Source,
+		})
+	}
+	integerFunc := row < len(p.perFuncInteger) && p.perFuncInteger[row]
+	var published *native.Code
+	if len(trapSites) != 0 {
+		if integerFunc {
+			published, err = native.PublishIntegerCodeTrapped(body.Entry.Code, []uint32{0}, trapSites, s.remainingBytes)
+		} else {
+			published, err = native.PublishTrapped(body.Entry.Code, []uint32{0}, trapSites, s.remainingBytes)
+		}
+	} else if integerFunc {
+		published, err = native.PublishIntegerCode(body.Entry.Code, []uint32{0}, s.remainingBytes)
+	} else {
+		published, err = native.Publish(body.Entry.Code, []uint32{0}, s.remainingBytes)
+	}
+	if err != nil {
+		return nil, err
+	}
+	lease, err := published.Acquire()
+	if err != nil {
+		published.Close()
+		return nil, err
+	}
+	s.remainingBytes -= uint64(len(body.Entry.Code))
+	u := &unexpandedEntry{
+		code:            published,
+		lease:           lease,
+		globals:         body.GlobalIndices,
+		runtimeData:     body.UsesRuntimeData,
+		nativeMemory:    body.UsesMemory,
+		integerOnly:     integerFunc,
+		allocationBatch: body.NativeAllocationBatch,
+	}
+	if s.unexpanded == nil {
+		s.unexpanded = make(map[int]*unexpandedEntry)
+	}
+	s.unexpanded[row] = u
+	return u, nil
+}
+
 func (m *Module) Acquire() (*Lease, error) {
-	l := &Lease{
+	if m.shared == nil {
+		return nil, native.ErrClosed
+	}
+	m.shared.mu.Lock()
+	if m.shared.retired {
+		m.shared.mu.Unlock()
+		return nil, native.ErrClosed
+	}
+	var codeLease *native.Lease
+	if m.shared.code != nil {
+		var err error
+		codeLease, err = m.shared.code.Acquire()
+		if err != nil {
+			m.shared.mu.Unlock()
+			return nil, err
+		}
+	}
+	m.shared.refs++
+	m.shared.mu.Unlock()
+	return &Lease{
+		code:            codeLease,
+		shared:          m.shared,
 		entries:         m.entries,
 		linked:          m.linked,
 		first:           m.first,
 		maxInlineSlots:  m.maxInlineSlots,
 		maxInlineFrames: m.maxInlineFrames,
-	}
-	if m.code != nil {
-		var err error
-		l.code, err = m.code.Acquire()
-		if err != nil {
-			return nil, err
-		}
-	}
-	return l, nil
+	}, nil
 }
+
 func (m *Module) Close() {
-	if m.code != nil {
-		m.code.Close()
-	}
-}
-func (l *Lease) Close() {
-	if l.code != nil {
-		l.code.Close()
+	if m.shared != nil {
+		m.shared.retireModule()
 	}
 }
 
-func (l *Lease) function(fn *state.Function) (*functionEntries, bool) {
+func (l *Lease) Close() {
+	if !l.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if l.code != nil {
+		l.code.Close()
+	}
+	if l.shared != nil {
+		l.shared.releaseLease()
+	}
+}
+
+func (l *Lease) ensureMetered(ctx context.Context) error {
+	if l.closed.Load() || l.shared == nil {
+		return native.ErrClosed
+	}
+	return l.shared.ensureMetered(ctx)
+}
+
+func (l *Lease) ensureUnexpanded(ctx context.Context, row int) (*unexpandedEntry, error) {
+	if l.closed.Load() || l.shared == nil {
+		return nil, native.ErrClosed
+	}
+	return l.shared.ensureUnexpanded(ctx, row)
+}
+
+func (l *Lease) function(fn *state.Function) (*functionEntries, int, bool) {
 	index := uint64(fn.Index) - uint64(l.first)
 	if index >= uint64(len(l.entries)) {
-		return nil, false
+		return nil, 0, false
 	}
 	entry := &l.entries[index]
-	return entry, fn.Code != nil && entry.function == fn.Code
+	return entry, int(index), fn.Code != nil && entry.function == fn.Code
 }
 
 func buildFastLeafIndirectSigs(linkedSignatures, keys []uint32, importedFunctions uint32, fastLeafActual map[uint32]bool, types []module.FuncType) []bool {
@@ -782,22 +1195,4 @@ func buildFastLeafIndirectSigs(linkedSignatures, keys []uint32, importedFunction
 		sigs[typeIdx] = allInt
 	}
 	return sigs
-}
-
-func markFastLeafCallers(tier2Funcs, ordinaryFuncs []*slots.Function, wantExpansion map[*slots.Function]bool, fastLeafActual map[uint32]bool, fastLeafIndirectSigs []bool) {
-	for i, f := range tier2Funcs {
-		if wantExpansion[ordinaryFuncs[i]] {
-			continue
-		}
-		for _, in := range f.Code {
-			if in.Op == 0x10 && fastLeafActual[f.Sources[in.Source].Wasm.A] {
-				wantExpansion[ordinaryFuncs[i]] = true
-				break
-			}
-			if (in.Op == 0x11 || in.Op == 0x14) && int(f.Sources[in.Source].Wasm.A) < len(fastLeafIndirectSigs) && fastLeafIndirectSigs[f.Sources[in.Source].Wasm.A] {
-				wantExpansion[ordinaryFuncs[i]] = true
-				break
-			}
-		}
-	}
 }

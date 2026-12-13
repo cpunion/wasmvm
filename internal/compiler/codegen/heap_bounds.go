@@ -31,7 +31,7 @@ func (e *functionEmitter) prepareHeapIndexBounds() {
 			clear(values)
 		}
 		access, heap := e.heapAccesses[in.Source]
-		heap = heap && in.Op == e.f.Sources[in.Source].Wasm.Op
+		heap = heap && in.Op == e.f.SourceOp(in.Source)
 		if heap && access.array && !access.length {
 			bound := uint32(math.MaxUint32)
 			if value, ok := values[in.B]; ok {

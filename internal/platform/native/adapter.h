@@ -19,6 +19,10 @@ _Static_assert(offsetof(struct wasmvm_record, control) == 144, "control offset")
 _Static_assert(__atomic_always_lock_free(8, 0), "control must be lock-free");
 
 void *wasmvm_publish(const void *source, size_t size);
+void *wasmvm_publish_begin(size_t total);
+void wasmvm_publish_write(void *code, size_t offset, const void *source, size_t len);
+int wasmvm_publish_finish(void *code, size_t total);
+void wasmvm_publish_abort(void *code, size_t total);
 void wasmvm_unpublish(void *code, size_t size);
 struct wasmvm_trap_site {
     uint32_t pc_offset;

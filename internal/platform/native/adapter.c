@@ -66,8 +66,8 @@ static pthread_mutex_t jit_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *jit_base;
 static struct block *jit_blocks;
 
-static void *jit_publish(const void *source, size_t size) {
-    if (size > JIT_BYTES) return NULL;
+static void *jit_reserve(size_t size) {
+    if (size == 0 || size > JIT_BYTES) return NULL;
     size_t needed = (size + 63u) & ~(size_t)63u;
     pthread_mutex_lock(&jit_lock);
     if (!jit_base) {
@@ -93,17 +93,23 @@ static void *jit_publish(const void *source, size_t size) {
         }
         b->used = 1;
         void *dest = (char *)jit_base + b->start;
-        /* One C call keeps this entire transaction on one OS thread. Published
-         * ranges are never patched; this range has no retained entry/lease. */
-        pthread_jit_write_protect_np(0);
-        memcpy(dest, source, size);
-        sys_icache_invalidate(dest, size);
-        pthread_jit_write_protect_np(1);
         pthread_mutex_unlock(&jit_lock);
         return dest;
     }
     pthread_mutex_unlock(&jit_lock);
     return NULL;
+}
+
+static void *jit_publish(const void *source, size_t size) {
+    void *dest = jit_reserve(size);
+    if (!dest) return NULL;
+    /* One C call keeps this entire transaction on one OS thread. Published
+     * ranges are never patched; this range has no retained entry/lease. */
+    pthread_jit_write_protect_np(0);
+    memcpy(dest, source, size);
+    sys_icache_invalidate(dest, size);
+    pthread_jit_write_protect_np(1);
+    return dest;
 }
 #endif
 
@@ -120,22 +126,80 @@ void *wasmvm_publish(const void *source, size_t size) {
 #endif
 }
 
+void *wasmvm_publish_begin(size_t total) {
+#ifdef __APPLE__
+    return jit_reserve(total);
+#else
+    if (total == 0) return NULL;
+    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#endif
+}
+
+void wasmvm_publish_write(void *code, size_t offset, const void *source, size_t len) {
+    if (!code || !source || len == 0) return;
+#ifdef __APPLE__
+    pthread_jit_write_protect_np(0);
+    memcpy((char *)code + offset, source, len);
+    pthread_jit_write_protect_np(1);
+#else
+    memcpy((char *)code + offset, source, len);
+#endif
+}
+
+int wasmvm_publish_finish(void *code, size_t total) {
+    if (!code || total == 0) return 0;
+#ifdef __APPLE__
+    sys_icache_invalidate(code, total);
+    return 1;
+#else
+    __builtin___clear_cache(code, (char *)code + total);
+    if (mprotect(code, total, PROT_READ | PROT_EXEC) != 0) {
+        munmap(code, total);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+void wasmvm_publish_abort(void *code, size_t total) {
+    if (code) wasmvm_unpublish(code, total);
+}
+
 void wasmvm_unpublish(void *code, size_t size) {
 #ifdef __APPLE__
     (void)size;
     pthread_mutex_lock(&jit_lock);
+    size_t freed_off = (size_t)((char *)code - (char *)jit_base);
     for (struct block *b = jit_blocks; b; b = b->next) {
         if ((char *)jit_base + b->start == code) { b->used = 0; break; }
     }
-    for (struct block *b = jit_blocks; b && b->next;) {
+    struct block *coalesced = NULL;
+    for (struct block *b = jit_blocks; b;) {
         struct block *next = b->next;
-        if (!b->used && !next->used) {
+        if (next && !b->used && !next->used) {
             b->size += next->size;
             b->next = next->next;
             free(next);
-        } else { b = next; }
+            continue;
+        }
+        if (!b->used && b->start <= freed_off && freed_off < b->start + b->size) {
+            coalesced = b;
+        }
+        b = next;
     }
-    /* The bounded process arena is reserved for reuse, never repeatedly mapped. */
+    /* Return strictly interior freed pages in the reusable MAP_JIT arena to the OS. */
+    if (coalesced) {
+        long page = sysconf(_SC_PAGESIZE);
+        if (page > 0) {
+            size_t ps = (size_t)page;
+            size_t page_start = (coalesced->start + ps - 1u) & ~(ps - 1u);
+            size_t page_end = (coalesced->start + coalesced->size) & ~(ps - 1u);
+            if (page_end > page_start) {
+                (void)madvise((char *)jit_base + page_start, page_end - page_start, MADV_FREE);
+            }
+        }
+    }
     pthread_mutex_unlock(&jit_lock);
 #else
     munmap(code, size);

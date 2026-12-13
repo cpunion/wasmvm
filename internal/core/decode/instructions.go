@@ -27,15 +27,29 @@ func (d *decoder) blockType() int64 {
 }
 
 func (d *decoder) expr() module.Expr {
-	// An explicit syntax stack keeps untrusted nesting off the host call stack.
-	// 4 marks an if before else; 5 marks an if after else.
-	var stackBuf [32]byte
-	stack := stackBuf[:1]
 	hint := 4
 	if d.inCode {
 		hint = min(d.r.Remaining()/2+4, 8192)
 	}
 	code := make(module.Expr, 0, hint)
+	_, _ = d.scanExpr(func(in module.Instr) error {
+		code = append(code, in)
+		return nil
+	})
+	return code
+}
+
+func (d *decoder) skipExpr() uint32 {
+	count, _ := d.scanExpr(nil)
+	return count
+}
+
+func (d *decoder) scanExpr(visit func(in module.Instr) error) (uint32, error) {
+	// An explicit syntax stack keeps untrusted nesting off the host call stack.
+	// 4 marks an if before else; 5 marks an if after else.
+	var stackBuf [32]byte
+	stack := stackBuf[:1]
+	var count uint32
 	for {
 		d.charge(1)
 		in := module.Instr{Offset: d.r.Offset(), Op: uint32(d.byte())}
@@ -183,9 +197,14 @@ func (d *decoder) expr() module.Expr {
 		default:
 			d.failAt(in.Offset, "unknown opcode")
 		}
-		code = append(code, in)
+		count++
+		if visit != nil {
+			if err := visit(in); err != nil {
+				return count, err
+			}
+		}
 		if len(stack) == 0 {
-			return code
+			return count, nil
 		}
 	}
 }

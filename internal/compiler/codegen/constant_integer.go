@@ -58,7 +58,7 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	op, left := in.Op, in.A
 	if constant.Dst == in.A && constant.Dst != in.B && in.B != slots.NoSlot &&
 		(in.Op == 0x6b || in.Op == 0x7d) && e.a.arch == "arm64" {
-		bits := e.f.Sources[constant.Source].Wasm.Bits
+		bits := e.f.SourceBits(constant.Source)
 		if (in.Op == 0x6b && uint32(bits) == 0) || (in.Op == 0x7d && bits == 0) {
 			return e.combineARM64Negate(pc, constant, in)
 		}
@@ -79,12 +79,12 @@ func (e *functionEmitter) combineIntegerConstant(pc int) (int, bool) {
 	} else {
 		return 0, false
 	}
-	bits := e.f.Sources[constant.Source].Wasm.Bits
+	bits := e.f.SourceBits(constant.Source)
 	end, original := pc+1, in.Dst
 	if pc+2 < e.codeLimit() && pc/256 == (pc+2)/256 {
 		next := e.f.Code[pc+2]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original {
-			dst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			dst := slots.Slot(e.f.SourceA(next.Source))
 			if e.canRegisterImmediate(op, dst, left, bits) || e.canFrameImmediate(op, dst, left, bits) {
 				in.Dst, end = dst, pc+2
 			}
@@ -144,7 +144,7 @@ func (e *functionEmitter) combineARM64Negate(pc int, constant, in slots.Instruct
 	if pc+2 < e.codeLimit() && pc/256 == (pc+2)/256 {
 		next := e.f.Code[pc+2]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == original {
-			local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			local := slots.Slot(e.f.SourceA(next.Source))
 			if _, ok := e.floatRegisters[local]; !ok {
 				if _, ok := e.vectorRegisters[local]; !ok {
 					dstSlot, end = local, pc+2

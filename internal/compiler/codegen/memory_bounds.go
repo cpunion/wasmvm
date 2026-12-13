@@ -57,7 +57,7 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		return nil
 	}
 	for _, in := range e.f.Code {
-		if (isMemoryAccess(in.Op) || e.nativeThreads && isAtomicMemoryAccess(in.Op)) && (e.f.Slots[in.A] == wasm.I64 || e.f.Sources[in.Source].Wasm.MemoryOffsetHigh != 0) {
+		if (isMemoryAccess(in.Op) || e.nativeThreads && isAtomicMemoryAccess(in.Op)) && (e.f.Slots[in.A] == wasm.I64 || e.f.SourceMemoryOffsetHigh(in.Source) != 0) {
 			return nil // Existing affine proofs are specifically modulo i32.
 		}
 	}
@@ -97,7 +97,7 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		candidates := 0
 		for pc := start; pc < end; pc++ {
 			in := e.f.Code[pc]
-			src := e.f.Sources[in.Source].Wasm
+			src := e.f.SourceWasm(in.Source)
 			a := get(in.A)
 			if (e.a.arch == "amd64" || e.a.arch == "arm64") && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
 				isMemoryAccess(e.f.Code[pc+1].Op) && e.f.Code[pc+1].A == in.Dst {
@@ -237,7 +237,7 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 		in := e.f.Code[pc]
 		local := slots.NoSlot
 		if in.Op == 0x21 || in.Op == 0x22 {
-			local = slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			local = slots.Slot(e.f.SourceA(in.Source))
 		}
 		// Selectors may extend copy reads or advance a following local write.
 		// Split at every shared-home write. When an arithmetic/vector consumer
@@ -303,7 +303,7 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			continue
 		}
 		if r.cache != nil && pc == r.cache.store {
-			e.memoryAt(in, true, e.f.Sources[in.Source].Wasm.MemoryOffset(), r.operands[pc])
+			e.memoryAt(in, true, e.f.SourceMemoryOffset(in.Source), r.operands[pc])
 			e.storeLoopMemoryValue(in, r.cache)
 			continue
 		}
@@ -321,7 +321,7 @@ func (e *functionEmitter) emitMemoryRegionRange(start, end int, r memoryRegion, 
 			continue
 		}
 		if isMemoryAccess(in.Op) {
-			e.memoryAt(in, r.proven[pc], e.f.Sources[in.Source].Wasm.MemoryOffset(), r.operands[pc])
+			e.memoryAt(in, r.proven[pc], e.f.SourceMemoryOffset(in.Source), r.operands[pc])
 			continue
 		}
 		if e.isRegionAtomic(in) {
@@ -385,7 +385,7 @@ func (e *functionEmitter) planDeadImmediate(pc int) (deadImmediate, bool) {
 	end, dst := pc+1, in.Dst
 	if pc+2 < e.codeLimit() {
 		next := e.f.Code[pc+2]
-		local := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+		local := slots.Slot(e.f.SourceA(next.Source))
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == in.Dst {
 			if _, ok := e.registers[local]; ok {
 				end, dst = pc+2, local
@@ -397,7 +397,7 @@ func (e *functionEmitter) planDeadImmediate(pc int) (deadImmediate, bool) {
 	}
 	forwarded := in
 	forwarded.Dst = dst
-	v := e.f.Sources[constant.Source].Wasm.Bits
+	v := e.f.SourceBits(constant.Source)
 	return deadImmediate{forwarded, end, in.Dst, v}, true
 }
 
@@ -422,7 +422,7 @@ func (e *functionEmitter) combineDeadImmediate(pc int) (int, bool) {
 // The caller owns CFG/helper boundaries. Pass the existing instruction by
 // address rather than creating an aggregate argument for each compiler step.
 func updateI32Bounds(f *slots.Function, in *slots.Instruction, values map[slots.Slot]boundedValue) {
-	src := f.Sources[in.Source].Wasm
+	src := f.SourceWasm(in.Source)
 	a, ok := values[in.A]
 	if !ok {
 		a = boundedValue{max: math.MaxUint32}

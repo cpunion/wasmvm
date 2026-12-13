@@ -122,7 +122,7 @@ func (e *functionEmitter) combineCompareSelect(pc int) (int, bool) {
 		}
 		hasLit = true
 		lit = in
-		litBits = e.f.Sources[lit.Source].Wasm.Bits
+		litBits = e.f.SourceBits(lit.Source)
 		cmpPC = pc + 1
 	}
 	selPC := cmpPC + 1
@@ -163,7 +163,7 @@ func (e *functionEmitter) combineCompareSelect(pc int) (int, bool) {
 	if e.frameAliases == nil && selPC+1 < e.codeLimit() && pc/256 == (selPC+1)/256 && !e.elidedPCs[selPC+1] {
 		next := e.f.Code[selPC+1]
 		if (next.Op == 0x21 || next.Op == 0x22) && next.A == sel.Dst {
-			localDst := slots.Slot(e.f.Sources[next.Source].Wasm.A)
+			localDst := slots.Slot(e.f.SourceA(next.Source))
 			selDead := sel.Dst == localDst || e.isDeadTemp(selPC, sel.Dst, 1) || e.overwrittenBeforeExit(selPC+2, sel.Dst)
 			teeDead := next.Op == 0x21 || next.Dst == slots.NoSlot || next.Dst == localDst || e.isDeadTemp(selPC+1, next.Dst, 0) || e.overwrittenBeforeExit(selPC+2, next.Dst)
 			if selDead && teeDead {

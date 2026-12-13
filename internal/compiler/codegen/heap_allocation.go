@@ -31,7 +31,7 @@ func (e *functionEmitter) heapAllocationType(in slots.Instruction) (module.TypeD
 	if in.Op != 0xfb0000 && in.Op != 0xfb0001 {
 		return module.TypeDef{}, false
 	}
-	source := e.f.Sources[in.Source].Wasm
+	source := e.f.SourceWasm(in.Source)
 	if source.Op != in.Op || uint64(source.A) >= uint64(len(e.allocationTypes)) {
 		return module.TypeDef{}, false
 	}
@@ -58,7 +58,7 @@ func (e *functionEmitter) heapAllocation(in slots.Instruction, pc uint32) bool {
 		e.registerMove(1, header, true)
 		e.allocateHeapAMD64(payload, slow)
 	}
-	e.constant(0, uint64(e.f.Sources[in.Source].Wasm.A)<<32|uint64(len(t.Fields)))
+	e.constant(0, uint64(e.f.SourceA(in.Source))<<32|uint64(len(t.Fields)))
 	if e.a.arch == "arm64" {
 		e.a.word(0xa9017dc9) // stp x9, xzr, [x14, #16]
 	} else {
@@ -119,7 +119,7 @@ func (e *functionEmitter) heapAllocation(in slots.Instruction, pc uint32) bool {
 	}
 	e.a.branch(done, false, 0)
 	e.a.mark(slow)
-	e.contextConst(nativeabi.SourceOffset, e.f.Sources[in.Source].Wasm.Offset)
+	e.contextConst(nativeabi.SourceOffset, e.f.SourceOffset(in.Source))
 	e.leave(nativeabi.RuntimeHelper, uint64(pc), uint64(pc+1))
 	e.a.mark(done)
 	return true

@@ -34,7 +34,8 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 		config.LinkedCallees[uint32(i)] = f
 		config.LinkedSignatures[i] = config.LinkedTypeLabels[0]
 	}
-	var size uint64 = 2 * count * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+	dispatchSize := count * uint64(codegen.DispatchRowBytes(runtime.GOARCH))
+	var tier0Size, tier1Size uint64 = dispatchSize, dispatchSize
 	for _, unmetered := range []bool{false, true} {
 		config.Unmetered, config.NativeAllocations, config.NativeFrameRegisters = unmetered, unmetered, unmetered
 		config.NativeCallLimits = unmetered
@@ -60,7 +61,7 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 			t.Fatal("caller body grows with dispatch table", err)
 		}
 		if !unmetered {
-			size += uint64(len(body.Entry.Code)) * count
+			tier1Size += uint64(len(body.Entry.Code)) * count
 			continue
 		}
 		// Packed call-site immediates can use fewer words for function zero.
@@ -71,20 +72,20 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			size += uint64(len(body.Entry.Code))
+			tier0Size += uint64(len(body.Entry.Code))
 		}
 	}
 	limits := codegen.DefaultLimits()
-	limits.MaxCodeBytes = size
+	limits.MaxCodeBytes = tier0Size
 	c, err := Compile(context.Background(), m, limits)
 	if err != nil {
-		t.Fatal("shared rows did not fit exact image budget", size, err)
+		t.Fatal("shared rows did not fit exact Tier 0 image budget", tier0Size, err)
 	}
 	c.Close()
 	if !c.linked {
-		t.Fatal("indirect metadata is not linear", c.linked, size)
+		t.Fatal("indirect metadata is not linear", c.linked, tier0Size)
 	}
-	limits.MaxCodeBytes--
+	limits.MaxCodeBytes = tier0Size - 1
 	if c, err := compileModule(context.Background(), m, limits, true, false); !errors.Is(err, wasm.ErrLimit) {
 		if c != nil {
 			c.Close()
@@ -100,6 +101,39 @@ func TestSharedIndirectTableFitsLinearCodeBudget(t *testing.T) {
 	if c.linked {
 		t.Fatal("expected bounded ordinary fallback")
 	}
+	// Lazy metered Tier 1 respects the exact remaining aggregate budget.
+	limits.MaxCodeBytes = tier0Size + tier1Size
+	c, err = Compile(context.Background(), m, limits)
+	if err != nil {
+		t.Fatal("both tiers should fit aggregate budget", err)
+	}
+	l, err := c.Acquire()
+	if err != nil {
+		c.Close()
+		t.Fatal(err)
+	}
+	c.Close()
+	if err := l.ensureMetered(context.Background()); err != nil || !l.shared.meteredLinked {
+		l.Close()
+		t.Fatal("expected linked lazy metered tier", l.shared.meteredLinked, err)
+	}
+	l.Close()
+	limits.MaxCodeBytes = tier0Size + tier1Size - 1
+	c, err = Compile(context.Background(), m, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err = c.Acquire()
+	if err != nil {
+		c.Close()
+		t.Fatal(err)
+	}
+	c.Close()
+	if err := l.ensureMetered(context.Background()); err != nil || l.shared.meteredLinked {
+		l.Close()
+		t.Fatal("expected lazy metered tier to fall back to unlinked under tight budget", l.shared.meteredLinked, err)
+	}
+	l.Close()
 }
 
 func TestLinkedIndirectRetargetingFallbacksAndQuotas(t *testing.T) {

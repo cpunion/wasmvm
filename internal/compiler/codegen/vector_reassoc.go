@@ -86,7 +86,7 @@ func (e *functionEmitter) reassociateVectorAdd(pc, start, end int, r memoryRegio
 		}
 		local := slots.NoSlot
 		if in.Op == 0x20 || in.Op == 0x21 || in.Op == 0x22 {
-			local = slots.Slot(e.f.Sources[in.Source].Wasm.A)
+			local = slots.Slot(e.f.SourceA(in.Source))
 		}
 		// Intervening instructions must not read or write t1, or overwrite x.
 		if r0, w0 := scalarSlotUse(in, local, t1); r0 || w0 {
@@ -146,7 +146,7 @@ func (e *functionEmitter) reassociateVectorAdd(pc, start, end int, r memoryRegio
 	e.regionLimit = savedLimit
 	e.frameAliases = savedAliases
 	e.frameCopyLimit = savedCopyLimit
-	raw := e.f.Sources[constIn.Source].Wasm.Vector
+	raw := e.f.SourceVector(constIn.Source)
 	bits := [2]uint64{binary.LittleEndian.Uint64(raw[:8]), binary.LittleEndian.Uint64(raw[8:])}
 	cr := e.vectorConstantOperand(bits, 0)
 	yr := e.vectorOperand(y, 1)

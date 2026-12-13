@@ -17,11 +17,11 @@ func (e *functionEmitter) heapCachePrioritiesAMD64(config Config, frequencies []
 		if in.Op >= 0x10 && in.Op <= 0x15 {
 			return nil
 		}
-		if in.Dst != slots.NoSlot && !(in.Op == 0x20 && in.Dst == slots.Slot(e.f.Sources[in.Source].Wasm.A)) {
+		if in.Dst != slots.NoSlot && !(in.Op == 0x20 && in.Dst == slots.Slot(e.f.SourceA(in.Source))) {
 			written[in.Dst] = true
 		}
 		if in.Op == 0x21 || in.Op == 0x22 {
-			written[slots.Slot(e.f.Sources[in.Source].Wasm.A)] = true
+			written[slots.Slot(e.f.SourceA(in.Source))] = true
 		}
 	}
 	for _, move := range e.f.Moves {
@@ -61,7 +61,7 @@ func (e *functionEmitter) heapCachePrioritiesAMD64(config Config, frequencies []
 			weights[class] += 2 * frequency(frequencies, pc)
 		}
 		value := uint64(0)
-		src := e.f.Sources[in.Source].Wasm
+		src := e.f.SourceWasm(in.Source)
 		switch in.Op {
 		case 0x20:
 			value = root(slots.Slot(src.A))
