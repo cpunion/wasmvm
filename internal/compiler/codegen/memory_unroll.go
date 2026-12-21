@@ -63,18 +63,18 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 		}
 		values[s] = v
 	}
+	hasSubword := false
 	for pc := start; pc < r.end; pc++ {
 		in := e.f.Code[pc]
 		if !plainOpcode(in.Op) || scalarCanTrap(in.Op) || isMemoryAccess(in.Op) && !r.proven[pc] {
 			return nil
 		}
 		if isMemoryAccess(in.Op) {
-			// Keep scalar subword regions compact; their expansion cost is not
-			// covered by this conservative word-access profitability rule.
-			// Vector memory accesses (e.g. v128.load16_splat) operate on full
-			// 128-bit values and benefit from unrolling.
 			if _, width := memoryAccess(in.Op); width < 4 && !nativeVectorMemoryOpcode(in.Op) {
-				return nil
+				if length > 48 {
+					return nil
+				}
+				hasSubword = true
 			}
 		}
 		src := e.f.SourceWasm(in.Source)
@@ -148,8 +148,14 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 		exit = int(yes.PC)
 	}
 	copies := 8
-	for length*copies > 256 {
+	if hasSubword {
+		copies = 4
+	}
+	for copies > 1 && (length*copies > 256 || bound.local == slots.NoSlot && bound.bias < uint32(copies)) {
 		copies /= 2
+	}
+	if copies < 2 {
+		return nil
 	}
 	// No poll, trap or helper can observe the frame between these copies.
 	// Keep a repeated comparison result only if the next body can read it
@@ -170,37 +176,98 @@ func (e *functionEmitter) memoryUnroll(start int, r memoryRegion) *memoryUnroll 
 	return &memoryUnroll{current.local, bound.local, bound.bias, copies, exit, backYes, keepPredicate}
 }
 
-func (e *functionEmitter) emitMemoryUnrollCheck(u *memoryUnroll, target int, branchIfEnough bool) {
-	if u.bound == slots.NoSlot {
-		e.constant(0, uint64(u.constant))
-	} else {
-		e.slotLoad(u.bound, 0, false, false)
-	}
-	e.slotLoad(u.cursor, 1, false, false)
-	e.compare(false)
-	if branchIfEnough {
-		skip := e.a.label()
-		e.branch(skip, "lo")
+func (e *functionEmitter) emitCountedUnrollCheck(cursor, bound slots.Slot, boundConst, need uint32, target int, branchIfEnough bool) {
+	if bound == slots.NoSlot {
+		limit := boundConst - need
 		if e.a.arch == "arm64" {
-			e.a.word(0x4b0a0129) // sub w9, bound, cursor
-		} else {
-			e.a.bytes(0x29, 0xc8) // sub eax, ecx
+			rC, ok := e.registers[e.frameRead(cursor)]
+			if !ok {
+				e.slotLoad(cursor, 1, false, false)
+				rC = 10
+			}
+			if limit <= 4095 {
+				e.a.word(0x7100001f | limit<<10 | uint32(rC)<<5) // cmp wC, #limit
+				if branchIfEnough {
+					e.a.branch(target, true, 9) // b.ls (cursor <= limit)
+				} else {
+					e.a.branch(target, true, 8) // b.hi (cursor > limit)
+				}
+				return
+			}
+			e.constant(0, uint64(limit))
+			e.a.word(0x6b00013f | uint32(rC)<<16) // cmp w9 (limit), wC (cursor)
+			if branchIfEnough {
+				e.branch(target, "hs") // limit >= cursor
+			} else {
+				e.branch(target, "lo") // limit < cursor
+			}
+			return
 		}
-		e.constant(1, uint64(u.copies))
+		e.constant(0, uint64(limit))
+		e.slotLoad(cursor, 1, false, false)
 		e.compare(false)
-		e.branch(target, "hs")
-		e.a.mark(skip)
+		if branchIfEnough {
+			e.branch(target, "hs")
+		} else {
+			e.branch(target, "lo")
+		}
 		return
 	}
-	e.branch(target, "lo") // Reject unsigned wrap before subtracting the cursor.
 	if e.a.arch == "arm64" {
-		e.a.word(0x4b0a0129) // sub w9, bound, cursor
-	} else {
-		e.a.bytes(0x29, 0xc8) // sub eax, ecx
+		rB, okB := e.registers[e.frameRead(bound)]
+		if !okB {
+			e.slotLoad(bound, 0, false, false)
+			rB = 9
+		}
+		rC, okC := e.registers[e.frameRead(cursor)]
+		if !okC {
+			e.slotLoad(cursor, 1, false, false)
+			rC = 10
+		}
+		if !branchIfEnough {
+			if need <= 4095 {
+				e.a.word(0x71000009 | need<<10 | uint32(rB)<<5) // subs w9, wB, #need
+			} else {
+				e.constant(0, uint64(need))
+				e.a.word(0x6b090009 | uint32(rB)<<5) // subs w9, wB, w9
+			}
+			e.branch(target, "lo")                // bound < need
+			e.a.word(0x6b00013f | uint32(rC)<<16) // cmp w9 (bound-need), wC (cursor)
+			e.branch(target, "lo")                // bound-need < cursor
+			return
+		}
+		// Entry already verified bound >= need and bound is loop-invariant.
+		if need <= 4095 {
+			e.a.word(0x51000009 | need<<10 | uint32(rB)<<5) // sub w9, wB, #need
+		} else {
+			e.constant(0, uint64(need))
+			e.a.word(0x4b090009 | uint32(rB)<<5) // sub w9, wB, w9
+		}
+		e.a.word(0x6b00013f | uint32(rC)<<16) // cmp w9 (bound-need), wC (cursor)
+		e.branch(target, "hs")                // bound-need >= cursor
+		return
 	}
-	e.constant(1, uint64(u.copies))
-	e.compare(false)
-	e.branch(target, "lo")
+	e.slotLoad(bound, 0, false, false)
+	e.slotLoad(cursor, 1, false, false)
+	if need <= 127 {
+		e.a.bytes(0x83, 0xe8, byte(need)) // sub eax, imm8
+	} else {
+		e.a.bytes(0x2d)
+		e.a.word(need) // sub eax, imm32
+	}
+	if !branchIfEnough {
+		e.branch(target, "lo")
+	}
+	e.compare(false) // cmp eax (bound-need), ecx (cursor)
+	if branchIfEnough {
+		e.branch(target, "hs")
+	} else {
+		e.branch(target, "lo")
+	}
+}
+
+func (e *functionEmitter) emitMemoryUnrollCheck(u *memoryUnroll, target int, branchIfEnough bool) {
+	e.emitCountedUnrollCheck(u.cursor, u.bound, u.constant, uint32(u.copies), target, branchIfEnough)
 }
 
 func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int, out *CompiledFunction) {
@@ -234,7 +301,7 @@ func (e *functionEmitter) emitMemoryUnroll(start int, r memoryRegion, pcs []int,
 	}
 	restoreMemory = restoreMemory || e.loopBorrowedMemoryLength()
 	unrollHeader := e.a.label()
-	e.a.mark(unrollHeader)
+	e.a.markLoopHeader(unrollHeader)
 	cmp := e.f.Code[r.end]
 	e.loopCallRegsSaved = savedCallRegs
 	for i := 0; i < u.copies; i++ {

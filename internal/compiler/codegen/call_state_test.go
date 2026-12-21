@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/nativeabi"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/core/decode"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/internal/engine/value"
 	"github.com/cpunion/wasmvm/internal/platform/native"
@@ -384,6 +386,70 @@ func TestARM64ConstWordsMatchesAconstAndOmitOffsets(t *testing.T) {
 		}
 		if !slices.Equal(withOff.Entry.Code, noOff.Entry.Code) {
 			t.Fatalf("%s OmitOffsets changed emitted machine code", arch)
+		}
+	}
+}
+
+func TestFastLeafNeverSavesLoopCallRegisters(t *testing.T) {
+	// FastLeaf functions with >10 slots already save/restore x26..x28 in their
+	// own prologue/epilogue and use x26..x28 as ordinary guest registers.
+	// usesLoopCallRegisters must return false so guarded memory loops inside a
+	// FastLeaf never emit saveLoopCallRegisters/restoreLoopCallRegisters (which
+	// would shift sp relative to x12 and clobber updated guest values on exit).
+	plan := &registerPlan{homes: map[slots.Slot]byte{0: 26, 1: 27, 2: 28}}
+	eFast := functionEmitter{a: &assembler{arch: "arm64"}, frameRegisters: true, fastLeaf: true}
+	if eFast.usesLoopCallRegisters(plan) {
+		t.Fatal("usesLoopCallRegisters returned true for fastLeaf")
+	}
+	eOrd := functionEmitter{a: &assembler{arch: "arm64"}, frameRegisters: true, fastLeaf: false}
+	if !eOrd.usesLoopCallRegisters(plan) {
+		t.Fatal("usesLoopCallRegisters returned false for non-fastLeaf")
+	}
+
+	// Regression fixture: sha256-clang.wasm fn 1 (28 slots, 2 proven memory loops)
+	// compiled as an ARM64 FastLeaf must not emit stp x27,x28,[sp,#-32]! (0xa9be73fb)
+	// or ldp x27,x28,[sp],#32 (0xa8c273fb).
+	raw, err := os.ReadFile("../../../benchmarks/applications/fixtures/sha256-clang.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := decode.Decode(raw, decode.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := functionModule(t, d)
+	fn1 := m.Functions[1]
+	cfg := Config{
+		Unmetered:            true,
+		NativeFrameRegisters: true,
+		NativeCallLimits:     true,
+		NativeFunction:       2,
+		GuardedMemory:        true,
+		ResumablePCsOnly:     true,
+		StickyCancel:         true,
+		PinMemoryBase:        true,
+		EmitFastLeaf:         true,
+		CalleeSavedCalls:     true,
+		OmitOffsets:          true,
+		SharedDispatch:       true,
+		FunctionCount:        2,
+		MemoryCount:          1,
+		MemoryMinimumPages:   2,
+		MemoryPageSizes:      []uint64{65536},
+		SharedMemories:       []bool{false},
+		LinkedCallees:        map[uint32]*slots.Function{0: m.Functions[0], 1: fn1},
+	}
+	cf, err := CompileFunctionWithConfig("arm64", fn1, DefaultLimits(), cfg)
+	if err != nil {
+		t.Fatalf("compile sha256-clang fn1: %v", err)
+	}
+	if !cf.HasFastLeaf {
+		t.Fatal("expected sha256-clang fn1 to compile as FastLeaf")
+	}
+	for off := 0; off+4 <= len(cf.Entry.Code); off += 4 {
+		w := binary.LittleEndian.Uint32(cf.Entry.Code[off:])
+		if w == 0xa9be73fb || w == 0xa8c273fb {
+			t.Fatalf("FastLeaf emitted loop call-register save/restore word %#08x at +%d", w, off)
 		}
 	}
 }

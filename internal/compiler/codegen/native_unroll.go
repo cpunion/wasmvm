@@ -19,7 +19,10 @@ type nativeLoopUnroll struct {
 // live at the header, unrolling inside emitNativeLoop avoids register spills
 // across unrolled iterations while reducing backedge polls and branches.
 func (e *functionEmitter) planNativeLoopUnroll(start int, r memoryRegion, predicate *loopPredicate) *nativeLoopUnroll {
-	if predicate == nil || r.loop == nil || r.loop.always || r.loop.memory != nil || len(r.proven) != 0 || start%256 == 0 {
+	if predicate == nil || r.loop == nil || r.loop.always || start%256 == 0 {
+		return nil
+	}
+	if r.loop.memory == nil && len(r.proven) != 0 {
 		return nil
 	}
 	end := r.end + 1
@@ -116,7 +119,7 @@ func (e *functionEmitter) planNativeLoopUnroll(start int, r memoryRegion, predic
 		}
 		write(in.Dst, v)
 	}
-	if r.heap == nil && !hasVector {
+	if r.heap == nil && !hasVector && (r.globals == nil || length > 24) && (r.loop.memory == nil || length > 24) {
 		return nil
 	}
 	curVal, bndVal := get(left), get(right)
@@ -131,8 +134,31 @@ func (e *functionEmitter) planNativeLoopUnroll(start int, r memoryRegion, predic
 	if !bndVal.valid || (bndVal.local != slots.NoSlot && (bndVal.bias != 0 || mutations[bndVal.local] != 0)) {
 		return nil
 	}
+	if r.loop.memory != nil {
+		// Proven memory-loop bounds cover all iterations strictly below the
+		// verified guard limit; require an exact cursor/stride/bound match.
+		ml := r.loop.memory
+		if isNe || curVal.local != ml.cursor || curVal.bias != ml.stride {
+			return nil
+		}
+		if bndVal.local == slots.NoSlot {
+			if ml.hasLimitSlot || bndVal.bias != ml.limit {
+				return nil
+			}
+		} else if !ml.hasLimitSlot || bndVal.local != ml.limitSlot {
+			return nil
+		}
+	}
 	if isNe && curVal.bias != 1 {
 		return nil
+	}
+	if !isNe && bndVal.local == slots.NoSlot {
+		for copies > 1 && uint64(bndVal.bias) < uint64(copies)*uint64(curVal.bias) {
+			copies /= 2
+		}
+		if copies < 2 {
+			return nil
+		}
 	}
 	if uint64(copies)*uint64(curVal.bias) >= 1<<32 {
 		return nil
@@ -153,46 +179,23 @@ func (e *functionEmitter) planNativeLoopUnroll(start int, r memoryRegion, predic
 }
 
 func (e *functionEmitter) emitNativeLoopUnrollCheck(u *nativeLoopUnroll, target int, branchIfEnough bool) {
+	need := uint32(u.copies) * u.stride
+	if !u.isNe {
+		e.emitCountedUnrollCheck(u.cursor, u.bound, u.boundConst, need, target, branchIfEnough)
+		return
+	}
 	if u.bound == slots.NoSlot {
 		e.constant(0, uint64(u.boundConst))
 	} else {
 		e.slotLoad(u.bound, 0, false, false)
 	}
 	e.slotLoad(u.cursor, 1, false, false)
-	need := uint64(u.copies) * uint64(u.stride)
-	if !u.isNe {
-		e.compare(false)
-		if branchIfEnough {
-			skip := e.a.label()
-			e.branch(skip, "lo")
-			if e.a.arch == "arm64" {
-				e.a.word(0x4b0a0129) // sub w9, w9, w10
-			} else {
-				e.a.bytes(0x29, 0xc8) // sub eax, ecx
-			}
-			e.constant(1, need)
-			e.compare(false)
-			e.branch(target, "hs")
-			e.a.mark(skip)
-			return
-		}
-		e.branch(target, "lo")
-		if e.a.arch == "arm64" {
-			e.a.word(0x4b0a0129) // sub w9, w9, w10
-		} else {
-			e.a.bytes(0x29, 0xc8) // sub eax, ecx
-		}
-		e.constant(1, need)
-		e.compare(false)
-		e.branch(target, "lo")
-		return
-	}
 	if e.a.arch == "arm64" {
 		e.a.word(0x4b0a0129) // sub w9, w9, w10 (mod 2^32 distance to bound)
 	} else {
 		e.a.bytes(0x29, 0xc8) // sub eax, ecx
 	}
-	e.constant(1, need)
+	e.constant(1, uint64(need))
 	e.compare(false)
 	if branchIfEnough {
 		e.branch(target, "hs")

@@ -8,16 +8,17 @@ import (
 )
 
 type loopGlobal struct {
-	index       uint32
-	offset      uint32
-	typ         wasm.ValueType
-	reg         byte
-	written     bool
-	homeSlot    slots.Slot
-	getPC       int
-	setPC       int
-	getSlot     slots.Slot
-	forwardToPC int
+	index                   uint32
+	offset                  uint32
+	typ                     wasm.ValueType
+	reg                     byte
+	written                 bool
+	homeSlot                slots.Slot
+	getPC                   int
+	setPC                   int
+	getSlot                 slots.Slot
+	forwardToPC             int
+	getSlotDeadAfterForward bool
 }
 
 type loopGlobals struct {
@@ -146,11 +147,12 @@ func (e *functionEmitter) planLoopGlobals(start int, r memoryRegion) *loopGlobal
 	for _, index := range indices {
 		entry := mutableSeen[index]
 		if getCount == 1 && setCount == 1 && entry.getPC >= 0 && entry.setPC > entry.getPC {
-			if reg, home, fwdSlot, fwdTo, ok := e.loopGlobalHome(start, r, entry, plan); ok {
+			if reg, home, fwdSlot, fwdTo, deadAfter, ok := e.loopGlobalHome(start, r, entry, plan); ok {
 				entry.reg = reg
 				entry.homeSlot = home
 				entry.getSlot = fwdSlot
 				entry.forwardToPC = fwdTo
+				entry.getSlotDeadAfterForward = deadAfter
 				out.byOffset[entry.offset] = entry
 				out.list = append(out.list, entry)
 				continue
@@ -197,30 +199,30 @@ func (e *functionEmitter) planLoopGlobals(start int, r memoryRegion) *loopGlobal
 // that slot to the shared home before the home is overwritten, keeping the
 // loop-carried dependency free of redundant register-to-register copies while
 // preserving every frame word on exit and poll.
-func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopGlobal, plan *registerPlan) (byte, slots.Slot, slots.Slot, int, bool) {
+func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopGlobal, plan *registerPlan) (byte, slots.Slot, slots.Slot, int, bool, bool) {
 	if plan == nil || r.copies != nil {
-		return 0, slots.NoSlot, slots.NoSlot, -1, false
+		return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 	}
 	setSlot := e.f.Code[entry.setPC].A
 	getSlot := e.f.Code[entry.getPC].Dst
 	if setSlot == slots.NoSlot || setSlot < slots.Slot(e.f.LocalCount) {
-		return 0, slots.NoSlot, slots.NoSlot, -1, false
+		return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 	}
 	kind, reg := registerLocation(plan, setSlot)
 	if kind == 0 {
-		return 0, slots.NoSlot, slots.NoSlot, -1, false
+		return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 	}
 	if entry.typ == wasm.I32 || entry.typ == wasm.I64 {
 		if kind != 1 {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 	} else if entry.typ == wasm.F32 || entry.typ == wasm.F64 {
 		if kind != 2 {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 	} else if entry.typ == wasm.V128 {
 		if kind != 3 {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 	}
 	// Require a unique physical home (no coalesced alias sharing reg).
@@ -232,7 +234,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 		}
 	}
 	if count != 1 {
-		return 0, slots.NoSlot, slots.NoSlot, -1, false
+		return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 	}
 	// Ensure setSlot is unread/unwritten before getPC and unwritten after setPC,
 	// and check canonical 32-bit writes for i32.
@@ -245,7 +247,7 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 	for pc := start; pc <= r.end; pc++ {
 		if r.elided[pc] {
 			if e.f.Code[pc].Dst == setSlot && (r.predicate == nil || pc != r.end) {
-				return 0, slots.NoSlot, slots.NoSlot, -1, false
+				return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 			}
 			continue
 		}
@@ -279,10 +281,10 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 		in := e.f.Code[pc]
 		read, write := loopSlotUse(in, slots.Slot(e.f.SourceA(in.Source)), setSlot)
 		if pc < entry.getPC && (read || write) {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 		if pc > entry.setPC && write {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 		if pc > entry.getPC && pc < entry.setPC && write {
 			if firstHomeWrite < 0 {
@@ -294,13 +296,14 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 			}
 		}
 		if pc == entry.getPC && setSlot != getSlot && (read || write) {
-			return 0, slots.NoSlot, slots.NoSlot, -1, false
+			return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 		}
 	}
 	if !canonical {
-		return 0, slots.NoSlot, slots.NoSlot, -1, false
+		return 0, slots.NoSlot, slots.NoSlot, -1, false, false
 	}
 	fwdSlot, fwdTo := slots.NoSlot, -1
+	deadAfter := false
 	if getSlot != slots.NoSlot && getSlot != setSlot && firstHomeWrite > entry.getPC {
 		// Verify getSlot is not overwritten before firstHomeWrite and setSlot is
 		// not read before firstHomeWrite, so setSlot holds the exact value of
@@ -324,9 +327,20 @@ func (e *functionEmitter) loopGlobalHome(start int, r memoryRegion, entry *loopG
 		if safe {
 			fwdSlot = getSlot
 			fwdTo = firstHomeWrite
+			deadAfter = true
+			for pc := firstHomeWrite + 1; pc <= r.end; pc++ {
+				if r.elided[pc] {
+					continue
+				}
+				in := e.f.Code[pc]
+				if rd, _ := loopSlotUse(in, slots.Slot(e.f.SourceA(in.Source)), getSlot); rd {
+					deadAfter = false
+					break
+				}
+			}
 		}
 	}
-	return reg, setSlot, fwdSlot, fwdTo, true
+	return reg, setSlot, fwdSlot, fwdTo, deadAfter, true
 }
 
 func loopSlotUse(in slots.Instruction, local, target slots.Slot) (read, write bool) {
@@ -390,6 +404,9 @@ func (e *functionEmitter) initializeLoopGlobals(globals *loopGlobals) {
 }
 
 func (e *functionEmitter) emitLoopGlobalGet(in slots.Instruction, g *loopGlobal) {
+	if g.getSlotDeadAfterForward && in.Dst == g.getSlot && e.loopDeadOnBackedge != nil && e.loopDeadOnBackedge[in.Dst] {
+		return
+	}
 	if g.typ == wasm.V128 {
 		e.vectorStore(in.Dst, g.reg)
 		return

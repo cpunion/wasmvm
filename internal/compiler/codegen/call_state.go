@@ -18,7 +18,7 @@ func (e *functionEmitter) loopCallRegisters(start int, r memoryRegion) []byte {
 }
 
 func (e *functionEmitter) usesLoopCallRegisters(plan *registerPlan) bool {
-	if plan == nil || !e.frameRegisters || e.leafCallRegisters || e.a.arch != "arm64" {
+	if plan == nil || !e.frameRegisters || e.leafCallRegisters || e.fastLeaf || e.a.arch != "arm64" {
 		return false
 	}
 	for _, reg := range plan.homes {
