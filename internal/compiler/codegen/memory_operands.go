@@ -14,21 +14,39 @@ type memoryOperand struct {
 // this bounded region establish a zero-extended i32 index or exact constant.
 // Interior cold entries retain the original checked address calculation.
 func (e *functionEmitter) memoryOperandFacts(start, end int, r memoryRegion) map[int]memoryOperand {
+	return e.memoryOperandFactsScratch(start, end, r, make([]memoryOperand, len(e.f.Slots)), make([]uint32, len(e.f.Slots)), 1)
+}
+
+func (e *functionEmitter) memoryOperandFactsScratch(start, end int, r memoryRegion, vals []memoryOperand, gen []uint32, epoch uint32) map[int]memoryOperand {
 	if (e.a.arch != "amd64" && e.a.arch != "arm64") || len(r.proven) == 0 {
 		return nil
 	}
-	values := map[slots.Slot]memoryOperand{}
+	get := func(s slots.Slot) memoryOperand {
+		if int(s) < len(gen) && gen[s] == epoch {
+			return vals[s]
+		}
+		return memoryOperand{}
+	}
+	set := func(s slots.Slot, v memoryOperand) {
+		if int(s) < len(gen) {
+			gen[s] = epoch
+			vals[s] = v
+		}
+	}
 	var operands map[int]memoryOperand
 	for pc := start; pc < end; pc++ {
+		if r.elided[pc] {
+			continue
+		}
 		in := e.f.Code[pc]
 		src := e.f.SourceWasm(in.Source)
-		a, b, v := values[in.A], values[in.B], memoryOperand{}
+		a, b, v := get(in.A), get(in.B), memoryOperand{}
 		if r.proven[pc] && isMemoryAccess(in.Op) {
 			address := in.A
 			if remap, ok := r.addresses[pc]; ok {
 				address = remap.local
 			}
-			operand := values[address]
+			operand := get(address)
 			if address != slots.NoSlot && e.f.Slots[address] == wasm.I32 && operand.canonical {
 				if operands == nil {
 					operands = map[int]memoryOperand{}
@@ -38,10 +56,10 @@ func (e *functionEmitter) memoryOperandFacts(start, end int, r memoryRegion) map
 		}
 		switch in.Op {
 		case 0x20:
-			v = values[slots.Slot(src.A)]
+			v = get(slots.Slot(src.A))
 		case 0x21, 0x22:
 			v = a
-			values[slots.Slot(src.A)] = v
+			set(slots.Slot(src.A), v)
 		case 0x41:
 			v = memoryOperand{uint32(src.Bits), true, true}
 		case 0x1b, 0x1c:
@@ -57,14 +75,8 @@ func (e *functionEmitter) memoryOperandFacts(start, end int, r memoryRegion) map
 				}
 			}
 		}
-		if r.elided[pc] {
-			v = memoryOperand{}
-			if in.Op == 0x21 || in.Op == 0x22 {
-				values[slots.Slot(src.A)] = v
-			}
-		}
 		if in.Dst != slots.NoSlot {
-			values[in.Dst] = v
+			set(in.Dst, v)
 		}
 	}
 	return operands

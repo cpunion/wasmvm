@@ -506,8 +506,10 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 	}
 	header := e.a.label()
 	exitLabel := 0
-	if scaled == nil && plans == nil && warm.cache == nil && warm.globals == nil && coalesced == nil {
-		if u := e.planNativeLoopUnroll(start, candidate, predicate); u != nil {
+	if scaled == nil && plans == nil && warm.cache == nil && coalesced == nil {
+		unrollCand := warm
+		unrollCand.loop = loop
+		if u := e.planNativeLoopUnroll(start, unrollCand, predicate); u != nil {
 			exitLabel = e.a.label()
 			var deadOnBackedge map[slots.Slot]bool
 			if values != nil {
@@ -532,7 +534,7 @@ func (e *functionEmitter) emitNativeLoop(start int, r memoryRegion, pcs []int, o
 			}
 			e.emitNativeLoopUnrollCheck(u, header, false)
 			unrollHeader := e.a.label()
-			e.a.mark(unrollHeader)
+			e.a.markLoopHeader(unrollHeader)
 			e.loopCallRegsSaved = savedCallRegs
 			for i := 0; i < u.copies; i++ {
 				if i+1 < u.copies {

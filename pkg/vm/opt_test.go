@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/cpunion/wasmvm/internal/platform/native"
@@ -290,5 +291,148 @@ func TestOptDifferentialExceptionsTailCallsAndQuotas(t *testing.T) {
 			cm.Close()
 		}
 		eTight.Close()
+	}
+}
+
+func TestSHA256AndHotFixturesNativeParity(t *testing.T) {
+	if !native.Available {
+		t.Skip("native backend unavailable")
+	}
+	cases := []struct {
+		name  string
+		path  string
+		seed  uint32
+		iters []uint32
+		want  map[uint32]uint32
+	}{
+		{
+			name:  "sha256-clang",
+			path:  "../../benchmarks/applications/fixtures/sha256-clang.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 2, 17, 5000},
+			want:  map[uint32]uint32{1: 1913444062, 2: 2029262686, 5000: 3307539256},
+		},
+		{
+			name:  "sha256-rust",
+			path:  "../../benchmarks/applications/fixtures/sha256-rust.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 2, 17},
+			want:  map[uint32]uint32{1: 1913444062, 2: 2029262686},
+		},
+		{
+			name:  "narrow-unaligned",
+			path:  "../../benchmarks/native/memory-fixtures/narrow-unaligned.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 4, 7, 17, 257},
+		},
+		{
+			name:  "float64-unaligned",
+			path:  "../../benchmarks/native/memory-fixtures/float64-unaligned.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 7, 8, 17, 257},
+		},
+		{
+			name:  "memory-load-store",
+			path:  "../../benchmarks/embedded/fixtures/memory-load-store.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 7, 8, 17, 257},
+		},
+		{
+			name:  "global-f32",
+			path:  "../../benchmarks/native/global-fixtures/f32.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 4, 7, 17, 257},
+		},
+		{
+			name:  "global-f64",
+			path:  "../../benchmarks/native/global-fixtures/f64.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 4, 7, 17, 257},
+		},
+		{
+			name:  "global-i32",
+			path:  "../../benchmarks/native/global-fixtures/i32.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 4, 7, 17, 257},
+		},
+		{
+			name:  "global-i64",
+			path:  "../../benchmarks/native/global-fixtures/i64.wasm",
+			seed:  305419896,
+			iters: []uint32{1, 3, 4, 7, 17, 257},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eInt, err := NewEngineWithConfig(func() EngineConfig { c := DefaultEngineConfig(); c.Backend = "interpreter"; return c }())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eInt.Close()
+			eNat, err := NewEngineWithConfig(func() EngineConfig { c := DefaultEngineConfig(); c.Backend = "native"; return c }())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eNat.Close()
+			mInt, err := eInt.Compile(context.Background(), raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mInt.Close()
+			mNat, err := eNat.Compile(context.Background(), raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mNat.Close()
+			for _, it := range tc.iters {
+				sNat, err := eNat.NewStore(DefaultStoreConfig())
+				if err != nil {
+					t.Fatal(err)
+				}
+				inNat := instantiate(t, NewLinker(sNat), mNat)
+				rNat, err := export(t, inNat, "run").Call(context.Background(), []Value{I32(tc.seed), I32(it)}, CallOptions{})
+				sNat.Close()
+				if err != nil {
+					t.Fatalf("native(%d): %v", it, err)
+				}
+				gotNat := uint32(bits(t, rNat.Values[0]))
+				if want, hasWant := tc.want[it]; hasWant && gotNat != want {
+					t.Fatalf("native(%d) = %d, want %d", it, gotNat, want)
+				}
+				if it <= 257 {
+					sInt, err := eInt.NewStore(DefaultStoreConfig())
+					if err != nil {
+						t.Fatal(err)
+					}
+					inInt := instantiate(t, NewLinker(sInt), mInt)
+					rInt, err := export(t, inInt, "run").Call(context.Background(), []Value{I32(tc.seed), I32(it)}, CallOptions{})
+					sInt.Close()
+					if err != nil {
+						t.Fatalf("interp(%d): %v", it, err)
+					}
+					gotInt := uint32(bits(t, rInt.Values[0]))
+					if gotNat != gotInt {
+						t.Fatalf("iters=%d: native=%d != interp=%d", it, gotNat, gotInt)
+					}
+					sMet, err := eNat.NewStore(DefaultStoreConfig())
+					if err != nil {
+						t.Fatal(err)
+					}
+					inMet := instantiate(t, NewLinker(sMet), mNat)
+					rMet, err := export(t, inMet, "run").Call(context.Background(), []Value{I32(tc.seed), I32(it)}, CallOptions{Metered: true, Fuel: 1 << 30})
+					sMet.Close()
+					if err != nil {
+						t.Fatalf("metered(%d): %v", it, err)
+					}
+					if gotMet := uint32(bits(t, rMet.Values[0])); gotMet != gotInt {
+						t.Fatalf("iters=%d: metered=%d != interp=%d", it, gotMet, gotInt)
+					}
+				}
+			}
+		})
 	}
 }

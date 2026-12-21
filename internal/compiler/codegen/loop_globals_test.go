@@ -115,8 +115,8 @@ func TestLoopGlobalsAllNumericTypesPollAndColdPCs(t *testing.T) {
 				if err != nil {
 					t.Fatal(arch, err)
 				}
-				if cf.NativeLoops != 1 || len(cf.PrivatePollOffsets) != 1 {
-					t.Fatalf("%s/%s: expected 1 native loop and 1 private poll, got loops=%d polls=%d", tc.name, arch, cf.NativeLoops, len(cf.PrivatePollOffsets))
+				if cf.NativeLoops != 1 || cf.UnrolledLoops != 1 || len(cf.PrivatePollOffsets) != 2 {
+					t.Fatalf("%s/%s: expected 1 unrolled native loop and 2 private polls, got loops=%d unroll=%d polls=%d", tc.name, arch, cf.NativeLoops, cf.UnrolledLoops, len(cf.PrivatePollOffsets))
 				}
 			}
 			compiled, err := CompileFunctionWithConfig(runtime.GOARCH, sm.Functions[0], DefaultLimits(), cfg)
@@ -179,7 +179,11 @@ func TestLoopGlobalsAllNumericTypesPollAndColdPCs(t *testing.T) {
 					if exit != native.Poll {
 						t.Fatalf("expected Poll, got %v", exit)
 					}
-					wantLo, wantHi := tc.want(1)
+					pollSteps := compiled.UnrolledCopies
+					if pollSteps == 0 {
+						pollSteps = 1
+					}
+					wantLo, wantHi := tc.want(pollSteps)
 					if rtWords[2] != wantLo || rtWords[3] != wantHi {
 						t.Fatalf("poll did not flush global: got (%x, %x) want (%x, %x)", rtWords[2], rtWords[3], wantLo, wantHi)
 					}

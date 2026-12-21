@@ -300,24 +300,26 @@ func TestLoopValueCoalescingIncludesNonresidentEntryValues(t *testing.T) {
 func forcePrivateLoopPoll(t *testing.T, c *CompiledFunction, arch string) []byte {
 	t.Helper()
 	code := append([]byte(nil), c.Entry.Code...)
-	if len(c.PrivatePollOffsets) != 1 {
+	if len(c.PrivatePollOffsets) == 0 {
 		t.Fatal(arch, "private poll sites", c.PrivatePollOffsets)
 	}
-	pc := int(c.PrivatePollOffsets[0])
-	if arch == "arm64" {
-		load := uint32(0xf9400009) | uint32(nativeabi.ControlOffset/8)<<10
-		if binary.LittleEndian.Uint32(code[pc:]) != load || binary.LittleEndian.Uint32(code[pc+4:])&0xff00001f != 0xb5000009 {
-			t.Fatal("private poll metadata did not identify the actual control load")
+	for _, rawPC := range c.PrivatePollOffsets {
+		pc := int(rawPC)
+		if arch == "arm64" {
+			load := uint32(0xf9400009) | uint32(nativeabi.ControlOffset/8)<<10
+			if binary.LittleEndian.Uint32(code[pc:]) != load || binary.LittleEndian.Uint32(code[pc+4:])&0xff00001f != 0xb5000009 {
+				t.Fatal("private poll metadata did not identify the actual control load")
+			}
+			binary.LittleEndian.PutUint32(code[pc:], 0xd2800029)
+		} else {
+			pattern := []byte{0x48, 0x83, 0xbf}
+			pattern = binary.LittleEndian.AppendUint32(pattern, uint32(nativeabi.ControlOffset))
+			pattern = append(pattern, 0)
+			if !bytes.Equal(code[pc:pc+8], pattern) || code[pc+8] != 0x0f || code[pc+9] != 0x85 {
+				t.Fatal("private poll metadata did not identify the actual control comparison")
+			}
+			copy(code[pc:pc+8], []byte{0x48, 0x83, 0xff, 1, 0x90, 0x90, 0x90, 0x90})
 		}
-		binary.LittleEndian.PutUint32(code[pc:], 0xd2800029)
-	} else {
-		pattern := []byte{0x48, 0x83, 0xbf}
-		pattern = binary.LittleEndian.AppendUint32(pattern, uint32(nativeabi.ControlOffset))
-		pattern = append(pattern, 0)
-		if !bytes.Equal(code[pc:pc+8], pattern) || code[pc+8] != 0x0f || code[pc+9] != 0x85 {
-			t.Fatal("private poll metadata did not identify the actual control comparison")
-		}
-		copy(code[pc:pc+8], []byte{0x48, 0x83, 0xff, 1, 0x90, 0x90, 0x90, 0x90})
 	}
 	return code
 }

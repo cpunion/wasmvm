@@ -184,8 +184,10 @@ func TestMemoryUnrollRejectsUnprovedGroups(t *testing.T) {
 		case "dependent-address":
 			f.Code[6].A = 4
 		case "subword-load":
+			f = unrollFixture(40, false, false, 0)
 			f.Code[3].Op, f.Sources[3].Wasm.Op = 0x2d, 0x2d
 		case "subword-store":
+			f = unrollFixture(40, false, false, 0)
 			f.Code[6].Op, f.Sources[6].Wasm.Op = 0x3a, 0x3a
 		}
 		for _, arch := range []string{"amd64", "arm64"} {
@@ -294,5 +296,122 @@ func TestMemoryUnrollVectorSubwordSplatFixture(t *testing.T) {
 		if a, b := readSlot(t, ctx, 16, slots.Slot(f.Args[ret.Extra])), readSlot(t, ref, 16, slots.Slot(f.Args[ret.Extra])); a != b {
 			t.Fatal("simd-memory-widen unrolled mismatch", tc, a, b)
 		}
+	}
+}
+
+func TestFoldProvenAddressBiasAndCountedUnrollParity(t *testing.T) {
+	fixtures := []struct {
+		name       string
+		path       string
+		wantUnroll uint32
+	}{
+		{"narrow-unaligned", "../../../benchmarks/native/memory-fixtures/narrow-unaligned.wasm", 1},
+		{"float64-unaligned", "../../../benchmarks/native/memory-fixtures/float64-unaligned.wasm", 1},
+		{"memory-load-store", "../../../benchmarks/embedded/fixtures/memory-load-store.wasm", 2},
+	}
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			raw, err := os.ReadFile(fx.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := decode.Decode(raw, decode.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := functionModule(t, d).Functions[0]
+			for _, arch := range []string{"amd64", "arm64"} {
+				c, err := CompileFunctionWithConfig(arch, f, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1})
+				if err != nil {
+					t.Fatalf("%s/%s: %v", fx.name, arch, err)
+				}
+				if c.UnrolledLoops < fx.wantUnroll {
+					t.Fatalf("%s/%s: expected at least %d unrolled loops, got %d", fx.name, arch, fx.wantUnroll, c.UnrolledLoops)
+				}
+			}
+			if !native.Available {
+				return
+			}
+			_, lease, ctx := configuredContext(t, f, Config{Unmetered: true, MemoryMinimumPages: 1})
+			_, refLease, ref := configuredContext(t, f, Config{Unmetered: true})
+			bindMemory(t, ctx, 65536, 65536)
+			bindMemory(t, ref, 65536, 65536)
+			for _, tc := range []struct{ seed, iters uint64 }{{0, 1}, {1, 2}, {7, 3}, {13, 4}, {29, 7}, {41, 8}, {53, 9}, {99, 17}, {305419896, 257}} {
+				for s := range f.Slots {
+					writeSlot(t, ctx, 16, slots.Slot(s), value.Value{})
+					writeSlot(t, ref, 16, slots.Slot(s), value.Value{})
+				}
+				writeSlot(t, ctx, 16, 0, value.Value{Lo: tc.seed})
+				writeSlot(t, ref, 16, 0, value.Value{Lo: tc.seed})
+				writeSlot(t, ctx, 16, 1, value.Value{Lo: tc.iters})
+				writeSlot(t, ref, 16, 1, value.Value{Lo: tc.iters})
+				st := native.State{Used: 16, Depth: 1}
+				gs, ge, err := ctx.Run(lease, 0, st)
+				ws, we, refErr := ref.Run(refLease, 0, st)
+				if err != nil || refErr != nil || ge != we || gs != ws {
+					t.Fatalf("%s %+v: got (%v,%+v,%v) want (%v,%+v,%v)", fx.name, tc, ge, gs, err, we, ws, refErr)
+				}
+				ret := f.Code[gs.Payload[0]]
+				if a, b := readSlot(t, ctx, 16, slots.Slot(f.Args[ret.Extra])), readSlot(t, ref, 16, slots.Slot(f.Args[ret.Extra])); a != b {
+					t.Fatalf("%s %+v: result mismatch got=%+v want=%+v", fx.name, tc, a, b)
+				}
+			}
+		})
+	}
+
+	// Verify foldProvenAddressBias and tempDeadAfterRegion edge cases (Return, Trap,
+	// Jump, non-dead read, and wrapping overflow rejection) across both arches.
+	fRet := &slots.Function{
+		Signature:  module.FuncType{Params: []wasm.ValueType{wasm.I32}, Results: []wasm.ValueType{wasm.I32}},
+		LocalCount: 1,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32, wasm.I32},
+		Args:       []slots.Slot{2},
+		Sources: []ir.Source{
+			{Wasm: module.Instr{Op: 0x41, Bits: 255}},
+			{Wasm: module.Instr{Op: 0x71}},
+			{Wasm: module.Instr{Op: 0x41, Bits: 3}},
+			{Wasm: module.Instr{Op: 0x6a}},
+			{Wasm: module.Instr{Op: 0x28, B: 0}},
+			{Wasm: module.Instr{Op: 0x0f}},
+		},
+		Code: []slots.Instruction{
+			{Op: 0x41, Source: 0, Dst: 1, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x71, Source: 1, Dst: 1, A: 0, B: 1, C: slots.NoSlot},
+			{Op: 0x41, Source: 2, Dst: 2, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: 0x6a, Source: 3, Dst: 1, A: 1, B: 2, C: slots.NoSlot},
+			{Op: 0x28, Source: 4, Dst: 2, A: 1, B: slots.NoSlot, C: slots.NoSlot},
+			{Op: slots.ControlBase + uint32(ir.Return), Source: 5, Dst: slots.NoSlot, A: slots.NoSlot, B: slots.NoSlot, C: slots.NoSlot, Extra: 0, Count: 1},
+		},
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		if _, err := CompileFunctionWithConfig(arch, fRet, DefaultLimits(), Config{Unmetered: true, MemoryMinimumPages: 1}); err != nil {
+			t.Fatalf("fRet/%s: %v", arch, err)
+		}
+	}
+	// Trap terminator marks temp dead; returning temp or reading temp on edge rejects.
+	eTrap := functionEmitter{f: &slots.Function{
+		LocalCount: 1,
+		Slots:      []wasm.ValueType{wasm.I32, wasm.I32},
+		Args:       []slots.Slot{1},
+		Sources:    []ir.Source{{}},
+		Code: []slots.Instruction{
+			{Op: slots.ControlBase + uint32(ir.Trap)},
+			{Op: slots.ControlBase + uint32(ir.Return), Extra: 0, Count: 1},
+			{Op: slots.ControlBase + uint32(ir.Jump), Extra: 0, Count: 1},
+			{Op: 0x6a, Dst: 0, A: 1, B: 0},
+		},
+		Edges: []slots.Edge{{PC: 3, Count: 0}},
+	}}
+	if !eTrap.tempDeadAfterRegion(1, 0) {
+		t.Fatal("expected Trap terminator to mark temp dead")
+	}
+	if eTrap.tempDeadAfterRegion(1, 1) {
+		t.Fatal("expected Return using temp to reject")
+	}
+	if eTrap.tempDeadAfterRegion(1, 2) {
+		t.Fatal("expected Jump edge reading temp to reject")
+	}
+	if eTrap.tempDeadAfterRegion(0, 0) {
+		t.Fatal("expected local slot (< LocalCount) to reject")
 	}
 }

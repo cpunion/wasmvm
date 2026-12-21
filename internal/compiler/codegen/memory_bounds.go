@@ -4,7 +4,9 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
+	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
@@ -56,10 +58,17 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 	if !e.unmetered || !e.usesMemory || e.memoryMinimum == 0 || e.memoryViews && !e.sharedDefaultMemory {
 		return nil
 	}
+	hasMem := false
 	for _, in := range e.f.Code {
-		if (isMemoryAccess(in.Op) || e.nativeThreads && isAtomicMemoryAccess(in.Op)) && (e.f.Slots[in.A] == wasm.I64 || e.f.SourceMemoryOffsetHigh(in.Source) != 0) {
-			return nil // Existing affine proofs are specifically modulo i32.
+		if isMemoryAccess(in.Op) || e.nativeThreads && isAtomicMemoryAccess(in.Op) {
+			hasMem = true
+			if e.f.Slots[in.A] == wasm.I64 || e.f.SourceMemoryOffsetHigh(in.Source) != 0 {
+				return nil // Existing affine proofs are specifically modulo i32.
+			}
 		}
+	}
+	if !hasMem {
+		return nil
 	}
 	starts := make([]bool, len(e.f.Code))
 	starts[0] = true
@@ -75,35 +84,50 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 		}
 	}
 	regions := map[int]memoryRegion{}
+	var boundsTab i32BoundsTable
+	var operandVals []memoryOperand
+	var operandGen []uint32
+	var operandEpoch uint32
 	for start := 0; start < len(e.f.Code); {
 		end := start
+		regionMem := false
 		for end < len(e.f.Code) && (plainOpcode(e.f.Code[end].Op) || e.isRegionAtomic(e.f.Code[end])) && (end == start || !starts[end]) {
+			op := e.f.Code[end].Op
+			if isMemoryAccess(op) || e.nativeThreads && isAtomicMemoryAccess(op) {
+				regionMem = true
+			}
 			end++
 		}
-		if end == start {
-			start++
+		if !regionMem {
+			if end == start {
+				start++
+			} else {
+				start = end
+			}
 			continue
 		}
-		values := map[slots.Slot]boundedValue{}
-		get := func(s slots.Slot) boundedValue {
-			if v, ok := values[s]; ok {
-				return v
-			}
-			return boundedValue{max: math.MaxUint32}
+		if boundsTab.gen == nil && len(e.f.Slots) != 0 {
+			boundsTab.vals = make([]boundedValue, len(e.f.Slots))
+			boundsTab.gen = make([]uint32, len(e.f.Slots))
 		}
-		proven := map[int]bool{}
+		boundsTab.reset()
+		var proven map[int]bool
 		var scales map[int]byte
 		var atomics map[int]provenAtomic
 		candidates := 0
+		hasAdd := false
 		for pc := start; pc < end; pc++ {
 			in := e.f.Code[pc]
 			src := e.f.SourceWasm(in.Source)
-			a := get(in.A)
+			a := boundsTab.get(in.A)
+			if in.Op == 0x6a {
+				hasAdd = true
+			}
 			if (e.a.arch == "amd64" || e.a.arch == "arm64") && (in.Op == 0x6c || in.Op == 0x74) && pc+1 < end &&
 				isMemoryAccess(e.f.Code[pc+1].Op) && e.f.Code[pc+1].A == in.Dst {
 				nextOp := e.f.Code[pc+1].Op
 				load, size := memoryAccess(nextOp)
-				b := get(in.B)
+				b := boundsTab.get(in.B)
 				if load && b.constant {
 					shift := b.max & 31
 					if in.Op == 0x6c {
@@ -128,6 +152,9 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 			if isMemoryAccess(in.Op) {
 				_, size := memoryAccess(in.Op)
 				if a.max+uint64(src.B)+uint64(size) <= e.memoryMinimum {
+					if proven == nil {
+						proven = map[int]bool{}
+					}
 					proven[pc] = true
 				} else {
 					candidates++
@@ -136,6 +163,9 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 				offset := uint64(src.B)
 				if a.max+offset+uint64(width) <= e.memoryMinimum &&
 					(width == 1 || a.constant && (a.max+offset)&(uint64(width)-1) == 0) {
+					if proven == nil {
+						proven = map[int]bool{}
+					}
 					proven[pc] = true
 					if atomics == nil {
 						atomics = map[int]provenAtomic{}
@@ -143,12 +173,15 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 					atomics[pc] = provenAtomic{constant: a.constant, address: a.max + offset}
 				}
 			}
-			updateI32Bounds(e.f, &e.f.Code[pc], values)
+			boundsTab.update(e.f, &e.f.Code[pc])
 		}
 		var guards map[int]memoryGuard
 		var addresses map[int]memoryAddress
 		var guarded uint32
 		if candidates >= 3 {
+			if proven == nil {
+				proven = map[int]bool{}
+			}
 			guards, addresses, guarded = e.memoryGuards(start, end, proven)
 		}
 		r := memoryRegion{end: end - 1, proven: proven, guards: guards, guarded: guarded, addresses: addresses, scales: scales, atomics: atomics}
@@ -168,10 +201,19 @@ func (e *functionEmitter) memoryRegions() map[int]memoryRegion {
 			}
 			if len(r.guards) != 0 {
 				r.elided = e.deadAddressTemps(start, end, r)
+			} else if hasAdd && len(r.proven) != 0 {
+				e.foldProvenAddressBias(start, end, &r, &boundsTab)
 			}
 			r.unroll = e.memoryUnroll(start, r)
 		}
-		r.operands = e.memoryOperandFacts(start, end, r)
+		if len(r.proven) != 0 {
+			if operandGen == nil && len(e.f.Slots) != 0 {
+				operandVals = make([]memoryOperand, len(e.f.Slots))
+				operandGen = make([]uint32, len(e.f.Slots))
+			}
+			operandEpoch++
+			r.operands = e.memoryOperandFactsScratch(start, end, r, operandVals, operandGen, operandEpoch)
+		}
 		if len(proven) != 0 || r.loop != nil {
 			regions[start] = r
 		}
@@ -418,29 +460,58 @@ func (e *functionEmitter) combineDeadImmediate(pc int) (int, bool) {
 	return p.end, true
 }
 
-// Both memory proofs and guarded heap-cache hints use the same i32 transfer.
-// The caller owns CFG/helper boundaries. Pass the existing instruction by
-// address rather than creating an aggregate argument for each compiler step.
-func updateI32Bounds(f *slots.Function, in *slots.Instruction, values map[slots.Slot]boundedValue) {
+type i32BoundsTable struct {
+	vals  []boundedValue
+	gen   []uint32
+	epoch uint32
+}
+
+func (t *i32BoundsTable) reset() {
+	t.epoch++
+}
+
+func (t *i32BoundsTable) get(s slots.Slot) boundedValue {
+	if int(s) < len(t.gen) && t.gen[s] == t.epoch {
+		return t.vals[s]
+	}
+	return boundedValue{max: math.MaxUint32}
+}
+
+func (t *i32BoundsTable) lookup(s slots.Slot) (boundedValue, bool) {
+	if int(s) < len(t.gen) && t.gen[s] == t.epoch {
+		return t.vals[s], true
+	}
+	return boundedValue{max: math.MaxUint32}, false
+}
+
+func (t *i32BoundsTable) set(s slots.Slot, v boundedValue) {
+	if int(s) < len(t.gen) {
+		t.gen[s] = t.epoch
+		t.vals[s] = v
+	}
+}
+
+func (t *i32BoundsTable) update(f *slots.Function, in *slots.Instruction) {
 	src := f.SourceWasm(in.Source)
-	a, ok := values[in.A]
-	if !ok {
-		a = boundedValue{max: math.MaxUint32}
+	var v boundedValue
+	if in.Op == 0x20 {
+		v = t.get(slots.Slot(src.A))
+	} else {
+		v = evalI32Bounds(in.Op, src, t.get(in.A), t.get(in.B))
 	}
-	b, ok := values[in.B]
-	if !ok {
-		b = boundedValue{max: math.MaxUint32}
+	if in.Op == 0x21 || in.Op == 0x22 {
+		t.set(slots.Slot(src.A), v)
 	}
+	if in.Dst != slots.NoSlot {
+		t.set(in.Dst, v)
+	}
+}
+
+func evalI32Bounds(op uint32, src module.Instr, a, b boundedValue) boundedValue {
 	v := boundedValue{max: math.MaxUint32}
-	switch in.Op {
-	case 0x20:
-		v, ok = values[slots.Slot(src.A)]
-		if !ok {
-			v = boundedValue{max: math.MaxUint32}
-		}
+	switch op {
 	case 0x21, 0x22:
 		v = a
-		values[slots.Slot(src.A)] = v
 	case 0x41:
 		v = boundedValue{uint64(uint32(src.Bits)), true}
 	case 0x6a:
@@ -475,7 +546,209 @@ func updateI32Bounds(f *slots.Function, in *slots.Instruction, values map[slots.
 	case 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f:
 		v.max = 1
 	}
+	return v
+}
+
+// Both memory proofs and guarded heap-cache hints use the same i32 transfer.
+// The caller owns CFG/helper boundaries. Pass the existing instruction by
+// address rather than creating an aggregate argument for each compiler step.
+func updateI32Bounds(f *slots.Function, in *slots.Instruction, values map[slots.Slot]boundedValue) {
+	src := f.SourceWasm(in.Source)
+	var v boundedValue
+	if in.Op == 0x20 {
+		var ok bool
+		if v, ok = values[slots.Slot(src.A)]; !ok {
+			v = boundedValue{max: math.MaxUint32}
+		}
+	} else {
+		a, ok := values[in.A]
+		if !ok {
+			a = boundedValue{max: math.MaxUint32}
+		}
+		b, ok := values[in.B]
+		if !ok {
+			b = boundedValue{max: math.MaxUint32}
+		}
+		v = evalI32Bounds(in.Op, src, a, b)
+	}
+	if in.Op == 0x21 || in.Op == 0x22 {
+		values[slots.Slot(src.A)] = v
+	}
 	if in.Dst != slots.NoSlot {
 		values[in.Dst] = v
 	}
+}
+
+// foldProvenAddressBias folds proven non-wrapping i32 constant biases
+// (addr = base + imm, 1 <= imm < 4096) into the immediate offset of proven
+// memory accesses when the biased temporary is never observed elsewhere.
+// On ARM64 this moves constant offsets onto add x9, x16, #imm (CSE'd across
+// accesses by peepholeARM64); on AMD64 it folds directly into SIB displacement.
+func (e *functionEmitter) foldProvenAddressBias(start, end int, r *memoryRegion, boundsTab *i32BoundsTable) {
+	if len(r.proven) == 0 || (e.a.arch != "arm64" && e.a.arch != "amd64") {
+		return
+	}
+	boundsTab.reset()
+	for pc := start; pc < end; pc++ {
+		in := e.f.Code[pc]
+		if in.Op == 0x6a && pc > start && in.Dst != slots.NoSlot && in.Dst >= slots.Slot(e.f.LocalCount) && !r.elided[pc] {
+			prev := e.f.Code[pc-1]
+			if prev.Op == 0x41 && prev.Dst == in.B && in.A != in.B && prev.Dst >= slots.Slot(e.f.LocalCount) && !r.elided[pc-1] {
+				imm := uint64(uint32(e.f.SourceBits(prev.Source)))
+				a, hasA := boundsTab.lookup(in.A)
+				if hasA && imm >= 1 && imm < 4096 && a.max+imm <= math.MaxUint32 {
+					baseSlot, dst := in.A, in.Dst
+					var memUses []int
+					valid := true
+					dstOverwritten := false
+					baseOverwritten := false
+					for k := pc + 1; k < end; k++ {
+						if r.elided[k] {
+							continue
+						}
+						other := e.f.Code[k]
+						local := slots.Slot(e.f.SourceA(other.Source))
+						rd, wr := scalarSlotUse(other, local, dst)
+						if rd {
+							if baseOverwritten || !isMemoryAccess(other.Op) || !r.proven[k] ||
+								other.A != dst || other.B == dst || other.C == dst ||
+								(nativeVectorMemoryOpcode(other.Op) && !vectorDirectMemory(other.Op)) ||
+								e.f.SourceMemoryOffset(other.Source)+imm >= 4096 {
+								valid = false
+								break
+							}
+							if _, already := r.addresses[k]; already {
+								valid = false
+								break
+							}
+							memUses = append(memUses, k)
+						}
+						if wr {
+							dstOverwritten = true
+							break
+						}
+						if baseSlot != dst {
+							if _, bwr := scalarSlotUse(other, local, baseSlot); bwr {
+								baseOverwritten = true
+							}
+						}
+					}
+					if valid && len(memUses) != 0 && (dstOverwritten || e.tempDeadAfterRegion(dst, end)) {
+						// Check whether the constant temp slot prev.Dst is also dead.
+						constDead := prev.Dst == dst
+						if !constDead {
+							for k := pc + 1; k < end; k++ {
+								if r.elided[k] {
+									continue
+								}
+								other := e.f.Code[k]
+								rd, wr := scalarSlotUse(other, slots.Slot(e.f.SourceA(other.Source)), prev.Dst)
+								if rd {
+									break
+								}
+								if wr {
+									constDead = true
+									break
+								}
+							}
+							if !constDead {
+								constDead = e.tempDeadAfterRegion(prev.Dst, end)
+							}
+						}
+						if r.elided == nil {
+							r.elided = map[int]bool{}
+						}
+						if r.addresses == nil {
+							r.addresses = map[int]memoryAddress{}
+						}
+						r.elided[pc] = true
+						if constDead {
+							r.elided[pc-1] = true
+						}
+						for _, k := range memUses {
+							r.addresses[k] = memoryAddress{
+								local:  baseSlot,
+								offset: e.f.SourceMemoryOffset(e.f.Code[k].Source) + imm,
+							}
+						}
+						// pc was elided; do not overwrite values[dst] with the biased bound.
+						continue
+					}
+				}
+			}
+		}
+		boundsTab.update(e.f, &e.f.Code[pc])
+	}
+}
+
+// tempDeadAfterRegion conservatively proves that a temporary slot (>= LocalCount)
+// is never read before being overwritten or returning along every outgoing CFG
+// edge from a region ending at end.
+func (e *functionEmitter) tempDeadAfterRegion(slot slots.Slot, end int) bool {
+	if slot < slots.Slot(e.f.LocalCount) || end >= len(e.f.Code) {
+		return false
+	}
+	in := e.f.Code[end]
+	if in.Op < slots.ControlBase {
+		return false
+	}
+	kind := ir.TermKind(in.Op - slots.ControlBase)
+	if kind == ir.Return {
+		for _, a := range e.f.Args[in.Extra : in.Extra+in.Count] {
+			if a == slot {
+				return false
+			}
+		}
+		return true
+	}
+	if kind == ir.Trap {
+		return true
+	}
+	if kind != ir.If && kind != ir.Jump {
+		return false
+	}
+	if kind == ir.If && in.A == slot {
+		return false
+	}
+	for i := uint32(0); i < in.Count; i++ {
+		edge := e.f.Edges[in.Extra+i]
+		if edge.Count != 0 {
+			return false
+		}
+		dead := false
+		for k := int(edge.PC); k < len(e.f.Code) && k < int(edge.PC)+16; k++ {
+			op := e.f.Code[k]
+			if op.Op >= slots.ControlBase {
+				tk := ir.TermKind(op.Op - slots.ControlBase)
+				if tk == ir.Return {
+					used := false
+					for _, a := range e.f.Args[op.Extra : op.Extra+op.Count] {
+						if a == slot {
+							used = true
+							break
+						}
+					}
+					dead = !used
+				} else if tk == ir.Trap {
+					dead = true
+				}
+				break
+			}
+			if !plainOpcode(op.Op) {
+				break
+			}
+			rd, wr := scalarSlotUse(op, slots.Slot(e.f.SourceA(op.Source)), slot)
+			if rd {
+				break
+			}
+			if wr {
+				dead = true
+				break
+			}
+		}
+		if !dead {
+			return false
+		}
+	}
+	return true
 }
