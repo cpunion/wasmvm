@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
@@ -100,27 +101,53 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 	// SSA IR graphs, and temporary slot maps are released before native codegen.
 	enableOpt := e.config.Backend == "native" && !opt.ModuleHasStackSwitchingWithFeatures(def, e.config.Features)
 	var (
-		modInfo       opt.ModuleInfo
-		optLimits     opt.Limits
-		inlinePlan    *opt.InlinePlan
-		lazyLower     *lower.FunctionLowerer
-		calleeCache   map[uint32]*ir.Function
-		calleeSlots   []uint32
-		calleeRem     []int
-		inlineBudget  uint64
-		optChangedSet []bool
+		modInfo         opt.ModuleInfo
+		optLimits       opt.Limits
+		inlinePlan      *opt.InlinePlan
+		lazyLower       *lower.FunctionLowerer
+		calleeCache     map[uint32]*ir.Function
+		calleeSlots     []uint32
+		calleeRem       []int
+		inlineBudget    uint64
+		optChangedSet   []bool
+		enableDirectIR  bool
+		directPreClosed []bool
+		directCheckCfg  codegen.Config
+		directIRs       []nativeexec.DirectIRInput
 	)
 	if enableOpt {
 		optLimits = opt.DefaultLimits()
 		inlineBudget = optLimits.MaxInlineNodes
+		var tables, memories uint32
+		var shared []bool
+		var pageSizes []uint64
+		var memory0Index64 bool
 		for _, im := range def.Imports {
 			switch im.Kind {
 			case 0:
 				modInfo.ImportedFunctions++
+			case 1:
+				tables++
+			case 2:
+				shared = append(shared, im.Memory.Shared)
+				pageSizes = append(pageSizes, im.Memory.PageBytes())
+				memories++
+				if memories == 1 {
+					memory0Index64 = im.Memory.Index64
+				}
 			case 3:
 				modInfo.ImportedGlobals++
 				modInfo.Globals = append(modInfo.Globals, im.Global)
 			}
+		}
+		for _, mem := range def.Memories {
+			shared = append(shared, mem.Shared)
+			pageSizes = append(pageSizes, mem.PageBytes())
+		}
+		tables += uint32(len(def.Tables))
+		memories += uint32(len(def.Memories))
+		if len(def.Memories) != 0 && memories == uint32(len(def.Memories)) {
+			memory0Index64 = def.Memories[0].Index64
 		}
 		for _, g := range def.Globals {
 			modInfo.Globals = append(modInfo.Globals, g.Type)
@@ -129,6 +156,52 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 		calleeSlots = make([]uint32, len(def.Functions))
 		calleeRem = append([]int(nil), inlinePlan.CallerCount...)
 		optChangedSet = make([]bool, len(def.Functions))
+		if (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") && !memory0Index64 && len(def.Functions) != 0 &&
+			memories <= 1 && (len(shared) == 0 || !shared[0]) && (len(pageSizes) == 0 || pageSizes[0] == 65536) {
+			if pc, any := opt.PrecheckDirectIRModule(runtime.GOARCH, def, modInfo.ImportedFunctions, e.config.Features, v.TypeLabels(), modInfo.Globals); any {
+				enableDirectIR = true
+				directPreClosed = pc
+				directCheckCfg = codegen.Config{
+					Unmetered:        true,
+					StickyCancel:     true,
+					FunctionCount:    modInfo.ImportedFunctions + uint32(len(def.Functions)),
+					ScalarImports:    modInfo.ImportedFunctions,
+					TableCount:       tables,
+					MemoryCount:      memories,
+					SharedMemories:   shared,
+					MemoryPageSizes:  pageSizes,
+					Globals:          modInfo.Globals,
+					LinkedTypeLabels: v.TypeLabels(),
+				}
+				directIRs = make([]nativeexec.DirectIRInput, len(def.Functions))
+			}
+		}
+	}
+	var staticTable0 []int32
+	var staticFuncTypeKeys, staticTypeKeys []uint32
+	if enableDirectIR {
+		staticTable0 = opt.StaticTable0(def, e.config.Features)
+		if len(staticTable0) != 0 {
+			staticTypeKeys = v.TypeLabels()
+			staticFuncTypeKeys = make([]uint32, 0, int(modInfo.ImportedFunctions)+len(def.Functions))
+			for _, im := range def.Imports {
+				if im.Kind == 0 && int(im.Type) < len(staticTypeKeys) {
+					staticFuncTypeKeys = append(staticFuncTypeKeys, staticTypeKeys[im.Type])
+				}
+			}
+			for _, fnDef := range def.Functions {
+				staticFuncTypeKeys = append(staticFuncTypeKeys, staticTypeKeys[fnDef.Type])
+			}
+			for _, fnIdx := range staticTable0 {
+				if fnIdx >= int32(modInfo.ImportedFunctions) {
+					defIdx := uint32(fnIdx) - modInfo.ImportedFunctions
+					if int(defIdx) < len(def.Functions) && def.Functions[defIdx].InstrCount() <= 48 {
+						inlinePlan.Candidate[defIdx] = true
+						calleeRem[defIdx]++
+					}
+				}
+			}
+		}
 	}
 	getCallee := func(defIdx uint32) (*ir.Function, uint32, bool, uint32, uint32, bool) {
 		if !enableOpt || inlinePlan == nil || int(defIdx) >= len(def.Functions) || !inlinePlan.Candidate[defIdx] {
@@ -181,7 +254,87 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 		if enableOpt {
 			calleeSlots[index] = uint32(len(fn.Slots))
 			trivial := len(f.Blocks) == 1 && len(f.Blocks[0].Ops) <= 2 && !inlinePlan.HasInlineableCall[index]
-			if !trivial {
+			directEligible := false
+			if enableDirectIR && directPreClosed[index] {
+				directEligible, _, _ = codegen.CanCompileDirectIRLocal(runtime.GOARCH, f, directCheckCfg)
+			}
+			if directEligible {
+				// Direct Typed-IR hot-path: bypass OptFunctions & InlineFunctions
+				// slots.Function materialization completely!
+				var directIR *ir.Function
+				var inlFrames, inlSlots uint32
+				keepCached := inlinePlan.Candidate[index] && calleeRem[index] > 0
+				if trivial {
+					if cached, ok := calleeCache[uint32(index)]; ok {
+						directIR = opt.CloneFunction(cached)
+					} else {
+						directIR = f
+						if keepCached {
+							if calleeCache == nil {
+								calleeCache = make(map[uint32]*ir.Function)
+							}
+							calleeCache[uint32(index)] = opt.CloneFunction(f)
+							optChangedSet[index] = false
+						}
+					}
+				} else {
+					var baseIR *ir.Function
+					if cached, ok := calleeCache[uint32(index)]; ok {
+						baseIR = cached
+					} else {
+						baseIR = f
+						if keepCached {
+							if calleeCache == nil {
+								calleeCache = make(map[uint32]*ir.Function)
+							}
+							optChanged := opt.OptimizeIntra(baseIR, modInfo, optLimits)
+							calleeCache[uint32(index)] = baseIR
+							optChangedSet[index] = optChanged
+						}
+					}
+					if keepCached {
+						directIR = opt.CloneFunction(baseIR)
+					} else {
+						directIR = baseIR
+					}
+					hasInlCall := inlinePlan.HasInlineableCall[index]
+					if len(staticTable0) != 0 && opt.DevirtualizeStaticTable0(directIR, staticTable0, staticFuncTypeKeys, staticTypeKeys) {
+						hasInlCall = true
+					}
+					if hasInlCall && inlineBudget > 0 {
+						cand := opt.CloneFunction(directIR)
+						inlChanged, frames, slotsUsed := opt.InlineFunction(cand, modInfo, getCallee, optLimits)
+						if inlChanged {
+							if okAfter, _, _ := codegen.CanCompileDirectIRLocal(runtime.GOARCH, cand, directCheckCfg); okAfter {
+								opsCost := uint64(len(cand.Values))
+								for bi := range cand.Blocks {
+									opsCost += uint64(len(cand.Blocks[bi].Ops))
+								}
+								if opsCost <= inlineBudget {
+									inlineBudget -= opsCost
+									directIR = cand
+									inlFrames, inlSlots = frames, slotsUsed
+								}
+							}
+						}
+					}
+					opt.OptimizeDirectIR(directIR, modInfo, optLimits)
+				}
+				opt.TrimDirectIRSources(directIR)
+				directIRs[index] = nativeexec.DirectIRInput{
+					IR:           directIR,
+					InlineFrames: inlFrames,
+					InlineSlots:  inlSlots,
+				}
+				for _, calleeIdx := range inlinePlan.CalleesOf[index] {
+					if calleeRem[calleeIdx] > 0 {
+						calleeRem[calleeIdx]--
+						if calleeRem[calleeIdx] == 0 {
+							delete(calleeCache, calleeIdx)
+						}
+					}
+				}
+			} else if !trivial {
 				var optIR *ir.Function
 				optChanged := false
 				if cached, ok := calleeCache[uint32(index)]; ok {
@@ -289,7 +442,8 @@ func (e *Engine) Compile(ctx context.Context, input []byte) (*CompiledModule, er
 	code := stream.Finish(irMod)
 	out := &CompiledModule{engine: e, code: code}
 	if e.config.Backend == "native" {
-		out.native, err = nativeexec.Compile(ctx, code, e.config.Native)
+		out.native, err = nativeexec.CompileWithIR(ctx, code, directIRs, e.config.Native)
+		directIRs = nil
 		if err != nil {
 			return nil, err
 		}

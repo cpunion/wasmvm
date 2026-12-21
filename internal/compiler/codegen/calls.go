@@ -208,7 +208,10 @@ func LinkCallsChunks(arch string, chunks [][]byte, chunkShift uint, totalLen uin
 		pos := uint64(r.Offset)
 		switch arch {
 		case "amd64":
-			if pos+5 > totalLen || chunkByte(chunks, chunkShift, pos) != 0xe9 {
+			if pos+5 > totalLen {
+				return wasm.ErrInvalid
+			}
+			if op := chunkByte(chunks, chunkShift, pos); op != 0xe9 && op != 0xe8 {
 				return wasm.ErrInvalid
 			}
 			delta := int64(target) - int64(pos) - 5
@@ -255,7 +258,7 @@ func LinkCalls(arch string, code []byte, relocations []CallRelocation, targets m
 		pos := uint64(r.Offset)
 		switch arch {
 		case "amd64":
-			if pos+5 > uint64(len(code)) || code[pos] != 0xe9 {
+			if pos+5 > uint64(len(code)) || (code[pos] != 0xe9 && code[pos] != 0xe8) {
 				return wasm.ErrInvalid
 			}
 			delta := int64(target) - int64(pos) - 5

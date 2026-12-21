@@ -75,6 +75,7 @@ func (c *Context) RunOwnedEntry(l *Lease, entry uint32, state *State, integerOnl
 	}
 	r.Used, r.Depth, r.Function, r.Continuation = state.Used, state.Depth, state.Function, state.Continuation
 	r.Fuel, r.Budget = state.Fuel, state.Budget
+	r.ResultLo, r.ResultHi = state.ResultLo, state.ResultHi
 	r.Payload[1], r.Payload[2], r.Payload[3] = state.Payload[1], state.Payload[2], state.Payload[3]
 	intOnly := l.code.integerOnly || integerOnly
 	var status Exit

@@ -808,6 +808,11 @@ func TestOptimizeCore2Corpus(t *testing.T) {
 				if err := ir.Verify(c, 10<<20); err != nil {
 					t.Fatalf("%s func %d post-OptimizeIntra ir.Verify failed: %v", cmd.Filename, i, err)
 				}
+				d := CloneFunction(f)
+				OptimizeDirectIR(d, info, limits)
+				if err := ir.Verify(d, 10<<20); err != nil {
+					t.Fatalf("%s func %d post-OptimizeDirectIR ir.Verify failed: %v", cmd.Filename, i, err)
+				}
 				if plan.HasInlineableCall[i] {
 					ch, _, _ := InlineFunction(c, info, func(defIdx uint32) (*ir.Function, uint32, bool, uint32, uint32, bool) {
 						if !plan.Candidate[defIdx] {

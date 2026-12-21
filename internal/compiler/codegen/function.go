@@ -81,6 +81,15 @@ type CompiledFunction struct {
 	HasFastLeaf                   bool
 	FastLeafRelocations           []CallRelocation
 	FastDispatchRelocations       []uint32
+	DirectIR                      bool
+	DirectCallEntry               uint32
+	HasDirectCall                 bool
+	DirectIRHasCalls              bool
+	DirectIRHasLeafCalls          bool
+	DirectIRLeafInlineSlots       uint32
+	DirectIRStackBytes            uint32
+	DirectCallRelocations         []CallRelocation
+	DirectDispatchRelocations     []uint32
 	TrapSites                     []nativeabi.TrapSite
 }
 
@@ -202,6 +211,36 @@ type Config struct {
 	// CalleeSavedCalls preserves x19..x25 and v8..v15 across ARM64 unmetered
 	// linked calls, unwinding saved registers to parent arena frames on cold exits.
 	CalleeSavedCalls bool
+	// DirectIRCallees maps defined function indices to Direct-IR-closed callees
+	// callable directly via DirectCallEntry without CallRecord/arena frame setup.
+	DirectIRCallees map[uint32]DirectIRCalleeInfo
+	// DirectIRIndirectSigs marks module type indices whose valid targets on
+	// table 0 are strictly Direct-IR-closed functions of this module.
+	DirectIRIndirectSigs []bool
+	// DirectIRIndirectAllLeaf marks DirectIRIndirectSigs entries where every
+	// matching defined target is a leaf (no calls or tail calls).
+	DirectIRIndirectAllLeaf []bool
+	// DirectIRNoTailCalls certifies that no Direct-IR-closed function in the
+	// module uses tail calls, so callers can restore callUsed with a constant sub.
+	DirectIRNoTailCalls bool
+	// DirectIRContiguousFuncIDs certifies that RuntimeData[first+delta] ==
+	// RuntimeData[first] + delta for every defined function of the instance.
+	DirectIRContiguousFuncIDs bool
+	// DirectIRLeafQuotaPrechecked certifies that selectUnmeteredEntry enforces
+	// depth+1 <= maxFrames and used+selfSlots+DirectIRLeafInlineSlots <= maxSlots
+	// before entering this function, allowing leaf calls to omit per-call checks.
+	DirectIRLeafQuotaPrechecked bool
+	// DirectIRLeafPrecheck marks defined function rows eligible for
+	// DirectIRLeafQuotaPrechecked (top-level only, never called internally).
+	DirectIRLeafPrecheck []bool
+	// SharedDirectDispatch emits forward relocations for the shared Direct-IR
+	// indirect dispatch table.
+	SharedDirectDispatch bool
+	// DirectIRReturnPC / DirectIRReturnSlots / DirectIRCanonicalSlots supply
+	// canonical return marshalling and logical slot accounting for Direct-IR.
+	DirectIRReturnPC       uint32
+	DirectIRReturnSlots    []slots.Slot
+	DirectIRCanonicalSlots uint32
 }
 
 const (

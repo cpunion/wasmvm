@@ -218,12 +218,16 @@ func TestOptDifferentialExceptionsTailCallsAndQuotas(t *testing.T) {
 	defer sNat.Close()
 	defer mNat.Close()
 
-	// Verify Engine.Compile actually ran SSA opt and SSA inlining on def 0 ("compute").
-	if len(mNat.code.OptFunctions) == 0 || mNat.code.OptFunctions[0] == nil {
-		t.Fatal("expected OptFunctions[0] to be populated by Engine.Compile")
+	// Verify Engine.Compile routed pure scalar def 0 ("compute") onto Direct
+	// Typed-IR (bypassing slots OptFunctions/InlineFunctions) while keeping EH
+	// and host-calling functions (def 1, 2, 5) on the canonical slots path.
+	if !mNat.native.DirectIRPublished(0) {
+		t.Fatal("expected def 0 (compute) to publish on Direct Typed-IR hot path")
 	}
-	if len(mNat.code.InlineFunctions) == 0 || mNat.code.InlineFunctions[0].Code == nil {
-		t.Fatal("expected InlineFunctions[0] to be populated by Engine.Compile")
+	for _, slotsIdx := range []int{1, 2, 4, 5} {
+		if mNat.native.DirectIRPublished(slotsIdx) {
+			t.Fatalf("expected def %d (EH/throw/host-call) to stay on slots path, not Direct-IR", slotsIdx)
+		}
 	}
 
 	for _, tc := range []struct {

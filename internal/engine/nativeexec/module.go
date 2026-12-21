@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/internal/core/module"
 	"github.com/cpunion/wasmvm/internal/engine/state"
@@ -20,25 +21,35 @@ import (
 	"github.com/cpunion/wasmvm/pkg/wasm"
 )
 
+// DirectIRInput passes an optimized, verified SSA ir.Function into nativeexec
+// for Direct Typed-IR -> Native compilation, bypassing slots.Function lowering.
+type DirectIRInput struct {
+	IR           *ir.Function
+	InlineFrames uint32
+	InlineSlots  uint32
+}
+
 type Module struct {
-	code            *native.Code
-	shared          *sharedState
-	entries         []functionEntries
-	first           uint32
-	linked          bool
-	maxInlineSlots  uint32
-	maxInlineFrames uint32
+	code                *native.Code
+	shared              *sharedState
+	entries             []functionEntries
+	first               uint32
+	linked              bool
+	maxInlineSlots      uint32
+	maxInlineFrames     uint32
+	maxDirectStackBytes uint32
 }
 
 type Lease struct {
-	code            *native.Lease
-	shared          *sharedState
-	entries         []functionEntries
-	first           uint32
-	linked          bool
-	maxInlineSlots  uint32
-	maxInlineFrames uint32
-	closed          atomic.Bool
+	code                *native.Lease
+	shared              *sharedState
+	entries             []functionEntries
+	first               uint32
+	linked              bool
+	maxInlineSlots      uint32
+	maxInlineFrames     uint32
+	maxDirectStackBytes uint32
+	closed              atomic.Bool
 }
 
 type functionEntries struct {
@@ -50,6 +61,8 @@ type functionEntries struct {
 	inlineSlots, inlineFrames uint32
 	requiredSlots             uint32
 	hasExpansion              bool
+	directIR                  bool
+	directIRHasCalls          bool
 	directRuntimeData         bool
 	usesRuntimeData           bool
 	globals                   []uint32
@@ -185,11 +198,27 @@ func (m *Module) InlinePublished(index int) (inlineFrames, requiredSlots uint32,
 	return e.inlineFrames, e.requiredSlots, true
 }
 
+// DirectIRPublished reports whether function index was compiled directly from
+// typed SSA IR, bypassing slots.Function lowering on the unmetered hot path.
+func (m *Module) DirectIRPublished(index int) bool {
+	if m == nil || index < 0 || index >= len(m.entries) {
+		return false
+	}
+	return m.entries[index].directIR
+}
+
 // Compile prepares the unmetered execution tier in a single pass within the
 // aggregate code-byte budget; metered Tier 1 and tight-quota unexpanded bodies
 // compile lazily within the remaining budget when first needed.
 // Publication is atomic: no executable allocation survives a failed compile.
 func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Module, error) {
+	return CompileWithIR(ctx, m, nil, limits)
+}
+
+// CompileWithIR compiles m with optional Direct Typed-IR inputs for eligible
+// unmetered functions while preserving canonical slots bodies for interpreter,
+// metered Tier 1, and tight-quota fallbacks.
+func CompileWithIR(ctx context.Context, m *slots.Module, directIRs []DirectIRInput, limits codegen.Limits) (*Module, error) {
 	if !native.Available {
 		return nil, wasm.ErrUnsupported
 	}
@@ -200,26 +229,33 @@ func Compile(ctx context.Context, m *slots.Module, limits codegen.Limits) (*Modu
 			break
 		}
 	}
-	compiled, err := compileModuleOptions(ctx, m, limits, true, hasSSAInline, true)
-	if errors.Is(err, wasm.ErrLimit) && hasSSAInline {
-		// SSA inlining is an optimization. Retry linked compilation without
-		// SSA-inlined bodies before shedding leaf expansion or linking.
-		compiled, err = compileModuleOptions(ctx, m, limits, true, false, true)
+	hasDirectIR := false
+	for i := range directIRs {
+		if directIRs[i].IR != nil {
+			hasDirectIR = true
+			break
+		}
+	}
+	compiled, err := compileModuleOptions(ctx, m, directIRs, limits, true, hasSSAInline, true)
+	if errors.Is(err, wasm.ErrLimit) && (hasSSAInline || hasDirectIR) {
+		// Direct-IR and SSA inlining are optimizations. Retry linked compilation
+		// on canonical slots bodies before shedding leaf expansion or linking.
+		compiled, err = compileModuleOptions(ctx, m, nil, limits, true, false, true)
 	}
 	if errors.Is(err, wasm.ErrLimit) {
 		// Leaf/FastLeaf expansion is optional under tight code budgets.
-		compiled, err = compileModuleOptions(ctx, m, limits, true, false, false)
+		compiled, err = compileModuleOptions(ctx, m, nil, limits, true, false, false)
 	}
 	if errors.Is(err, wasm.ErrLimit) {
 		// Linking is an optimization. A module that fits the complete ordinary
 		// tier must still compile when its linked metadata exceeds the budget.
-		return compileModuleOptions(ctx, m, limits, false, false, false)
+		return compileModuleOptions(ctx, m, nil, limits, false, false, false)
 	}
 	return compiled, err
 }
 
 func compileModule(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink, allowSSAInline bool) (*Module, error) {
-	return compileModuleOptions(ctx, m, limits, allowLink, allowSSAInline, true)
+	return compileModuleOptions(ctx, m, nil, limits, allowLink, allowSSAInline, true)
 }
 
 const (
@@ -263,7 +299,7 @@ func (b *chunkBuffer) release() {
 	b.total = 0
 }
 
-func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.Limits, allowLink, allowSSAInline, allowExpand bool) (*Module, error) {
+func compileModuleOptions(ctx context.Context, m *slots.Module, directIRs []DirectIRInput, limits codegen.Limits, allowLink, allowSSAInline, allowExpand bool) (*Module, error) {
 	out := &Module{}
 	var codeBuf chunkBuffer
 	entries := make([]uint32, 0, len(m.Functions))
@@ -537,16 +573,58 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 	if config.LinkedCallees != nil {
 		config.LinkedSignatures, config.LinkedTypeLabels = linkedSignatures, keys
 	}
+	// Compute closed Direct Typed-IR hot-path eligibility before Tier 0 so
+	// eligible functions compile straight from *ir.Function -> native machine code.
+	var directActive []*ir.Function
+	var directIRCallees map[uint32]codegen.DirectIRCalleeInfo
+	var directIRIndirectSigs []bool
+	var directRelocations []codegen.CallRelocation
+	var directDispatchSites []uint32
+	var directTargets map[uint32]uint32
+	if len(directIRs) == len(m.Functions) && !memory0Index64 {
+		var directIRIndirectAllLeaf []bool
+		var directIRNoTailCalls bool
+		var directIRLeafPrecheck []bool
+		directActive, directIRCallees, directIRIndirectSigs, directIRIndirectAllLeaf, directIRNoTailCalls, directIRLeafPrecheck = computeDirectIRClosure(
+			runtime.GOARCH, m, definition, directIRs, config, importedFunctions, tables, linkedSignatures, keys, allowLink, allowExpand,
+		)
+		// Immediately release any IR graphs not selected by module closure so
+		// parallel codegen never retains discarded IR in heap memory.
+		for i := range directIRs {
+			if directActive == nil || directActive[i] == nil {
+				directIRs[i].IR = nil
+			}
+		}
+		if len(directIRCallees) != 0 {
+			config.DirectIRCallees = directIRCallees
+			config.DirectIRIndirectSigs = directIRIndirectSigs
+			config.DirectIRIndirectAllLeaf = directIRIndirectAllLeaf
+			config.DirectIRNoTailCalls = directIRNoTailCalls
+			config.DirectIRContiguousFuncIDs = true
+			config.DirectIRLeafPrecheck = directIRLeafPrecheck
+			config.SharedDirectDispatch = len(directIRIndirectSigs) != 0
+			directTargets = make(map[uint32]uint32, len(directIRCallees))
+		}
+	}
+
 	// Precompute FastLeaf targets before Tier 0 so callers emit direct and
 	// indirect fast-leaf calls in the single Tier 0 compilation pass.
 	if allowExpand && config.EmitFastLeaf {
 		for i, f := range tier0Funcs {
-			if codegen.CanFastLeaf(runtime.GOARCH, f, config) {
+			fnIdx := importedFunctions + uint32(i)
+			isFast := false
+			if directActive != nil && directActive[i] != nil {
+				if info, ok := directIRCallees[fnIdx]; ok && info.IsLeaf && codegen.DirectIRFastLeafCompatible(runtime.GOARCH, info.Signature) {
+					isFast = true
+				}
+			} else if codegen.CanFastLeaf(runtime.GOARCH, f, config) {
+				isFast = true
+			}
+			if isFast {
 				if fastLeafActual == nil {
 					fastLeafActual = make(map[uint32]bool)
 					fastLeafCallees = make(map[uint32]*slots.Function)
 				}
-				fnIdx := importedFunctions + uint32(i)
 				fastLeafActual[fnIdx] = true
 				fastLeafCallees[fnIdx] = f
 				maxFastLeafSlots = max(maxFastLeafSlots, uint32(len(f.Slots)))
@@ -567,6 +645,17 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 		}
 	}
 
+	// Precompute integer-only classification before per-function IR graphs are released.
+	var integerOnly bool
+	var perFunc []bool
+	if len(m.Functions) != 0 {
+		var err error
+		integerOnly, perFunc, err = integerFunctionsWithIR(ctx, m, directIRs, importedFunctions, out.linked)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	workerCount := min(4, runtime.GOMAXPROCS(0), len(m.Functions))
 	compilers := make([]*codegen.Compiler, workerCount)
 	for i := range compilers {
@@ -575,7 +664,7 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 	bounded := limits
 	bounded.MaxCodeBytes = min(limits.MaxCodeBytes, uint64(math.MaxUint32))
 	if err := func() error {
-		compiler := newFunctionCompiler(ctx, tier0Funcs, bounded, config, false, nil, compilers...)
+		compiler := newFunctionCompilerWithIR(ctx, tier0Funcs, m.Functions, directActive, bounded, config, false, nil, compilers...)
 		defer compiler.close()
 		for row, f := range tier0Funcs {
 			if err := ctx.Err(); err != nil {
@@ -583,6 +672,10 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 			}
 			remaining := min(limits.MaxCodeBytes, uint64(math.MaxUint32)) - codeBuf.total - dispatchBytes
 			result := compiler.next(remaining)
+			if directActive != nil && directActive[row] != nil {
+				directActive[row] = nil
+				directIRs[row].IR = nil
+			}
 			if result.panicked {
 				panic(result.panicValue)
 			}
@@ -594,6 +687,9 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 				}
 				if len(body.FastDispatchRelocations) != 0 && len(fastDispatchSites) == 0 {
 					newDispatchBytes += uint64(len(linkedSignatures)) * codegen.FastDispatchRowBytes
+				}
+				if len(body.DirectDispatchRelocations) != 0 && len(directDispatchSites) == 0 {
+					newDispatchBytes += uint64(len(linkedSignatures)) * codegen.DirectDispatchRowBytes(runtime.GOARCH)
 				}
 				if uint64(len(body.Entry.Code))+newDispatchBytes > remaining {
 					err = wasm.ErrLimit
@@ -609,12 +705,35 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 				ordinaryCode:      ordinaryFuncs[row],
 				linkedCode:        f,
 				ordinary:          index,
+				directIR:          body.DirectIR,
+				directIRHasCalls:  body.DirectIRHasCalls,
 				globals:           body.GlobalIndices,
 				directRuntimeData: body.UsesRuntimeData,
 				allocationBatch:   body.NativeAllocationBatch,
 				nativeMemory:      body.UsesMemory,
 			}
-			if hasSSA {
+			if body.DirectIR {
+				if body.DirectIRHasCalls {
+					out.maxDirectStackBytes = max(out.maxDirectStackBytes, body.DirectIRStackBytes)
+				}
+				var inlF, inlS uint32
+				if row < len(directIRs) {
+					inlF, inlS = directIRs[row].InlineFrames, directIRs[row].InlineSlots
+				}
+				if body.DirectIRHasLeafCalls {
+					inlF = max(inlF, 1)
+					inlS = max(inlS, body.DirectIRLeafInlineSlots)
+				}
+				if inlF != 0 || inlS != 0 {
+					indexes.expanded, indexes.hasExpansion = index, true
+					indexes.usesRuntimeData = body.UsesRuntimeData
+					indexes.inlineFrames = inlF
+					indexes.inlineSlots = inlS
+					indexes.requiredSlots = uint32(len(m.Functions[row].Slots)) + inlS
+					out.maxInlineFrames = max(out.maxInlineFrames, inlF)
+					out.maxInlineSlots = max(out.maxInlineSlots, inlS)
+				}
+			} else if hasSSA {
 				inl := ssaInlineInfo[row]
 				indexes.expanded, indexes.hasExpansion = index, true
 				indexes.inlineCode = f
@@ -650,8 +769,14 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 			for _, site := range body.FastDispatchRelocations {
 				fastDispatchSites = append(fastDispatchSites, baseOffset+site)
 			}
+			for _, site := range body.DirectDispatchRelocations {
+				directDispatchSites = append(directDispatchSites, baseOffset+site)
+			}
 			if out.linked {
 				targets[importedFunctions+uint32(row)] = baseOffset + body.LinkedEntry
+			}
+			if body.HasDirectCall && directTargets != nil {
+				directTargets[importedFunctions+uint32(row)] = baseOffset + body.DirectCallEntry
 			}
 			if body.HasFastLeaf && fastLeafTargets != nil {
 				fastLeafTargets[importedFunctions+uint32(row)] = baseOffset + body.FastLeafEntry
@@ -663,6 +788,10 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 			for _, relocation := range body.FastLeafRelocations {
 				relocation.Offset += baseOffset
 				fastLeafRelocations = append(fastLeafRelocations, relocation)
+			}
+			for _, relocation := range body.DirectCallRelocations {
+				relocation.Offset += baseOffset
+				directRelocations = append(directRelocations, relocation)
 			}
 			for _, site := range body.TrapSites {
 				trapSites = append(trapSites, native.TrapSite{
@@ -720,6 +849,26 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 			fastLeafRelocations = append(fastLeafRelocations, call)
 		}
 	}
+	if len(directDispatchSites) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		table, calls, err := codegen.DirectDispatchTable(runtime.GOARCH, codegen.Config{
+			FunctionCount: importedFunctions + uint32(len(m.Functions)), LinkedSignatures: linkedSignatures,
+		}, directIRCallees)
+		if err != nil {
+			return nil, err
+		}
+		offset := uint32(codeBuf.total)
+		codeBuf.appendBytes(table)
+		if err := codegen.LinkDispatchChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, directDispatchSites, offset); err != nil {
+			return nil, err
+		}
+		for _, call := range calls {
+			call.Offset += offset
+			directRelocations = append(directRelocations, call)
+		}
+	}
 	if len(relocations) != 0 {
 		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, relocations, targets); err != nil {
 			return nil, err
@@ -727,6 +876,11 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 	}
 	if len(fastLeafRelocations) != 0 {
 		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, fastLeafRelocations, fastLeafTargets); err != nil {
+			return nil, err
+		}
+	}
+	if len(directRelocations) != 0 {
+		if err := codegen.LinkCallsChunks(runtime.GOARCH, codeBuf.chunks, codeChunkShift, codeBuf.total, directRelocations, directTargets); err != nil {
 			return nil, err
 		}
 	}
@@ -757,15 +911,9 @@ func compileModuleOptions(ctx context.Context, m *slots.Module, limits codegen.L
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var integerOnly bool
-	var perFunc []bool
 	usedBytes := codeBuf.total
 	if len(entries) != 0 {
 		var err error
-		integerOnly, perFunc, err = integerFunctions(ctx, m, importedFunctions, out.linked)
-		if err != nil {
-			return nil, err
-		}
 		for i := range out.entries {
 			if i < len(perFunc) {
 				out.entries[i].integerOnly = perFunc[i]
@@ -1107,13 +1255,14 @@ func (m *Module) Acquire() (*Lease, error) {
 	m.shared.refs++
 	m.shared.mu.Unlock()
 	return &Lease{
-		code:            codeLease,
-		shared:          m.shared,
-		entries:         m.entries,
-		linked:          m.linked,
-		first:           m.first,
-		maxInlineSlots:  m.maxInlineSlots,
-		maxInlineFrames: m.maxInlineFrames,
+		code:                codeLease,
+		shared:              m.shared,
+		entries:             m.entries,
+		linked:              m.linked,
+		first:               m.first,
+		maxInlineSlots:      m.maxInlineSlots,
+		maxInlineFrames:     m.maxInlineFrames,
+		maxDirectStackBytes: m.maxDirectStackBytes,
 	}, nil
 }
 
@@ -1195,4 +1344,278 @@ func buildFastLeafIndirectSigs(linkedSignatures, keys []uint32, importedFunction
 		sigs[typeIdx] = allInt
 	}
 	return sigs
+}
+
+func computeDirectIRClosure(
+	arch string,
+	m *slots.Module,
+	def *module.Module,
+	directIRs []DirectIRInput,
+	config codegen.Config,
+	importedFunctions uint32,
+	tables uint32,
+	linkedSignatures []uint32,
+	keys []uint32,
+	allowLink bool,
+	allowExpand bool,
+) ([]*ir.Function, map[uint32]codegen.DirectIRCalleeInfo, []bool, []bool, bool, []bool) {
+	n := len(m.Functions)
+	if n == 0 {
+		return nil, nil, nil, nil, false, nil
+	}
+	closed := make([]bool, n)
+	directCallees := make([][]uint32, n)
+	indirectTypes := make([][]uint32, n)
+	anyEligible := false
+	for i := 0; i < n; i++ {
+		fn := directIRs[i].IR
+		if fn == nil {
+			continue
+		}
+		ok, dc, ic := codegen.CanCompileDirectIRLocal(arch, fn, config)
+		if !ok {
+			continue
+		}
+		if _, _, _, hasRet := codegen.ExtractCanonicalReturn(m.Functions[i]); !hasRet {
+			canReturn := false
+			for bi := range fn.Blocks {
+				k := fn.Blocks[bi].Term.Kind
+				if k == ir.Return || k == ir.TailCall {
+					canReturn = true
+					break
+				}
+			}
+			if canReturn {
+				// Functions that can return (via tail call or inlined tail call)
+				// without a canonical Return PC in m.Functions[i] stay on slots.
+				continue
+			}
+		}
+		if !allowLink && (len(dc) != 0 || len(ic) != 0) {
+			continue
+		}
+		closed[i] = true
+		directCallees[i] = dc
+		indirectTypes[i] = ic
+		anyEligible = true
+	}
+	if !anyEligible {
+		return nil, nil, nil, nil, false, nil
+	}
+
+	// Prove table 0 is private, immutable after active elem init, and populated
+	// strictly by module-defined functions (no imported/foreign funcrefs).
+	table0Pure := allowLink && tables > 0 && len(linkedSignatures) != 0 && len(keys) != 0
+	if table0Pure {
+		for _, im := range def.Imports {
+			if im.Kind == 1 { // imported table (table 0 is imported)
+				table0Pure = false
+				break
+			}
+		}
+	}
+	if table0Pure {
+		for _, exp := range def.Exports {
+			if exp.Kind == 1 && exp.Index == 0 {
+				table0Pure = false
+				break
+			}
+		}
+	}
+	if table0Pure {
+		for _, elem := range def.Elements {
+			if elem.Mode != module.Active || elem.Table != 0 {
+				continue
+			}
+			for _, fnIdx := range elem.Functions {
+				if fnIdx < importedFunctions {
+					table0Pure = false
+					break
+				}
+			}
+			for _, expr := range elem.Expressions {
+				if !table0Pure {
+					break
+				}
+				for _, ins := range expr {
+					if ins.Op == 0x0b || ins.Op == 0xd0 {
+						continue
+					}
+					if ins.Op == 0xd2 && ins.A >= importedFunctions {
+						continue
+					}
+					table0Pure = false
+					break
+				}
+			}
+			if !table0Pure {
+				break
+			}
+		}
+	}
+	if table0Pure {
+		for _, f := range m.Functions {
+			for _, in := range f.Code {
+				if in.Op == 0x26 || in.Op == 0xfc000c || in.Op == 0xfc000e || in.Op == 0xfc000f || in.Op == 0xfc0011 {
+					table0Pure = false
+					break
+				}
+			}
+			if !table0Pure {
+				break
+			}
+		}
+	}
+	importedSigKeys := map[uint32]bool{}
+	if table0Pure {
+		for _, im := range def.Imports {
+			if im.Kind == 0 && int(im.Type) < len(keys) {
+				importedSigKeys[keys[im.Type]] = true
+			}
+		}
+	}
+
+	// Greatest fixed point: a function stays Direct-IR-closed iff every direct
+	// callee is closed and every indirect call signature on table 0 is closed.
+	var indirectSigs []bool
+	for changed := true; changed; {
+		changed = false
+		if table0Pure {
+			if indirectSigs == nil {
+				indirectSigs = make([]bool, len(keys))
+			}
+			for typeIdx, key := range keys {
+				ok := !importedSigKeys[key] && codegen.DirectIRSignatureFitsCallABI(arch, def.Types[typeIdx])
+				if ok {
+					for i, sig := range linkedSignatures {
+						if sig == key && !closed[i] {
+							ok = false
+							break
+						}
+					}
+				}
+				indirectSigs[typeIdx] = ok
+			}
+		}
+		for i := 0; i < n; i++ {
+			if !closed[i] {
+				continue
+			}
+			for _, target := range directCallees[i] {
+				if target < importedFunctions || int(target-importedFunctions) >= n || !closed[target-importedFunctions] {
+					closed[i] = false
+					changed = true
+					break
+				}
+			}
+			if !closed[i] {
+				continue
+			}
+			for _, typeIdx := range indirectTypes[i] {
+				if !table0Pure || int(typeIdx) >= len(indirectSigs) || !indirectSigs[typeIdx] {
+					closed[i] = false
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	active := make([]*ir.Function, n)
+	callees := make(map[uint32]codegen.DirectIRCalleeInfo)
+	anyClosed := false
+	noTailCalls := true
+	for i := 0; i < n; i++ {
+		if !closed[i] {
+			continue
+		}
+		anyClosed = true
+		active[i] = directIRs[i].IR
+		if noTailCalls {
+			for bi := range directIRs[i].IR.Blocks {
+				if directIRs[i].IR.Blocks[bi].Term.Kind == ir.TailCall {
+					noTailCalls = false
+					break
+				}
+			}
+		}
+		fnIdx := importedFunctions + uint32(i)
+		_, _, canonSlots, _ := codegen.ExtractCanonicalReturn(m.Functions[i])
+		callees[fnIdx] = codegen.DirectIRCalleeInfo{
+			Signature:      directIRs[i].IR.Signature,
+			CanonicalSlots: canonSlots,
+			IsLeaf:         len(directCallees[i]) == 0 && len(indirectTypes[i]) == 0,
+		}
+	}
+	if !anyClosed {
+		return nil, nil, nil, nil, false, nil
+	}
+	var indirectAllLeaf []bool
+	if len(indirectSigs) != 0 {
+		indirectAllLeaf = make([]bool, len(indirectSigs))
+		for typeIdx, ok := range indirectSigs {
+			if !ok {
+				continue
+			}
+			key := keys[typeIdx]
+			allLeaf := true
+			for i, sig := range linkedSignatures {
+				if sig == key {
+					fnIdx := importedFunctions + uint32(i)
+					if !callees[fnIdx].IsLeaf {
+						allLeaf = false
+						break
+					}
+				}
+			}
+			indirectAllLeaf[typeIdx] = allLeaf
+		}
+	}
+	// Functions never called internally (neither by direct call/tail-call nor
+	// referenced in any table/elem/ref.func) can only be entered through
+	// selectUnmeteredEntry, which enforces inlineFrames & inlineSlots before entry.
+	var leafPrecheck []bool
+	if allowExpand {
+		internallyCalled := make([]bool, n)
+		markCalled := func(fnIdx uint32) {
+			if fnIdx >= importedFunctions && int(fnIdx-importedFunctions) < n {
+				internallyCalled[fnIdx-importedFunctions] = true
+			}
+		}
+		for _, f := range m.Functions {
+			for _, in := range f.Code {
+				if in.Op == 0x10 || in.Op == 0x12 || in.Op == 0xd2 {
+					markCalled(f.SourceA(in.Source))
+				}
+			}
+		}
+		for _, el := range def.Elements {
+			for _, idx := range el.Functions {
+				markCalled(idx)
+			}
+			for _, expr := range el.Expressions {
+				for _, ins := range expr {
+					if ins.Op == 0xd2 {
+						markCalled(ins.A)
+					}
+				}
+			}
+		}
+		for _, g := range def.Globals {
+			for _, ins := range g.Init {
+				if ins.Op == 0xd2 {
+					markCalled(ins.A)
+				}
+			}
+		}
+		for i := 0; i < n; i++ {
+			if closed[i] && !internallyCalled[i] && (len(directCallees[i]) != 0 || len(indirectTypes[i]) != 0) {
+				if leafPrecheck == nil {
+					leafPrecheck = make([]bool, n)
+				}
+				leafPrecheck[i] = true
+			}
+		}
+	}
+	return active, callees, indirectSigs, indirectAllLeaf, noTailCalls, leafPrecheck
 }

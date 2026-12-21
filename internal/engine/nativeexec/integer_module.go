@@ -2,6 +2,8 @@ package nativeexec
 
 import (
 	"context"
+
+	"github.com/cpunion/wasmvm/internal/compiler/codegen"
 	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 	"github.com/cpunion/wasmvm/pkg/wasm"
@@ -67,6 +69,10 @@ func integerFunction(ctx context.Context, f *slots.Function) (intOnly, hasIndire
 // FP/saturating-SIMD state; indirect calls are treated conservatively whenever
 // any function in the module uses FP.
 func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked bool) (bool, []bool, error) {
+	return integerFunctionsWithIR(ctx, m, nil, first, linked)
+}
+
+func integerFunctionsWithIR(ctx context.Context, m *slots.Module, directIRs []DirectIRInput, first uint32, linked bool) (bool, []bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, nil, err
 	}
@@ -81,6 +87,9 @@ func integerFunctions(ctx context.Context, m *slots.Module, first uint32, linked
 		ok, ind, err := integerFunction(ctx, f)
 		if err != nil {
 			return false, nil, err
+		}
+		if ok && directIRs != nil && i < len(directIRs) && directIRs[i].IR != nil {
+			ok = codegen.DirectIRIntegerOnly(directIRs[i].IR)
 		}
 		if ok && i < len(m.OptFunctions) && m.OptFunctions[i] != nil {
 			ok2, ind2, err := integerFunction(ctx, m.OptFunctions[i])

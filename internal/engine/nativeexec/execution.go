@@ -347,6 +347,16 @@ func (e *Execution) runFrames(fn *state.Function, activeCode, rootCode *slots.Fu
 		if !ok {
 			return 0, fuel, wasm.ErrInvalid
 		}
+		if !needUnexpanded && entries.directIR && entries.directIRHasCalls {
+			// Bound hardware C-stack depth safely on huge custom MaxFrames, and
+			// honor module-wide inline quota headroom on tight limits.
+			safeFrames := min(uint64(2048), uint64(224*1024)/uint64(max(uint32(32), module.maxDirectStackBytes)))
+			if maxFrames > uint64(depth)+safeFrames ||
+				uint64(depth)+uint64(module.maxInlineFrames) > maxFrames ||
+				uint64(base)+uint64(len(activeCode.Slots))+uint64(module.maxInlineSlots) > maxSlots {
+				needUnexpanded = true
+			}
+		}
 		if needUnexpanded {
 			u, err := module.ensureUnexpanded(lazyCtx, row)
 			if err != nil {
@@ -451,6 +461,10 @@ func (e *Execution) run(module *Lease, entries *functionEntries, codeLease *nati
 	s.Payload[1], s.Payload[2], s.Payload[3] = 0, 0, 0
 	if e.metered {
 		s.Payload[3] = 1
+	} else {
+		// Exact logical quotas for Direct-IR non-leaf calls (unused by slots).
+		s.ResultLo = maxFrames
+		s.ResultHi = maxSlots * 16
 	}
 	if needsData {
 		var err error
@@ -518,7 +532,7 @@ func (e *Execution) run(module *Lease, entries *functionEntries, codeLease *nati
 			return 0, previousFuel, err
 		}
 		if s.Function != uint64(fn.Index) {
-			if !activeLinked || !e.callEnabled {
+			if !activeLinked || (!e.callEnabled && !entries.directIR) {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
 			var ok bool
@@ -526,6 +540,12 @@ func (e *Execution) run(module *Lease, entries *functionEntries, codeLease *nati
 			if !ok {
 				return 0, s.Fuel, wasm.ErrInvalid
 			}
+		}
+		if exit == native.GrowStack {
+			if s.Payload[0] == 1 {
+				return 0, s.Fuel, &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest frame slots"}
+			}
+			return 0, s.Fuel, &wasm.Error{Kind: wasm.ErrLimit, Detail: "guest call stack exhausted"}
 		}
 		if exit == native.Trap {
 			return 0, s.Fuel, &wasm.Trap{Code: wasm.TrapCode(s.Payload[0]), Function: fn.Index, Offset: s.Source}

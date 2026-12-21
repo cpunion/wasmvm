@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/cpunion/wasmvm/internal/compiler/codegen"
+	"github.com/cpunion/wasmvm/internal/compiler/ir"
 	"github.com/cpunion/wasmvm/internal/compiler/slots"
 )
 
@@ -16,7 +17,7 @@ type functionCompileResult struct {
 	panicValue any
 }
 
-func compileFunction(ctx context.Context, compiler *codegen.Compiler, f *slots.Function, limits codegen.Limits, config codegen.Config) (result functionCompileResult) {
+func compileFunction(ctx context.Context, compiler *codegen.Compiler, f *slots.Function, directIR *ir.Function, limits codegen.Limits, config codegen.Config) (result functionCompileResult) {
 	panicking := true
 	defer func() {
 		if panicking {
@@ -25,7 +26,11 @@ func compileFunction(ctx context.Context, compiler *codegen.Compiler, f *slots.F
 		}
 	}()
 	if result.err = ctx.Err(); result.err == nil {
-		result.body, result.err = compiler.CompileFunction(runtime.GOARCH, f, limits, config)
+		if directIR != nil {
+			result.body, result.err = compiler.CompileDirectIR(runtime.GOARCH, directIR, limits, config)
+		} else {
+			result.body, result.err = compiler.CompileFunction(runtime.GOARCH, f, limits, config)
+		}
 	}
 	panicking = false
 	return
@@ -47,6 +52,8 @@ type functionCompiler struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	functions     []*slots.Function
+	canonFuncs    []*slots.Function
+	directIRs     []*ir.Function
 	limits        codegen.Limits
 	config        codegen.Config
 	indices       []int
@@ -60,14 +67,25 @@ type functionCompiler struct {
 
 func (p *functionCompiler) functionConfig(index int) codegen.Config {
 	config := p.config
-	if config.NativeFrameRegisters {
+	if config.NativeFrameRegisters || (p.directIRs != nil && p.directIRs[index] != nil && len(config.DirectIRCallees) != 0) {
 		config.NativeFunction = uint64(config.ScalarImports) + uint64(index) + 1
+	}
+	if p.directIRs != nil && p.directIRs[index] != nil && p.canonFuncs != nil && index < len(p.canonFuncs) {
+		retPC, retSlots, canonSlots, _ := codegen.ExtractCanonicalReturn(p.canonFuncs[index])
+		config.DirectIRReturnPC = retPC
+		config.DirectIRReturnSlots = retSlots
+		config.DirectIRCanonicalSlots = canonSlots
+		config.DirectIRLeafQuotaPrechecked = index < len(config.DirectIRLeafPrecheck) && config.DirectIRLeafPrecheck[index]
 	}
 	return config
 }
 
 func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limits codegen.Limits, config codegen.Config, optional bool, wanted map[*slots.Function]bool, compilers ...*codegen.Compiler) *functionCompiler {
-	p := &functionCompiler{ctx: ctx, functions: functions, limits: limits, config: config}
+	return newFunctionCompilerWithIR(ctx, functions, nil, nil, limits, config, optional, wanted, compilers...)
+}
+
+func newFunctionCompilerWithIR(ctx context.Context, functions, canonFuncs []*slots.Function, directIRs []*ir.Function, limits codegen.Limits, config codegen.Config, optional bool, wanted map[*slots.Function]bool, compilers ...*codegen.Compiler) *functionCompiler {
+	p := &functionCompiler{ctx: ctx, functions: functions, canonFuncs: canonFuncs, directIRs: directIRs, limits: limits, config: config}
 	var totalInstrs int
 	for i, f := range functions {
 		if !optional || wanted[f] {
@@ -107,7 +125,11 @@ func newFunctionCompiler(ctx context.Context, functions []*slots.Function, limit
 			for job := range p.jobs {
 				bounded := p.limits
 				bounded.MaxCodeBytes = job.maximum
-				job.result <- compileFunction(p.ctx, compiler, p.functions[job.index], bounded, p.functionConfig(job.index))
+				var dir *ir.Function
+				if p.directIRs != nil {
+					dir = p.directIRs[job.index]
+				}
+				job.result <- compileFunction(p.ctx, compiler, p.functions[job.index], dir, bounded, p.functionConfig(job.index))
 			}
 		}()
 	}
@@ -119,7 +141,11 @@ func (p *functionCompiler) next(maximum uint64) functionCompileResult {
 		p.taken++
 		bounded := p.limits
 		bounded.MaxCodeBytes = maximum
-		return compileFunction(p.ctx, p.serial, p.functions[i], bounded, p.functionConfig(i))
+		var dir *ir.Function
+		if p.directIRs != nil {
+			dir = p.directIRs[i]
+		}
+		return compileFunction(p.ctx, p.serial, p.functions[i], dir, bounded, p.functionConfig(i))
 	}
 	for p.queued < len(p.indices) && p.queued-p.taken < len(p.results) {
 		slot := p.queued % len(p.results)
